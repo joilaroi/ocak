@@ -87,12 +87,19 @@ pub fn assess(g: &GgufFile, backend: BackendKind, req_ctx: usize, free_vram: Opt
     let backend = effective_backend(g, &cfg, backend, false);
     let gpu = !matches!(backend, BackendKind::CpuAvx2);
     let free_vram = if gpu { free_vram } else { None };
-    let plan = plan_memory(g, &cfg, backend, req_ctx, 0, free_vram, false)?;
-    let widest = plan_memory(g, &cfg, backend, cfg.n_ctx_train.max(req_ctx), 0, free_vram, false)?;
+    let plan = plan_memory(g, &cfg, backend, req_ctx, 0, free_vram, false, false)?;
+    let widest = plan_memory(g, &cfg, backend, cfg.n_ctx_train.max(req_ctx), 0, free_vram, false, true)?;
     let file = g.file_len();
     let host = host_available();
     let moe = moe_layers(g, &cfg.arch);
     let mut notes = Vec::new();
+    #[cfg(feature = "vulkan")]
+    if plan.qwen4_reserve.0 > 0 {
+        notes.push(format!(
+            "Qwen4 Vulkan planning margin: at least {} MiB. Expert placement and concurrent slots are decided at runtime.",
+            plan.qwen4_reserve.0 >> 20
+        ));
+    }
     // These executors place routed experts themselves: VRAM as far as it goes, the rest in host memory behind a VRAM
     // cache of hot experts.
     let streamed =

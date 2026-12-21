@@ -5,6 +5,7 @@
 //! numerical reference and does the PLE n-gram gather).
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
+use crate::qwen4_reserve::Reserve;
 use ocak_gguf::GgufFile;
 use ocak_vk::{Buffer, VkContext, WType};
 use std::sync::Arc;
@@ -596,10 +597,9 @@ fn dgpu_free(ctx: &VkContext) -> Option<u64> {
     }
 }
 
-/// Whether `bytes` more fit in VRAM with 256 MiB left free (true without a figure: there only a failed allocation
-/// tells).
-fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
-    dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
+/// Without a live reading, prefer GTT for additional slots when an explicit margin is requested.
+fn vram_fits(ctx: &VkContext, bytes: u64, reserve: Reserve) -> bool {
+    dgpu_free(ctx).map_or(reserve.0 == 0, |free| reserve.fits(free, bytes, 256 << 20))
 }
 
 /// Missing or malformed values use the default grace. Zero explicitly disables idle shrink.
@@ -708,6 +708,7 @@ fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_
 
 /// State `grow` needs: the VRAM expert budget for a capacity, what the placement depends on, and the placement now.
 struct GrowState {
+    reserve: Reserve,
     budget: Box<dyn Fn(usize) -> u64 + Send + Sync>,
     /// Whether the budget for a capacity leaves room for the second staging set (prefill copy overlap).
     stage2_room: Box<dyn Fn(usize) -> bool + Send + Sync>,
@@ -891,7 +892,28 @@ impl Qwen4VkExec {
         // scratch, one staging layer, the KV/indexer caches for `cap`, the MTP head's fixed-window caches and a margin.
         let vk_vram = ctx.vram_bytes();
         let vk_free = dgpu_free(&ctx);
-        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB") {
+        let reserve = if ctx.is_integrated() || tel.as_ref().is_some_and(|t| t.is_apu()) {
+            Reserve::default()
+        } else {
+            Reserve::read().map_err(EngineError::Backend)?
+        };
+        let manual = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB");
+        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match manual {
+            _ if reserve.0 > 0 => {
+                let p = plan.as_ref().ok_or_else(|| EngineError::Backend("Qwen4 VRAM margin needs a memory plan".into()))?;
+                let heap = vk_free.is_none();
+                let available = vk_free.unwrap_or_else(|| vk_vram.saturating_sub(768 << 20));
+                let fixed = crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
+                let page = p.page_bytes;
+                let need = fixed.saturating_add((n_pages as u64).saturating_mul(page));
+                if !reserve.fits(available, need, if heap { 256 << 20 } else { 512 << 20 }) {
+                    return Err(EngineError::Backend(format!(
+                        "Qwen4 fixed buffers and initial context do not fit with {} MiB reserved",
+                        reserve.0 >> 20
+                    )));
+                }
+                Box::new(move |c| reserve.experts(available, fixed, c, page, manual, heap))
+            }
             Some(v) => Box::new(move |_| v),
             None => match (&plan, &tel) {
                 // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
@@ -1202,6 +1224,7 @@ impl Qwen4VkExec {
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             gguf: Arc::clone(&g),
             gs: GrowState {
+                reserve,
                 budget: budget_for,
                 stage2_room,
                 room2,
@@ -1298,7 +1321,7 @@ impl Qwen4VkExec {
             let Some(free) = dgpu_free(&self.ctx) else {
                 break;
             };
-            let live = (held + free).saturating_sub(512 << 20);
+            let live = self.gs.reserve.live_budget(held, free);
             budget = plan_budget.min(live);
             if live >= plan_budget {
                 break;
@@ -1350,6 +1373,12 @@ impl Qwen4VkExec {
         if !only_caches {
             return Ok(false);
         }
+        if self.gs.reserve.0 > 0 {
+            let Some(free) = dgpu_free(&self.ctx) else { return Ok(false) };
+            if !self.gs.reserve.fits(free.saturating_add(self.replan_gain(budget)), extra, 0) {
+                return Ok(false);
+            }
+        }
         let t0 = std::time::Instant::now();
         self.lent = extra;
         if let Err(e) = self.replan(budget).and_then(|()| self.rebuild_chunk_bufs(big)) {
@@ -1396,7 +1425,7 @@ impl Qwen4VkExec {
         // Never past what is free now (other programs may have taken VRAM meanwhile).
         let plan_budget = self.plan_budget(self.cap);
         let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
-        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min((held + free).saturating_sub(512 << 20)));
+        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min(self.gs.reserve.live_budget(held, free)));
         self.replan(budget)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
@@ -1467,7 +1496,8 @@ impl Qwen4VkExec {
             // (a smaller capacity's plan would move experts into VRAM), only resize this sequence's own caches, in
             // GTT when VRAM is full. amdgpu often grants a VRAM allocation past what is free by evicting other buffers
             // (the experts), so check the telemetry first rather than waiting for an allocation to fail.
-            if !self.seq_gtt && !vram_fits(&self.ctx, self.seq_vram_bytes(new_cap).saturating_sub(self.seq_vram_bytes(old_cap))) {
+            let extra = self.seq_vram_bytes(new_cap).saturating_sub(self.seq_vram_bytes(old_cap));
+            if !self.seq_gtt && !vram_fits(&self.ctx, extra, self.gs.reserve) {
                 eprintln!("ocak: qwen4exp request caches move to GTT at {new_cap} tokens (VRAM full): attention will be slower");
                 self.seq_gtt = true;
             }
@@ -1492,12 +1522,21 @@ impl Qwen4VkExec {
         if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
             let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
-            let freed = self.replan_gain(self.plan_budget(new_cap));
-            let free = free_now + freed;
-            if free < delta + (96 << 20) {
+            let budget = self.plan_budget(new_cap);
+            let free = if self.gs.reserve.0 == 0 {
+                free_now.saturating_add(self.replan_gain(budget))
+            } else {
+                // A new placement can bring layers in as well as evict them. Count both directions.
+                let target = self.gs.pi.plan(budget).0;
+                let held: u64 = self.gs.place.iter().enumerate().map(|(i, &p)| self.held_vram(p, i)).sum();
+                let next: u64 = target.iter().enumerate().map(|(i, &p)| self.held_vram(p, i)).sum();
+                Reserve::after_replan(free_now, held, next)
+            };
+            if !self.gs.reserve.fits(free, delta, 96 << 20) {
                 return Err(EngineError::Backend(format!(
-                    "a {new_cap}-token context needs {} MiB more VRAM than is free ({} MiB, with every expert cache given up)",
+                    "Qwen4 growth to {new_cap} tokens needs {} MiB plus {} MiB margin, estimated available {} MiB",
                     delta >> 20,
+                    self.gs.reserve.margin(96 << 20) >> 20,
                     free >> 20
                 )));
             }
@@ -1646,7 +1685,7 @@ impl Qwen4VkExec {
     /// A fresh (zeroed) sequence state for `cap` tokens, in VRAM or else in GTT.
     fn new_seq(&self, cap: usize) -> Result<SeqSet, EngineError> {
         // OCAK_QWEN4_SLOT_GTT=1 puts every slot state in GTT (tests the fallback).
-        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, self.seq_vram_bytes(cap)) {
+        if std::env::var("OCAK_QWEN4_SLOT_GTT").is_ok_and(|v| v == "1") || !vram_fits(&self.ctx, self.seq_vram_bytes(cap), self.gs.reserve) {
             return self.new_seq_in(cap, true);
         }
         match self.new_seq_in(cap, false) {

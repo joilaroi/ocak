@@ -31,6 +31,8 @@ pub mod qwen4_exec;
 #[cfg(feature = "hip")]
 pub mod qwen4_hip;
 #[cfg(feature = "vulkan")]
+mod qwen4_reserve;
+#[cfg(feature = "vulkan")]
 pub mod qwen4_vk;
 pub mod sampler;
 pub mod stop;

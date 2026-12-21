@@ -374,6 +374,7 @@ impl NativeEngine {
             opts.kv_pages,
             placement_free_vram(opts.backend),
             true,
+            false,
         )?;
         let vram_bytes = g.file_len() + kv_bytes + 32 * 1024 * 1024;
         // Phi-3 LongRoPE: the factor set follows the context actually used (the clamps above may have shrunk the
@@ -4160,6 +4161,8 @@ pub(crate) fn load_free_vram(backend: BackendKind) -> Option<u64> {
 #[derive(Clone, Debug)]
 pub(crate) struct MemPlan {
     pub n_cpu_moe: usize,
+    #[cfg(feature = "vulkan")]
+    pub qwen4_reserve: crate::qwen4_reserve::Reserve,
     /// Weight bytes budgeted as device-resident (file size less host-side experts; for qwen4exp its minimum resident set).
     pub weight_bytes: u64,
     pub hip_kv_mode: u32,
@@ -4181,7 +4184,34 @@ pub(crate) fn plan_memory(
     kv_pages: usize,
     free_vram: Option<u64>,
     log: bool,
+    _upper_bound: bool,
 ) -> Result<MemPlan, EngineError> {
+    #[cfg(feature = "vulkan")]
+    let qwen4_reserve = if cfg.arch == "qwen4exp" && matches!(backend, BackendKind::Vulkan) {
+        let requested = crate::qwen4_reserve::Reserve::read().map_err(EngineError::Backend)?;
+        // An offline assess with --vram may have no local device. Treat its budget as discrete.
+        let integrated = requested.0 != 0
+            && ocak_vk::VkContext::list_devices().ok().is_some_and(|devices| {
+                ocak_vk::VkContext::selected_device_index(&devices)
+                    .ok()
+                    .and_then(|i| devices.get(i))
+                    .is_some_and(|d| {
+                        !d.discrete
+                            || (d.vendor_id == 0x1002
+                                && ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|gpu| {
+                                    let t = gpu.telemetry();
+                                    t.vram_total_bytes > 0 && t.is_apu()
+                                }))
+                    })
+            });
+        if integrated {
+            crate::qwen4_reserve::Reserve::default()
+        } else {
+            requested
+        }
+    } else {
+        crate::qwen4_reserve::Reserve::default()
+    };
     let spec = cfg.spec();
     let mut max_ctx = req_ctx.min(cfg.n_ctx_train.max(2048));
     let n_cpu_moe = choose_n_cpu_moe(g, &cfg.arch, backend, free_vram, log);
@@ -4306,7 +4336,10 @@ pub(crate) fn plan_memory(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes)
+            let budget = vram_kv_budget(free_vram, weight_bytes);
+            #[cfg(feature = "vulkan")]
+            let budget = budget.zip(free_vram).map(|(original, free)| qwen4_reserve.kv_budget(original, free, weight_bytes));
+            budget
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -4321,6 +4354,20 @@ pub(crate) fn plan_memory(
                 }
             }
             let min_pages = max_ctx.div_ceil(PAGE_TOKENS) + 16;
+            #[cfg(feature = "vulkan")]
+            let min_pages = if qwen4_reserve.0 > 0 && fit_pages < min_pages {
+                // The upper-bound probe must not reject an already feasible sub-2048 request.
+                if !_upper_bound {
+                    return Err(EngineError::Backend(format!(
+                        "Qwen4: minimum {max_ctx}-token KV cache does not fit with a {} MiB VRAM margin",
+                        qwen4_reserve.0 >> 20
+                    )));
+                }
+                max_ctx = max_ctx.min(fit_pages.saturating_sub(16) * PAGE_TOKENS);
+                max_ctx.div_ceil(PAGE_TOKENS) + 16
+            } else {
+                min_pages
+            };
             n_pages = n_pages.min(fit_pages).max(min_pages);
         }
     }
@@ -4389,6 +4436,8 @@ pub(crate) fn plan_memory(
     let kv_bytes = n_pages as u64 * page_bytes;
     Ok(MemPlan {
         n_cpu_moe,
+        #[cfg(feature = "vulkan")]
+        qwen4_reserve,
         weight_bytes,
         hip_kv_mode,
         swa_plan,
