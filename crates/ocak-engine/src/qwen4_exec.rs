@@ -949,9 +949,12 @@ impl Qwen4Exec {
         let n = self.n_embd;
         let mut out = vec![0f32; n];
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
-        let (rb_gu, rb_d) = (
-            f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).unwrap_or(0),
-            f.down_exps.info.ty.row_bytes(f.down_exps.k()).unwrap_or(0),
+        // Gate and up have matching shapes, but may use different quantization types.
+        assert_eq!((f.up_exps.k(), f.up_exps.rows()), (f.gate_exps.k(), rows_gu));
+        let (rb_g, rb_u, rb_d) = (
+            f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).expect("gate stride"),
+            f.up_exps.info.ty.row_bytes(f.up_exps.k()).expect("up stride"),
+            f.down_exps.info.ty.row_bytes(f.down_exps.k()).expect("down stride"),
         );
         let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
         let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
@@ -963,7 +966,7 @@ impl Qwen4Exec {
                 let mut up = vec![0f32; rows_gu];
                 gemv_serial(
                     ty_g,
-                    &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu],
+                    &gate_all[e * rows_gu * rb_g..(e + 1) * rows_gu * rb_g],
                     x,
                     &mut gate,
                     k_gu,
@@ -971,7 +974,7 @@ impl Qwen4Exec {
                 );
                 gemv_serial(
                     ty_u,
-                    &up_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu],
+                    &up_all[e * rows_gu * rb_u..(e + 1) * rows_gu * rb_u],
                     x,
                     &mut up,
                     k_gu,
@@ -1030,9 +1033,12 @@ impl Qwen4Exec {
             }
         }
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
-        let (rb_gu, rb_d) = (
-            f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).unwrap_or(0),
-            f.down_exps.info.ty.row_bytes(f.down_exps.k()).unwrap_or(0),
+        // Gate and up have matching shapes, but may use different quantization types.
+        assert_eq!((f.up_exps.k(), f.up_exps.rows()), (f.gate_exps.k(), rows_gu));
+        let (rb_g, rb_u, rb_d) = (
+            f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).expect("gate stride"),
+            f.up_exps.info.ty.row_bytes(f.up_exps.k()).expect("up stride"),
+            f.down_exps.info.ty.row_bytes(f.down_exps.k()).expect("down stride"),
         );
         let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
         let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
@@ -1052,7 +1058,7 @@ impl Qwen4Exec {
                 let mut u = vec![0f32; cnt * rows_gu];
                 gemv::gemm_serial(
                     ty_g,
-                    &gate_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu],
+                    &gate_all[ex * rows_gu * rb_g..(ex + 1) * rows_gu * rb_g],
                     &x,
                     &mut g,
                     k_gu,
@@ -1061,7 +1067,7 @@ impl Qwen4Exec {
                 );
                 gemv::gemm_serial(
                     ty_u,
-                    &up_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu],
+                    &up_all[ex * rows_gu * rb_u..(ex + 1) * rows_gu * rb_u],
                     &x,
                     &mut u,
                     k_gu,
