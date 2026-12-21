@@ -3,7 +3,7 @@
 // Inkling decode attention, split-K pass (head_dim 128, n_rel <= 16, group = n_head / n_head_kv
 // <= 4). Workgroup (kv head, split) covers keys [t_start + split * chunk, +chunk) of the current
 // token for all `group` query heads sharing the KV head, so each K/V row is read once for them.
-// 16 lanes per key (8 dims each: coalesced 256-byte rows), 16 keys in flight; scores reduce with
+// 16 lanes per key (8 dims each: coalesced 256-byte rows), KEY_GROUPS keys in flight; scores reduce with
 // clustered adds (the relative-bias term rides along: lane j < n_rel adds rbias[dist][j] * r[j]).
 // Each 16-lane group keeps an online-softmax state; the groups merge in shared memory and the
 // workgroup writes (m, l, acc[128]) per head to part[] for inkling_attn_merge.comp, which adds
@@ -11,7 +11,10 @@
 // (inkling_kv_store.comp).
 #define HD 128u
 #define GMAX 4u
-layout(local_size_x = 256) in;
+#ifndef KEY_GROUPS
+#define KEY_GROUPS 16u
+#endif
+layout(local_size_x = 16u * KEY_GROUPS) in;
 layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
 layout(set = 0, binding = 1) readonly buffer R { float r[]; };
 layout(set = 0, binding = 2) readonly buffer Sinks { float sinks[]; };
@@ -41,9 +44,9 @@ layout(push_constant) uniform PC {
     uint part_off;
 } pc;
 
-shared float sm_m[16 * GMAX];
-shared float sm_l[16 * GMAX];
-shared float sm_acc[16 * GMAX * HD];
+shared float sm_m[KEY_GROUPS * GMAX];
+shared float sm_l[KEY_GROUPS * GMAX];
+shared float sm_acc[KEY_GROUPS * GMAX * HD];
 
 void main() {
     uint kvh = gl_WorkGroupID.x;
@@ -92,7 +95,7 @@ void main() {
 
     uint c0 = pc.t_start + split * pc.chunk;
     uint c1 = min(c0 + pc.chunk, pc.pos + 1u);
-    for (uint tb = c0; tb < c1; tb += 16u) {
+    for (uint tb = c0; tb < c1; tb += KEY_GROUPS) {
         uint t = tb + grp;
         bool live = t < c1;
         uint tt = live ? t : c0;
@@ -122,7 +125,7 @@ void main() {
         }
     }
 
-    // Merge the 16 groups' states, then write this split's (m, l, acc) per head.
+    // Merge the KEY_GROUPS groups' states, then write this split's (m, l, acc) per head.
     for (uint g = 0u; g < GMAX; g++) {
         if (sub == 0u) {
             sm_m[grp * GMAX + g] = m[g];
@@ -135,14 +138,14 @@ void main() {
         }
     }
     barrier();
-    for (uint i = tid; i < group * HD; i += 256u) {
+    for (uint i = tid; i < group * HD; i += 16u * KEY_GROUPS) {
         uint g = i / HD;
         uint d = i % HD;
         float M = -3.0e38;
-        for (uint q2 = 0u; q2 < 16u; q2++) M = max(M, sm_m[q2 * GMAX + g]);
+        for (uint q2 = 0u; q2 < KEY_GROUPS; q2++) M = max(M, sm_m[q2 * GMAX + g]);
         float L = 0.0;
         float A = 0.0;
-        for (uint q2 = 0u; q2 < 16u; q2++) {
+        for (uint q2 = 0u; q2 < KEY_GROUPS; q2++) {
             float mg = sm_m[q2 * GMAX + g];
             float w = (mg > -1.0e38) ? exp(mg - M) : 0.0;
             L += sm_l[q2 * GMAX + g] * w;

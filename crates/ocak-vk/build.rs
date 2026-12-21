@@ -465,6 +465,31 @@ fn main() {
         ));
     }
 
+    if cfg!(feature = "polaris-fp32") {
+        // Filter after KV duplication so _q4 and _v4 inherit the exclusion too.
+        jobs.retain(|(_, src, defs)| {
+            src != "shaders/mla_mha_prefill.comp" && !defs.iter().any(|d| d == "-DFDOT2")
+        });
+        for (_, src, defs) in &mut jobs {
+            match src.as_str() {
+                "shaders/qmm_tiled.comp" => defs.push("-DPOLARIS_FP32".into()),
+                "shaders/attention_bidir.comp" if defs.iter().any(|d| d == "-DHD=96") => {
+                    defs.push("-DPOLARIS_DIRECT_Q".into());
+                }
+                "shaders/inkling_attn_split.comp" => defs.push("-DKEY_GROUPS=8u".into()),
+                // Keep in sync with recorder/attention.rs (including KV variants).
+                "shaders/attention_prefill.comp" if defs.iter().any(|d| d == "-DHDMAX=256") => {
+                    defs.extend(["-DR=32u".to_string(), "-DBK=8u".to_string()]);
+                }
+                "shaders/attention_prefill.comp" if defs.iter().any(|d| d == "-DHDMAX=512") => {
+                    defs.retain(|d| !d.starts_with("-DR="));
+                    defs.push("-DR=8u".into());
+                }
+                _ => {}
+            }
+        }
+    }
+
     let compiler = if has_glslc {
         Compiler::Glslc("glslc")
     } else if has_usr_glslc {

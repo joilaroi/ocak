@@ -475,6 +475,8 @@ impl Pipelines {
         dn16_pin: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
+        #[cfg(feature = "polaris-fp32")]
+        assert!(!has_mixed_dot, "Polaris excludes mixed-dot pipelines");
         macro_rules! qmm_spv {
             ($tn8:literal, $tn16:literal) => {
                 if use_tn16 {
@@ -950,6 +952,9 @@ impl Pipelines {
                 3,
                 16,
             )?,
+            #[cfg(feature = "polaris-fp32")]
+            mla_mha_prefill: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             mla_mha_prefill: if has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill.spv")),
@@ -960,6 +965,9 @@ impl Pipelines {
             } else {
                 None
             },
+            #[cfg(feature = "polaris-fp32")]
+            mla_mha_prefill_256: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             mla_mha_prefill_256: if has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/mla_mha_prefill_256.spv")),
@@ -970,6 +978,9 @@ impl Pipelines {
             } else {
                 None
             },
+            #[cfg(feature = "polaris-fp32")]
+            mla_attn_prefill_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             mla_attn_prefill_f2: if has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn_prefill_f2.spv")),
@@ -986,6 +997,9 @@ impl Pipelines {
                 10,
                 92,
             )?,
+            #[cfg(feature = "polaris-fp32")]
+            inkling_attn_prefill_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             inkling_attn_prefill_f2: if has_mixed_dot {
                 Some(bp(
                     include_bytes!(concat!(env!("OUT_DIR"), "/inkling_attn_prefill_f2.spv")),
@@ -997,26 +1011,41 @@ impl Pipelines {
                 None
             },
             attention_prefill_128: bp(kv_spv!("attention_prefill_128"), "attention_prefill_128", 5, 52)?,
+            #[cfg(feature = "polaris-fp32")]
+            attention_prefill_128_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             attention_prefill_128_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_128_f2"), "attention_prefill_128_f2", 5, 52)?)
             } else {
                 None
             },
+            #[cfg(feature = "polaris-fp32")]
+            attention_prefill_256_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             attention_prefill_256_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 5, 52)?)
             } else {
                 None
             },
+            #[cfg(feature = "polaris-fp32")]
+            attention_prefill_512q_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             attention_prefill_512q_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_512q_f2"), "attention_prefill_512q_f2", 5, 52)?)
             } else {
                 None
             },
+            #[cfg(feature = "polaris-fp32")]
+            attention_prefill_128q_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             attention_prefill_128q_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_128q_f2"), "attention_prefill_128q_f2", 5, 52)?)
             } else {
                 None
             },
+            #[cfg(feature = "polaris-fp32")]
+            attention_prefill_256q_f2: None,
+            #[cfg(not(feature = "polaris-fp32"))]
             attention_prefill_256q_f2: if has_mixed_dot {
                 Some(bp(kv_spv!("attention_prefill_256q_f2"), "attention_prefill_256q_f2", 5, 52)?)
             } else {

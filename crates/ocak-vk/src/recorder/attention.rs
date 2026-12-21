@@ -930,7 +930,7 @@ impl<'a> Recorder<'a> {
             && head_dim <= 512
             && head_dim.is_multiple_of(2)
             && n_heads.is_multiple_of(n_kv_heads.max(1))
-            && (1..=32).contains(&group)
+            && (1..=if cfg!(feature = "polaris-fp32") { 8 } else { 32 }).contains(&group)
     }
 
     /// Flash-style causal prefill attention (attention_prefill.comp) for queries at pos..pos+batch:
@@ -961,7 +961,14 @@ impl<'a> Recorder<'a> {
         let q256 = head_dim == 256 && self.ctx.pipelines.attention_prefill_256q_f2.is_some();
         let q512 = head_dim == 512 && self.ctx.pipelines.attention_prefill_512q_f2.is_some();
         let q128 = head_dim == 128 && self.ctx.pipelines.attention_prefill_128q_f2.is_some();
-        let rows = if q256 {
+        // Shared-memory variants on Polaris must match build.rs.
+        let rows = if cfg!(feature = "polaris-fp32") {
+            match head_dim {
+                0..=128 => 64,
+                129..=256 => 32,
+                _ => 8,
+            }
+        } else if q256 {
             128
         } else if q128 {
             256

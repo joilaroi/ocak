@@ -13,7 +13,10 @@ layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; 
 #define HD 64
 #endif
 const uint HDM = HD;
+// HD=96 needs 35136 bytes with Qs. Direct Q keeps the 16x64 tile and uses 28992 bytes.
+#ifndef POLARIS_DIRECT_Q
 shared float Qs[16][HDM];
+#endif
 shared float KV[64][HDM + 1u];
 shared float S[16][65];
 void main() {
@@ -22,11 +25,13 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint stride = pc.rs;
     const uint hd = HD;
+#ifndef POLARIS_DIRECT_Q
     for (uint idx = t; idx < 16u * hd; idx += 128u) {
         uint qi = idx / hd;
         uint di = idx % hd;
         Qs[qi][di] = (q0 + qi < pc.n) ? qkv[(pc.base + q0 + qi) * stride + head * hd + di] * pc.scale : 0.0;
     }
+#endif
     uint row = t >> 3;      // query row of the softmax / value phase (8 threads per row)
     uint c = t & 7u;        // hd / 8 output channels per thread
     const uint cw = HD / 8u;
@@ -49,7 +54,15 @@ void main() {
         float sc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
         for (uint di = 0u; di < hd; ++di) {
             float kv = KV[kc][di];
-            for (uint b = 0u; b < 8u; ++b) sc[b] += Qs[qg * 8u + b][di] * kv;
+            for (uint b = 0u; b < 8u; ++b) {
+#ifdef POLARIS_DIRECT_Q
+                uint qi = q0 + qg * 8u + b;
+                float qv = qi < pc.n ? qkv[(pc.base + qi) * stride + head * hd + di] * pc.scale : 0.0;
+                sc[b] += qv * kv;
+#else
+                sc[b] += Qs[qg * 8u + b][di] * kv;
+#endif
+            }
         }
         bool valid = kt * 64u + kc < pc.n;
         for (uint b = 0u; b < 8u; ++b) S[qg * 8u + b][kc] = valid ? sc[b] : -1.0e30;
