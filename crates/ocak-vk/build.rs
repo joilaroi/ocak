@@ -484,6 +484,17 @@ fn main() {
         ));
     }
 
+    if cfg!(feature = "polaris-fp32") {
+        jobs.retain(|(_, src, defs)| {
+            src != "shaders/mla_mha_prefill.comp" && !defs.iter().any(|d| d == "-DFDOT2")
+        });
+        for (_, src, defs) in &mut jobs {
+            if src == "shaders/qmm_tiled.comp" {
+                defs.push("-DPOLARIS_FP32".into());
+            }
+        }
+    }
+
     let compiler = if has_glslc {
         Compiler::Glslc("glslc")
     } else if has_usr_glslc {

@@ -3,6 +3,9 @@ name = "ocak-vk"
 version.workspace = true
 edition.workspace = true
 
+[features]
+polaris-fp32 = []
+
 [dependencies]
 ash.workspace = true
 bytemuck.workspace = true

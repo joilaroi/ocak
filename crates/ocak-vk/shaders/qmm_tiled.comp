@@ -1,11 +1,16 @@
 #version 460
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#ifdef POLARIS_FP32
+#define TILE_SCALAR float
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define TILE_SCALAR float16_t
+#endif
 #extension GL_GOOGLE_include_directive : require
 // Tiled batched quantized matmul for prefill: Y[batch, m] = X[batch, k] * W[m, k]^T.
 // Workgroup tile = BM weight rows x BN tokens; K advances in BK = 32 steps. Each step the
-// workgroup dequantizes a BM x BK weight tile ONCE into shared memory (fp32) and stages the
+// workgroup dequantizes a BM x BK weight tile ONCE into shared memory (FP32 on Polaris, FP16 otherwise) and stages the
 // BN x BK activation tile, then every thread accumulates a TM x TN register block. Each weight
 // is dequantized once per BN tokens (vs. once per 8 in qmm_*.comp).
 // Compiled once per weight format with -D<TYPE> (see build.rs).
@@ -45,8 +50,8 @@ layout(push_constant) uniform PC {
 layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; uint kchunk; uint split_stride; } pc;
 #endif
 
-shared float16_t ws[BK * BM];
-shared float16_t xs[BK * BN];
+shared TILE_SCALAR ws[BK * BM];
+shared TILE_SCALAR xs[BK * BN];
 
 #include "dequant8.glsl"
 
@@ -102,9 +107,9 @@ void main() {
         for (uint p = 0u; p < BM / 64u; p++) {
             float v[8];
             dq8(rbs[p], k0 + ld_seg, v);
-            for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * BM + ld_line + 64u * p] = float16_t(v[i]);
+            for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * BM + ld_line + 64u * p] = TILE_SCALAR(v[i]);
         }
-        for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * BN + x_line] = float16_t(x[xb + k0 + i]);
+        for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * BN + x_line] = TILE_SCALAR(x[xb + k0 + i]);
         barrier();
         for (uint kk = 0u; kk < BK; kk++) {
             float wr[TM];

@@ -403,6 +403,8 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
     (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
 }
 
+const POLARIS: bool = cfg!(feature = "polaris-fp32");
+
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
     let devs = instance.enumerate_physical_devices()?;
     let mut eligible = Vec::new();
@@ -427,10 +429,22 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
             rejected.push(format!("{dev_name}: subgroup size {} < 32", sg.subgroup_size));
             continue;
         }
+        if POLARIS {
+            let lim = props.limits;
+            // All pipelines are created eagerly, including the 512-lane RMS kernels.
+            if lim.max_compute_shared_memory_size < 32768
+                || lim.max_compute_work_group_invocations < 512
+                || lim.max_compute_work_group_size[0] < 512
+            {
+                rejected.push(format!("{dev_name}: Polaris needs 32 KiB shared memory and 512 compute lanes"));
+                continue;
+            }
+        }
         let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
         instance.get_physical_device_features2(pd, &mut avail2);
-        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
+        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0
+            || (!POLARIS && avail12.shader_float16 == 0) {
             rejected.push(format!(
                 "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
                 avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
@@ -577,7 +591,7 @@ impl VkContext {
             }
             // VK_VALVE_shader_mixed_float_dot_product: fp16 x fp16 dot with fp32 accumulate
             // (v_dot2_f32_f16 on RDNA), used by the prefill attention kernels when present.
-            let has_mixed_dot = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
+            let has_mixed_dot = !POLARIS && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
                     let mut q = MixedDotFeatures::default();
@@ -658,7 +672,7 @@ impl VkContext {
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(true)
+                .shader_float16(!POLARIS)
                 .timeline_semaphore(copy_family.is_some());
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
@@ -734,6 +748,10 @@ impl VkContext {
                 device.destroy_pipeline_cache(cache, None);
             }
             let pipelines = pipelines?;
+            if POLARIS {
+                eprintln!("OC3a Polaris GPU={device_name} subgroup={subgroup_size} shaderFloat16=off FDOT2=off qmmt_fp32={} qmmg_fp32={}",
+                    pipelines.qmmt.len(), pipelines.qmmg.len());
+            }
 
             let cmd_pool = device.create_command_pool(
                 &vk::CommandPoolCreateInfo::default()
