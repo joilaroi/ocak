@@ -52,23 +52,40 @@ jobs:
           cargo test --workspace --exclude ocak-vk --exclude ocak-server
           cargo test -p ocak-server --lib -- loopback reasoning:: tools:: vision:: documents:: hf:: image_parts_and_seed_helpers delete_model_removes document_estimate_counts attachments routes::audio a_split_model prompts_render_with
 
+  
   windows-build:
     # Vulkan + CPU only: the HIP backend dlopens Linux ROCm libraries and falls back to Vulkan here.
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install unzip
+        shell: pwsh
+        run: |
+          choco install unzip -y --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "$env:ChocolateyInstall\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Verify unzip availability
+        shell: bash
+        run: unzip -v
+
       - uses: humbletim/setup-vulkan-sdk@c25f41106918cde0bf347e6f201277392b3a9e9d # v1.2.1
         with:
           vulkan-query-version: 1.4.309.0
           vulkan-components: Vulkan-Headers, SPIRV-Headers, SPIRV-Tools, Glslang
           vulkan-use-cache: true
+
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-12
         with:
           toolchain: 1.97.0
+
       - name: Build
         run: cargo build --release -p ocak-cli
+
       - name: Third-party licence list (release packages)
         run: python ci/third_party_licenses.py "$env:RUNNER_TEMP/licenses.txt"
+
       - name: Unit tests (non-GPU crates)
         run: |
           cargo test --workspace --exclude ocak-vk --exclude ocak-server --exclude ocak-engine
