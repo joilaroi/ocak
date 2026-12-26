@@ -2,4 +2,4 @@
 pub mod gemv;
 pub mod ops;
 pub mod q8;
-pub use gemv::{gemm, gemv, gemv_f32, row_dot};
+pub use gemv::{gemm, gemm_multi, gemv, gemv_f32, gemv_multi, row_dot};

@@ -17,11 +17,9 @@ use rayon::prelude::*;
 use std::sync::Arc;
 
 /// Serial matvec (one thread): used inside already-parallel sections (per expert, per head).
+/// Delegates to `ocak_cpu::gemv::gemv_serial` so quantized experts use AVX2 Q8 kernels.
 fn gemv_serial(ty: ocak_gguf::quant::GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
-    let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
-    for (r, yv) in y[..m].iter_mut().enumerate() {
-        *yv = gemv::row_dot(ty, &w[r * rb..(r + 1) * rb], &x[..k]);
-    }
+    gemv::gemv_serial(ty, w, x, y, k, m);
 }
 
 fn unsupported(msg: impl Into<String>) -> EngineError {
@@ -961,27 +959,29 @@ impl Qwen4Exec {
         let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
         let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
         let (k_gu, k_d) = (f.gate_exps.k(), f.down_exps.k());
+        let use_shared_q8 =
+            ocak_cpu::q8::enabled() && k_gu.is_multiple_of(32) && ocak_cpu::q8::supported(ty_g) && ocak_cpu::q8::supported(ty_u);
+        let shared_act = if use_shared_q8 {
+            let mut a = ocak_cpu::q8::Q8Act::default();
+            a.quantize(&x[..k_gu]);
+            Some(a)
+        } else {
+            None
+        };
         let parts: Vec<Vec<f32>> = idx
             .par_iter()
             .map(|&e| {
                 let mut gate = vec![0f32; rows_gu];
                 let mut up = vec![0f32; rows_gu];
-                gemv_serial(
-                    ty_g,
-                    &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu],
-                    x,
-                    &mut gate,
-                    k_gu,
-                    rows_gu,
-                );
-                gemv_serial(
-                    ty_u,
-                    &up_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu],
-                    x,
-                    &mut up,
-                    k_gu,
-                    rows_gu,
-                );
+                let gw = &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu];
+                let uw = &up_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu];
+                if let Some(a) = shared_act.as_ref() {
+                    ocak_cpu::q8::rows_dot_q8(ty_g, gw, rb_gu, a, &mut gate);
+                    ocak_cpu::q8::rows_dot_q8(ty_u, uw, rb_gu, a, &mut up);
+                } else {
+                    gemv_serial(ty_g, gw, x, &mut gate, k_gu, rows_gu);
+                    gemv_serial(ty_u, uw, x, &mut up, k_gu, rows_gu);
+                }
                 let mut mid = vec![0f32; rows_gu];
                 ops::swiglu(&gate, &up, &mut mid);
                 let mut down = vec![0f32; rows_d];
@@ -1646,8 +1646,7 @@ impl Executor for Qwen4Exec {
     }
 }
 
-/// Gated DeltaNet decode step with the value heads processed in parallel (same maths as
-/// `ops::deltanet_step`; `state` is `[v_head][dv][dk]`).
+/// Gated DeltaNet decode step — delegates to `ops::deltanet_step` (head-parallel & AVX2/FMA).
 #[allow(clippy::too_many_arguments)]
 fn delta_net_step(
     qkv: &[f32],
@@ -1662,44 +1661,7 @@ fn delta_net_step(
     dim: usize,
     eps: f32,
 ) {
-    let k_total = n_k_heads * dim;
-    let q_all = &qkv[0..k_total];
-    let k_all = &qkv[k_total..2 * k_total];
-    let v_all = &qkv[2 * k_total..2 * k_total + n_v_heads * dim];
-    let q_scale = 1.0 / (dim as f32).sqrt();
-    state[..n_v_heads * dim * dim]
-        .par_chunks_mut(dim * dim)
-        .zip(out[..n_v_heads * dim].par_chunks_mut(dim))
-        .enumerate()
-        .for_each(|(h, (sh, oh))| {
-            let kh = h % n_k_heads;
-            let qh = &q_all[kh * dim..(kh + 1) * dim];
-            let kv = &k_all[kh * dim..(kh + 1) * dim];
-            let q_inv = 1.0 / (qh.iter().map(|v| v * v).sum::<f32>() + eps).sqrt() * q_scale;
-            let k_inv = 1.0 / (kv.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
-            let qn: Vec<f32> = qh.iter().map(|v| v * q_inv).collect();
-            let kn: Vec<f32> = kv.iter().map(|v| v * k_inv).collect();
-            let ab = alpha[h] + dt_bias[h];
-            let sp = if ab > 20.0 { ab } else { (1.0 + ab.exp()).ln() };
-            let g = (sp * ssm_a[h]).exp();
-            let b = 1.0 / (1.0 + (-beta[h]).exp());
-            let vh = &v_all[h * dim..(h + 1) * dim];
-            for j in 0..dim {
-                let row = &mut sh[j * dim..(j + 1) * dim];
-                let mut sk = 0f32;
-                for i in 0..dim {
-                    row[i] *= g;
-                    sk += row[i] * kn[i];
-                }
-                let dj = (vh[j] - sk) * b;
-                let mut o_j = 0f32;
-                for i in 0..dim {
-                    row[i] += kn[i] * dj;
-                    o_j += row[i] * qn[i];
-                }
-                oh[j] = o_j;
-            }
-        });
+    ops::deltanet_step(qkv, alpha, beta, dt_bias, ssm_a, state, out, n_k_heads, n_v_heads, dim, eps);
 }
 
 #[cfg(test)]

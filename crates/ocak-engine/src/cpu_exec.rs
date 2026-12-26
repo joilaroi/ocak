@@ -1,7 +1,7 @@
 use crate::canvas::{sample_row, self_conditioning, CanvasGuess, CanvasStep, SOFT_MIN};
 use crate::config::{LayerKind, ModelConfig, PrismHadamardConfig};
 use crate::exec::{EngineError, Executor, Out};
-use ocak_cpu::{gemm, gemv, ops};
+use ocak_cpu::{gemm, gemm_multi, gemv, gemv_multi, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 use std::sync::Arc;
@@ -120,6 +120,30 @@ struct CpuCanvas {
     soft: Vec<f32>,
 }
 
+/// Reusable single-token decode scratch buffers so `run_layers` avoids per-token/per-layer heap allocations.
+#[derive(Default)]
+struct CpuScratch {
+    xn: Vec<f32>,
+    o: Vec<f32>,
+    norm_tmp: Vec<f32>,
+    gate_ff: Vec<f32>,
+    up_ff: Vec<f32>,
+    act_ff: Vec<f32>,
+    q: Vec<f32>,
+    qg: Vec<f32>,
+    q_gate: Vec<f32>,
+    k: Vec<f32>,
+    v: Vec<f32>,
+    attn: Vec<f32>,
+    qkv_raw: Vec<f32>,
+    z: Vec<f32>,
+    alpha: Vec<f32>,
+    beta: Vec<f32>,
+    qkv_conv: Vec<f32>,
+    dn_out: Vec<f32>,
+    dn_norm: Vec<f32>,
+}
+
 pub struct CpuExec {
     canvas: Option<CpuCanvas>,
     g: Arc<GgufFile>,
@@ -137,6 +161,7 @@ pub struct CpuExec {
     layer_stride: usize,
     logits: Vec<f32>,
     hidden: Vec<f32>,
+    scratch: CpuScratch,
     /// Set by `forward_embd` so the next `forward` starts from a supplied embedding.
     pending_embd: Option<Vec<f32>>,
     /// Set by `forward_image_embd`: (t, h, w) rope ids and the DeepStack features for the next forward.
@@ -164,6 +189,52 @@ fn mvh(g: &GgufFile, hd: Option<&PrismHadamardConfig>, ti: &TensorInfo, x: &[f32
         gemv(ti.ty, g.tensor_data(ti), &xr, y, k, ti.n_rows());
     } else {
         gemv(ti.ty, g.tensor_data(ti), x, y, k, ti.n_rows());
+    }
+}
+
+/// `y_i = W_i x` for multiple matrices sharing `x`, fused into one quantization and one Rayon barrier
+/// whenever none of the matrices require Hadamard input rotation and all share column width `k`.
+fn mvh_multi(g: &GgufFile, hd: Option<&PrismHadamardConfig>, x: &[f32], pairs: &mut [(&TensorInfo, &mut [f32])]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let k = pairs[0].0.n_cols();
+    let can_fuse = pairs
+        .iter()
+        .all(|(ti, _)| ti.n_cols() == k && !hd.is_some_and(|h| h.needs_forward(&ti.name)));
+    if can_fuse {
+        let mut targets: Vec<(ocak_gguf::GgmlType, &[u8], &mut [f32], usize)> = pairs
+            .iter_mut()
+            .map(|(ti, y)| (ti.ty, g.tensor_data(ti), &mut **y, ti.n_rows()))
+            .collect();
+        gemv_multi(x, k, &mut targets);
+    } else {
+        for (ti, y) in pairs.iter_mut() {
+            mvh(g, hd, ti, x, y);
+        }
+    }
+}
+
+/// Batched `ys_i = W_i xs` for multiple matrices sharing `xs` (`n` tokens), fused into one `Q8Batch`
+/// quantization and one Rayon barrier when none require Hadamard input rotation.
+fn gm_multi(g: &GgufFile, hd: Option<&PrismHadamardConfig>, xs: &[f32], n: usize, pairs: &mut [(&TensorInfo, &mut [f32])]) {
+    if pairs.is_empty() {
+        return;
+    }
+    let k = pairs[0].0.n_cols();
+    let can_fuse = pairs
+        .iter()
+        .all(|(ti, _)| ti.n_cols() == k && !hd.is_some_and(|h| h.needs_forward(&ti.name)));
+    if can_fuse {
+        let mut targets: Vec<(ocak_gguf::GgmlType, &[u8], &mut [f32], usize)> = pairs
+            .iter_mut()
+            .map(|(ti, y)| (ti.ty, g.tensor_data(ti), &mut **y, ti.n_rows()))
+            .collect();
+        gemm_multi(xs, k, n, &mut targets);
+    } else {
+        for (ti, y) in pairs.iter_mut() {
+            gm(g, hd, ti, xs, y, n);
+        }
     }
 }
 
@@ -445,6 +516,7 @@ impl CpuExec {
             layer_stride,
             logits: vec![0.0; cfg.n_vocab],
             hidden: vec![0.0; cfg.n_embd],
+            scratch: CpuScratch::default(),
             pending_embd: None,
             pending_image: None,
             rope_delta: 0,
@@ -660,11 +732,13 @@ impl CpuExec {
         let c = &self.cfg;
         let mut x = std::mem::take(x_io);
         let trace = std::env::var_os("OCAK_CPU_TRACE_LAYERS").is_some();
-        let mut xn = vec![0f32; c.n_embd];
-        let mut o = vec![0f32; c.n_embd];
-        let mut gate_ff = vec![0f32; c.n_ff];
-        let mut up_ff = vec![0f32; c.n_ff];
-        let mut act_ff = vec![0f32; c.n_ff];
+        let mut sc = std::mem::take(&mut self.scratch);
+        sc.xn.resize(c.n_embd, 0.0);
+        sc.o.resize(c.n_embd, 0.0);
+        sc.norm_tmp.resize(c.n_embd, 0.0);
+        sc.gate_ff.resize(c.n_ff, 0.0);
+        sc.up_ff.resize(c.n_ff, 0.0);
+        sc.act_ff.resize(c.n_ff, 0.0);
 
         // The two residual streams (`TwoStreams`) and the router's coefficients for the block being run.
         let mut streams = Vec::new();
@@ -678,9 +752,9 @@ impl CpuExec {
                 route = ops::two_stream_route(&streams, w, b, m.iterations, m.pre_scale, &mut x);
             }
             if c.pre_norms {
-                ops::rms_norm(&x, &self.layers[li].attn_norm, &mut xn, c.eps);
+                ops::rms_norm(&x, &self.layers[li].attn_norm, &mut sc.xn, c.eps);
             } else {
-                xn.copy_from_slice(&x);
+                sc.xn.copy_from_slice(&x);
             }
             match &mut self.layers[li].mixer {
                 CpuMixer::FullAttn {
@@ -709,67 +783,83 @@ impl CpuExec {
                     attn_gate_w,
                 } => {
                     let (hd, n_h, n_kv) = (*head_dim, *n_head, *n_head_kv);
+                    let q_dim = n_h * hd;
                     let kv_dim = n_kv * hd;
-                    let mut q = vec![0f32; n_h * hd];
-                    let mut q_gate = if *gated_q { vec![0f32; n_h * hd] } else { Vec::new() };
+                    sc.q.resize(q_dim, 0.0);
+                    sc.k.resize(kv_dim, 0.0);
+                    sc.v.resize(kv_dim, 0.0);
                     if *gated_q {
-                        let mut qg = vec![0f32; 2 * n_h * hd];
-                        mvh(&self.g, self.cfg.hadamard.as_ref(), wq, &xn, &mut qg);
-                        for h in 0..n_h {
-                            q[h * hd..(h + 1) * hd].copy_from_slice(&qg[h * 2 * hd..h * 2 * hd + hd]);
-                            q_gate[h * hd..(h + 1) * hd].copy_from_slice(&qg[(h * 2 + 1) * hd..(h * 2 + 2) * hd]);
+                        sc.q_gate.resize(q_dim, 0.0);
+                        sc.qg.resize(2 * q_dim, 0.0);
+                        if *writes_kv {
+                            mvh_multi(
+                                &self.g,
+                                self.cfg.hadamard.as_ref(),
+                                &sc.xn,
+                                &mut [(wq, &mut sc.qg), (wk, &mut sc.k), (wv, &mut sc.v)],
+                            );
+                        } else {
+                            mvh(&self.g, self.cfg.hadamard.as_ref(), wq, &sc.xn, &mut sc.qg);
                         }
+                        for h in 0..n_h {
+                            sc.q[h * hd..(h + 1) * hd].copy_from_slice(&sc.qg[h * 2 * hd..h * 2 * hd + hd]);
+                            sc.q_gate[h * hd..(h + 1) * hd].copy_from_slice(&sc.qg[(h * 2 + 1) * hd..(h * 2 + 2) * hd]);
+                        }
+                    } else if *writes_kv {
+                        mvh_multi(
+                            &self.g,
+                            self.cfg.hadamard.as_ref(),
+                            &sc.xn,
+                            &mut [(wq, &mut sc.q), (wk, &mut sc.k), (wv, &mut sc.v)],
+                        );
                     } else {
-                        mvh(&self.g, self.cfg.hadamard.as_ref(), wq, &xn, &mut q);
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), wq, &sc.xn, &mut sc.q);
                     }
-                    let mut k = vec![0f32; kv_dim];
-                    let mut v = vec![0f32; kv_dim];
-                    if *writes_kv {
-                        mvh(&self.g, self.cfg.hadamard.as_ref(), wk, &xn, &mut k);
-                        mvh(&self.g, self.cfg.hadamard.as_ref(), wv, &xn, &mut v);
-                    }
+                    let q = &mut sc.q[..q_dim];
+                    let k = &mut sc.k[..kv_dim];
+                    let v = &mut sc.v[..kv_dim];
                     if let Some(b) = bq {
-                        ops::add(&mut q, b);
+                        ops::add(q, b);
                     }
                     if let Some(b) = bk {
-                        ops::add(&mut k, b);
+                        ops::add(k, b);
                     }
                     if let Some(b) = bv {
-                        ops::add(&mut v, b);
+                        ops::add(v, b);
                     }
                     if let Some(qn) = q_norm {
                         // OLMo 2 normalises the whole projection (weight length n_head * head_dim).
                         if qn.len() == q.len() && n_h > 1 {
                             let n = q.len();
-                            ops::rms_norm_heads(&mut q, qn, 1, n, c.eps);
+                            ops::rms_norm_heads(q, qn, 1, n, c.eps);
                         } else {
-                            ops::rms_norm_heads(&mut q, qn, n_h, hd, c.eps);
+                            ops::rms_norm_heads(q, qn, n_h, hd, c.eps);
                         }
                     }
                     if *writes_kv {
                         if let Some(kn) = k_norm {
                             if kn.len() == k.len() && n_kv > 1 {
                                 let n = k.len();
-                                ops::rms_norm_heads(&mut k, kn, 1, n, c.eps);
+                                ops::rms_norm_heads(k, kn, 1, n, c.eps);
                             } else {
-                                ops::rms_norm_heads(&mut k, kn, n_kv, hd, c.eps);
+                                ops::rms_norm_heads(k, kn, n_kv, hd, c.eps);
                             }
                         }
                         if c.spec().v_norm_unweighted {
                             // Unweighted per-head V normalization (e.g. Gemma 4).
-                            ops::rms_norm_heads(&mut v, &vec![1.0; hd], n_kv, hd, c.eps);
+                            ops::rms_norm_heads(v, &vec![1.0; hd], n_kv, hd, c.eps);
                         }
                     }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     if let Some(sec) = c.rope_sections {
-                        ops::rope_imrope(&mut q, n_h, hd, *n_rot, rope4, sec, *rope_base);
+                        ops::rope_imrope(q, n_h, hd, *n_rot, rope4, sec, *rope_base);
                         if *writes_kv {
-                            ops::rope_imrope(&mut k, n_kv, hd, *n_rot, rope4, sec, *rope_base);
+                            ops::rope_imrope(k, n_kv, hd, *n_rot, rope4, sec, *rope_base);
                         }
                     } else {
-                        ops::rope_ext(&mut q, rf, n_h, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                        ops::rope_ext(q, rf, n_h, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
                         if *writes_kv {
-                            ops::rope_ext(&mut k, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
+                            ops::rope_ext(k, rf, n_kv, hd, *n_rot, rope_pos as usize, *rope_base, c.rope_mode);
                         }
                     }
                     let grow = c.query_scale(rope_pos as usize);
@@ -778,19 +868,20 @@ impl CpuExec {
                     }
                     let off = *kv_layer_idx * self.layer_stride;
                     if *writes_kv {
-                        ops::kv_write(&k, &v, &mut self.kv, off, page_table, pos, kv_dim);
+                        ops::kv_write(k, v, &mut self.kv, off, page_table, pos, kv_dim);
                     }
                     if kv_only {
                         // The image block's keys and values of this layer are in; its attention comes in a second pass.
                         continue;
                     }
-                    let mut attn = vec![0f32; n_h * hd];
+                    sc.attn.resize(q_dim, 0.0);
+                    let attn = &mut sc.attn[..q_dim];
                     ops::attention_swa_cap_vis_sinks(
-                        &q,
+                        q,
                         &self.kv,
                         off,
                         page_table,
-                        &mut attn,
+                        attn,
                         n_h,
                         n_kv,
                         hd,
@@ -801,21 +892,21 @@ impl CpuExec {
                         attn_sinks.as_deref(),
                     );
                     if *gated_q {
-                        ops::mul_sigmoid_inplace(&mut attn, &q_gate);
+                        ops::mul_sigmoid_inplace(attn, &sc.q_gate[..q_dim]);
                     }
                     if let Some(hg) = head_gate_w {
                         let mut hgv = vec![0f32; n_h];
-                        mvh(&self.g, self.cfg.hadamard.as_ref(), hg, &xn, &mut hgv);
-                        ops::mul_head_sigmoid_inplace(&mut attn, &hgv, n_h, hd);
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), hg, &sc.xn, &mut hgv);
+                        ops::mul_head_sigmoid_inplace(attn, &hgv, n_h, hd);
                     }
                     if let Some(ag) = attn_gate_w {
-                        let mut agv = vec![0f32; n_h * hd];
-                        mvh(&self.g, self.cfg.hadamard.as_ref(), ag, &xn, &mut agv);
-                        ops::mul_sigmoid_inplace(&mut attn, &agv);
+                        let mut agv = vec![0f32; q_dim];
+                        mvh(&self.g, self.cfg.hadamard.as_ref(), ag, &sc.xn, &mut agv);
+                        ops::mul_sigmoid_inplace(attn, &agv);
                     }
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), wo, &attn, &mut o);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wo, attn, &mut sc.o);
                     if let Some(b) = bo {
-                        ops::add(&mut o, b);
+                        ops::add(&mut sc.o, b);
                     }
                 }
                 CpuMixer::ShortConv {
@@ -826,10 +917,10 @@ impl CpuExec {
                     state,
                 } => {
                     let mut bcx = vec![0f32; 3 * c.n_embd];
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), in_proj, &xn, &mut bcx);
-                    let mut sc = vec![0f32; c.n_embd];
-                    ops::shortconv_step(&bcx, conv_w, state, &mut sc, c.n_embd, *l_cache);
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), out_proj, &sc, &mut o);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), in_proj, &sc.xn, &mut bcx);
+                    let mut sc_buf = vec![0f32; c.n_embd];
+                    ops::shortconv_step(&bcx, conv_w, state, &mut sc_buf, c.n_embd, *l_cache);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), out_proj, &sc_buf, &mut sc.o);
                 }
                 CpuMixer::DeltaNet {
                     wqkv,
@@ -850,32 +941,54 @@ impl CpuExec {
                 } => {
                     let conv_ch = (2 * *n_k_heads + *n_v_heads) * *state_dim;
                     let v_dim = *n_v_heads * *state_dim;
-                    let mut qkv_raw = vec![0f32; conv_ch];
-                    let mut z = vec![0f32; v_dim];
-                    let mut alpha = vec![0f32; *n_v_heads];
-                    let mut beta = vec![0f32; *n_v_heads];
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), wqkv, &xn, &mut qkv_raw);
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), wgate, &xn, &mut z);
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), walpha, &xn, &mut alpha);
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), wbeta, &xn, &mut beta);
-                    let mut qkv_conv = vec![0f32; conv_ch];
-                    ops::ssm_conv_silu(&qkv_raw, conv_w, conv_state, &mut qkv_conv, conv_ch, *k_conv);
-                    let mut dn_out = vec![0f32; v_dim];
+                    sc.qkv_raw.resize(conv_ch, 0.0);
+                    sc.z.resize(v_dim, 0.0);
+                    sc.alpha.resize(*n_v_heads, 0.0);
+                    sc.beta.resize(*n_v_heads, 0.0);
+                    mvh_multi(
+                        &self.g,
+                        self.cfg.hadamard.as_ref(),
+                        &sc.xn,
+                        &mut [
+                            (wqkv, &mut sc.qkv_raw[..conv_ch]),
+                            (wgate, &mut sc.z[..v_dim]),
+                            (walpha, &mut sc.alpha[..*n_v_heads]),
+                            (wbeta, &mut sc.beta[..*n_v_heads]),
+                        ],
+                    );
+                    sc.qkv_conv.resize(conv_ch, 0.0);
+                    ops::ssm_conv_silu(
+                        &sc.qkv_raw[..conv_ch],
+                        conv_w,
+                        conv_state,
+                        &mut sc.qkv_conv[..conv_ch],
+                        conv_ch,
+                        *k_conv,
+                    );
+                    sc.dn_out.resize(v_dim, 0.0);
                     ops::deltanet_step(
-                        &qkv_conv,
-                        &alpha,
-                        &beta,
+                        &sc.qkv_conv[..conv_ch],
+                        &sc.alpha[..*n_v_heads],
+                        &sc.beta[..*n_v_heads],
                         dt_bias,
                         ssm_a,
                         ssm_state,
-                        &mut dn_out,
+                        &mut sc.dn_out[..v_dim],
                         *n_k_heads,
                         *n_v_heads,
                         *state_dim,
                         c.eps,
                     );
-                    let mut dn_norm = vec![0f32; v_dim];
-                    ops::gated_rms_norm_heads(&dn_out, ssm_norm, &z, &mut dn_norm, *n_v_heads, *state_dim, c.eps);
+                    sc.dn_norm.resize(v_dim, 0.0);
+                    ops::gated_rms_norm_heads(
+                        &sc.dn_out[..v_dim],
+                        ssm_norm,
+                        &sc.z[..v_dim],
+                        &mut sc.dn_norm[..v_dim],
+                        *n_v_heads,
+                        *state_dim,
+                        c.eps,
+                    );
                     let mut dn_perm = Vec::new();
                     let wout_in: &[f32] = if self
                         .cfg
@@ -886,57 +999,61 @@ impl CpuExec {
                     {
                         // Value heads of a Hadamard-rotated model are stored grouped [n_k, rep, hd], not tiled.
                         dn_perm.resize(v_dim, 0f32);
-                        ops::gdn_v_tiled_to_grouped(&dn_norm, &mut dn_perm, *n_k_heads, *n_v_heads, *state_dim);
+                        ops::gdn_v_tiled_to_grouped(&sc.dn_norm[..v_dim], &mut dn_perm, *n_k_heads, *n_v_heads, *state_dim);
                         &dn_perm
                     } else {
-                        &dn_norm
+                        &sc.dn_norm[..v_dim]
                     };
-                    mvh(&self.g, self.cfg.hadamard.as_ref(), wout, wout_in, &mut o);
+                    mvh(&self.g, self.cfg.hadamard.as_ref(), wout, wout_in, &mut sc.o);
                 }
             }
             if let Some(pan) = &self.layers[li].post_attn_norm {
-                let tmp = o.clone();
-                ops::rms_norm(&tmp, pan, &mut o, c.post_eps);
+                sc.norm_tmp.copy_from_slice(&sc.o);
+                ops::rms_norm(&sc.norm_tmp, pan, &mut sc.o, c.post_eps);
             }
             if let (Some((m, _)), Some([_, (w, b)])) = (c.two_streams(li), &self.layers[li].routers) {
-                ops::two_stream_merge(&mut streams, &o, &route);
+                ops::two_stream_merge(&mut streams, &sc.o, &route);
                 route = ops::two_stream_route(&streams, w, b, m.iterations, m.pre_scale, &mut x);
             } else {
-                ops::add(&mut x, &o);
+                ops::add(&mut x, &sc.o);
             }
             if c.pre_norms {
-                ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut xn, c.eps);
+                ops::rms_norm(&x, &self.layers[li].ffn_norm, &mut sc.xn, c.eps);
             } else {
-                xn.copy_from_slice(&x);
+                sc.xn.copy_from_slice(&x);
             }
             if let (Some(m), Some(router)) = (c.moe, &self.layers[li].router) {
                 if let Some(g4) = &self.layers[li].g4 {
-                    self.gemma4_moe_ffn(li, router, &m, g4, &x, &xn, &mut o);
+                    self.gemma4_moe_ffn(li, router, &m, g4, &x, &sc.xn, &mut sc.o);
                 } else {
-                    self.moe_ffn(li, router, &m, &xn, &mut o);
+                    self.moe_ffn(li, router, &m, &sc.xn, &mut sc.o);
                 }
             } else {
-                self.mv(&self.layers[li].gate, &xn, &mut gate_ff);
-                self.mv(&self.layers[li].up, &xn, &mut up_ff);
+                mvh_multi(
+                    &self.g,
+                    self.cfg.hadamard.as_ref(),
+                    &sc.xn,
+                    &mut [(&self.layers[li].gate, &mut sc.gate_ff), (&self.layers[li].up, &mut sc.up_ff)],
+                );
                 if c.gelu_erf {
-                    ops::geglu_erf(&gate_ff, &up_ff, &mut act_ff);
+                    ops::geglu_erf(&sc.gate_ff, &sc.up_ff, &mut sc.act_ff);
                 } else if c.act_gelu {
-                    ops::geglu(&gate_ff, &up_ff, &mut act_ff);
+                    ops::geglu(&sc.gate_ff, &sc.up_ff, &mut sc.act_ff);
                 } else {
-                    ops::swiglu(&gate_ff, &up_ff, &mut act_ff);
+                    ops::swiglu(&sc.gate_ff, &sc.up_ff, &mut sc.act_ff);
                 }
-                self.mv(&self.layers[li].down, &act_ff, &mut o);
+                self.mv(&self.layers[li].down, &sc.act_ff, &mut sc.o);
             }
             if let Some(pfn) = &self.layers[li].post_ffw_norm {
-                let tmp = o.clone();
-                ops::rms_norm(&tmp, pfn, &mut o, c.post_eps);
+                sc.norm_tmp.copy_from_slice(&sc.o);
+                ops::rms_norm(&sc.norm_tmp, pfn, &mut sc.o, c.post_eps);
             }
             if self.layers[li].routers.is_some() {
-                ops::two_stream_merge(&mut streams, &o, &route);
+                ops::two_stream_merge(&mut streams, &sc.o, &route);
                 let (a, b) = streams.split_at(c.n_embd);
                 x.iter_mut().zip(a.iter().zip(b)).for_each(|(x, (a, b))| *x = 0.5 * (a + b));
             } else {
-                ops::add(&mut x, &o);
+                ops::add(&mut x, &sc.o);
             }
             if let Some(ds) = image.and_then(|(_, d)| d.get(li)) {
                 ops::add(&mut x, ds);
@@ -955,14 +1072,14 @@ impl CpuExec {
                 ops::rms_norm(&pr, &ple.post_norm, &mut pn, c.eps);
                 ops::add(&mut x, &pn);
             }
-            if let Some(&sc) = c.layer_out_scale.get(li) {
-                if sc != 1.0 {
-                    x.iter_mut().for_each(|v| *v *= sc);
+            if let Some(&sc_out) = c.layer_out_scale.get(li) {
+                if sc_out != 1.0 {
+                    x.iter_mut().for_each(|v| *v *= sc_out);
                 }
             }
             if c.loop_norm_after(li) {
-                let tmp = x.clone();
-                ops::rms_norm(&tmp, &self.out_norm, &mut x, c.eps);
+                sc.norm_tmp.copy_from_slice(&x);
+                ops::rms_norm(&sc.norm_tmp, &self.out_norm, &mut x, c.eps);
             }
             if trace {
                 let amax = x.iter().fold(0f32, |a, v| a.max(v.abs()));
@@ -970,6 +1087,7 @@ impl CpuExec {
                 eprintln!("[cpu-trace] L{li:02} max|x|={amax:.3} rms={rms:.3}");
             }
         }
+        self.scratch = sc;
         *x_io = x;
         Ok(())
     }
@@ -1272,9 +1390,21 @@ impl CpuExec {
                     let (q_dim, kv_dim) = (n_h * hd, n_kv * hd);
                     let mut q = vec![0f32; n * q_dim];
                     let mut q_gate = if *gated_q { vec![0f32; n * q_dim] } else { Vec::new() };
+                    let mut k = vec![0f32; n * kv_dim];
+                    let mut v = vec![0f32; n * kv_dim];
                     if *gated_q {
                         let mut qg = vec![0f32; n * 2 * q_dim];
-                        gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut qg, n);
+                        if *writes_kv {
+                            gm_multi(
+                                g,
+                                self.cfg.hadamard.as_ref(),
+                                &xn,
+                                n,
+                                &mut [(wq, &mut qg), (wk, &mut k), (wv, &mut v)],
+                            );
+                        } else {
+                            gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut qg, n);
+                        }
                         for t in 0..n {
                             for h in 0..n_h {
                                 let src = t * 2 * q_dim + h * 2 * hd;
@@ -1283,14 +1413,16 @@ impl CpuExec {
                                 q_gate[dst..dst + hd].copy_from_slice(&qg[src + hd..src + 2 * hd]);
                             }
                         }
+                    } else if *writes_kv {
+                        gm_multi(
+                            g,
+                            self.cfg.hadamard.as_ref(),
+                            &xn,
+                            n,
+                            &mut [(wq, &mut q), (wk, &mut k), (wv, &mut v)],
+                        );
                     } else {
                         gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut q, n);
-                    }
-                    let mut k = vec![0f32; n * kv_dim];
-                    let mut v = vec![0f32; n * kv_dim];
-                    if *writes_kv {
-                        gm(g, self.cfg.hadamard.as_ref(), wk, &xn, &mut k, n);
-                        gm(g, self.cfg.hadamard.as_ref(), wv, &xn, &mut v, n);
                     }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
                     let off = *kv_layer_idx * self.layer_stride;
@@ -1432,45 +1564,33 @@ impl CpuExec {
                     let mut z = vec![0f32; n * v_dim];
                     let mut alpha = vec![0f32; n * nv];
                     let mut beta = vec![0f32; n * nv];
-                    gm(g, self.cfg.hadamard.as_ref(), wqkv, &xn, &mut qkv_raw, n);
-                    gm(g, self.cfg.hadamard.as_ref(), wgate, &xn, &mut z, n);
-                    gm(g, self.cfg.hadamard.as_ref(), walpha, &xn, &mut alpha, n);
-                    gm(g, self.cfg.hadamard.as_ref(), wbeta, &xn, &mut beta, n);
-                    let mut qkv_conv = vec![0f32; conv_ch];
-                    let mut dn_out = vec![0f32; v_dim];
+                    gm_multi(
+                        g,
+                        self.cfg.hadamard.as_ref(),
+                        &xn,
+                        n,
+                        &mut [(wqkv, &mut qkv_raw), (wgate, &mut z), (walpha, &mut alpha), (wbeta, &mut beta)],
+                    );
                     let mut dn_norm = vec![0f32; n * v_dim];
-                    for t in 0..n {
-                        ops::ssm_conv_silu(
-                            &qkv_raw[t * conv_ch..(t + 1) * conv_ch],
-                            conv_w,
-                            conv_state,
-                            &mut qkv_conv,
-                            conv_ch,
-                            *k_conv,
-                        );
-                        ops::deltanet_step(
-                            &qkv_conv,
-                            &alpha[t * nv..(t + 1) * nv],
-                            &beta[t * nv..(t + 1) * nv],
-                            dt_bias,
-                            ssm_a,
-                            ssm_state,
-                            &mut dn_out,
-                            *n_k_heads,
-                            nv,
-                            *state_dim,
-                            c.eps,
-                        );
-                        ops::gated_rms_norm_heads(
-                            &dn_out,
-                            ssm_norm,
-                            &z[t * v_dim..(t + 1) * v_dim],
-                            &mut dn_norm[t * v_dim..(t + 1) * v_dim],
-                            nv,
-                            *state_dim,
-                            c.eps,
-                        );
-                    }
+                    ops::deltanet_batch(
+                        &qkv_raw,
+                        &z,
+                        &alpha,
+                        &beta,
+                        conv_w,
+                        dt_bias,
+                        ssm_a,
+                        ssm_norm,
+                        conv_state,
+                        ssm_state,
+                        &mut dn_norm,
+                        n,
+                        *n_k_heads,
+                        nv,
+                        *state_dim,
+                        *k_conv,
+                        c.eps,
+                    );
                     if self
                         .cfg
                         .hadamard
@@ -1532,8 +1652,13 @@ impl CpuExec {
                     self.moe_ffn_batched(li, router, &m, &xn, &mut o, n);
                 }
             } else {
-                self.mm(&layer.gate, &xn, &mut gate_ff, n);
-                self.mm(&layer.up, &xn, &mut up_ff, n);
+                gm_multi(
+                    &self.g,
+                    self.cfg.hadamard.as_ref(),
+                    &xn,
+                    n,
+                    &mut [(&layer.gate, &mut gate_ff), (&layer.up, &mut up_ff)],
+                );
                 for t in 0..n {
                     let r = t * ff..(t + 1) * ff;
                     if c.gelu_erf {
@@ -1720,8 +1845,8 @@ impl Executor for CpuExec {
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, page_table: &[u32], out: Out) -> Result<(), EngineError> {
-        // Routed-experts models need more tokens per expert to amortise the expert weights.
-        let chunk_len: usize = if self.cfg.moe.is_some() { 128 } else { 32 };
+        // Larger chunks amortise weight reads across more packed 8-token tiles.
+        let chunk_len: usize = if self.cfg.moe.is_some() { 128 } else { 64 };
         if tokens.len() < 2 || std::env::var_os("OCAK_CPU_NO_BATCH").is_some() || !self.batchable() {
             for (i, &tok) in tokens.iter().enumerate() {
                 let is_last = i + 1 == tokens.len();
