@@ -1,7 +1,6 @@
 //! Integer-dot kernels: the activation vector is quantised once to Q8 (blocks of 32) and the quantised
 //! weights are multiplied with `maddubs`/`madd` instead of being converted to f32 element by element.
 //! Same idea as llama.cpp's `vec_dot` with Q8_0/Q8_K activations. AVX2 only; other CPUs use the f32 path.
-use half::f16;
 use ocak_gguf::quant::get_scale_min_k4;
 use ocak_gguf::GgmlType;
 use std::cell::RefCell;
@@ -146,8 +145,27 @@ mod avx2 {
     use super::*;
 
     #[inline(always)]
-    fn h(b: &[u8], o: usize) -> f32 {
-        f16::from_le_bytes([b[o], b[o + 1]]).to_f32()
+    #[target_feature(enable = "f16c")]
+    unsafe fn f16_bits(bits: u16) -> f32 {
+        _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
+    }
+
+    #[inline(always)]
+    #[target_feature(enable = "f16c")]
+    unsafe fn h(b: &[u8], o: usize) -> f32 {
+        let bits = std::ptr::read_unaligned(b.as_ptr().add(o) as *const u16);
+        f16_bits(bits)
+    }
+
+    /// Decode two adjacent f16 values at `b[o..o+4]` with a single `vcvtph2ps`.
+    #[inline(always)]
+    #[target_feature(enable = "f16c")]
+    unsafe fn h2(b: &[u8], o: usize) -> (f32, f32) {
+        let pair = std::ptr::read_unaligned(b.as_ptr().add(o) as *const i32);
+        let v = _mm_cvtph_ps(_mm_cvtsi32_si128(pair));
+        let lo = _mm_cvtss_f32(v);
+        let hi = _mm_cvtss_f32(_mm_shuffle_ps::<0x55>(v, v));
+        (lo, hi)
     }
 
     /// u8 x i8 -> 8 x i32 partial sums.
@@ -263,7 +281,7 @@ mod avx2 {
         let mut acc = _mm256_setzero_ps();
         let mut minacc = 0f32;
         for (sb, blk) in w.chunks_exact(144).enumerate() {
-            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let (d, dmin) = h2(blk, 0);
             let scales = &blk[4..16];
             for g in 0..4 {
                 let q = ld(blk.as_ptr().add(16 + g * 32));
@@ -315,7 +333,7 @@ mod avx2 {
         let mut acc = _mm256_setzero_ps();
         let mut minacc = 0f32;
         for (sb, blk) in w.chunks_exact(176).enumerate() {
-            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let (d, dmin) = h2(blk, 0);
             let scales = &blk[4..16];
             let qh = ld(blk.as_ptr().add(16));
             for g in 0..4 {
@@ -353,7 +371,7 @@ mod avx2 {
         let mut macc = _mm256_setzero_ps();
         for (sb, blk) in w.chunks_exact(84).enumerate() {
             let scales = &blk[0..16];
-            let (d, dmin) = (h(blk, 80), h(blk, 82));
+            let (d, dmin) = h2(blk, 80);
             for half in 0..2 {
                 let q = ld(blk.as_ptr().add(16 + half * 32));
                 for j in 0..4 {
@@ -825,7 +843,7 @@ mod avx2 {
         let mut acc = _mm256_setzero_ps();
         let mut minacc = 0f32;
         for (b, blk) in w.chunks_exact(20).enumerate() {
-            let (d, m) = (h(blk, 0), h(blk, 2));
+            let (d, m) = h2(blk, 0);
             let q = _mm_loadu_si128(blk.as_ptr().add(4) as *const __m128i);
             let lo = _mm_and_si128(q, mask);
             let hi = _mm_and_si128(_mm_srli_epi16::<4>(q), mask);
@@ -844,7 +862,7 @@ mod avx2 {
         let mut acc = _mm256_setzero_ps();
         let mut minacc = 0f32;
         for (b, blk) in w.chunks_exact(24).enumerate() {
-            let (d, m) = (h(blk, 0), h(blk, 2));
+            let (d, m) = h2(blk, 0);
             let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
             let q = _mm_loadu_si128(blk.as_ptr().add(8) as *const __m128i);
             let lo = _mm_and_si128(q, mask);
@@ -974,7 +992,7 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); 4];
         let mut minacc = [0f32; 4];
         for (sb, blk) in w.chunks_exact(144).enumerate() {
-            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let (d, dmin) = h2(blk, 0);
             let scales = &blk[4..16];
             for g in 0..4 {
                 let q = ld(blk.as_ptr().add(16 + g * 32));
@@ -1104,7 +1122,7 @@ mod avx2 {
         let mut acc = [_mm256_setzero_ps(); 4];
         let mut minacc = [0f32; 4];
         for (sb, blk) in w.chunks_exact(176).enumerate() {
-            let (d, dmin) = (h(blk, 0), h(blk, 2));
+            let (d, dmin) = h2(blk, 0);
             let scales = &blk[4..16];
             let qh = ld(blk.as_ptr().add(16));
             for g in 0..4 {
@@ -1144,7 +1162,7 @@ mod avx2 {
         let mut macc = [_mm256_setzero_ps(); 4];
         for (sb, blk) in w.chunks_exact(84).enumerate() {
             let scales = &blk[0..16];
-            let (d, dmin) = (h(blk, 80), h(blk, 82));
+            let (d, dmin) = h2(blk, 80);
             for half in 0..2 {
                 let q = ld(blk.as_ptr().add(16 + half * 32));
                 for j in 0..4 {
@@ -1409,7 +1427,7 @@ mod avx2 {
                 u16::from_le_bytes([blk[54], blk[55]]),
             ];
             let d_bits = (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
-            let d = f16::from_bits(d_bits).to_f32();
+            let d = f16_bits(d_bits);
             for ib in 0..8 {
                 let s16 = sc[ib / 2];
                 let sh = 6 * (ib % 2);
