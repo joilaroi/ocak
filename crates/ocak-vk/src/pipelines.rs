@@ -297,6 +297,10 @@ pub(crate) struct Pipelines {
     pub(crate) qmmq: Vec<PipelineBundle>,
     /// The same with the smaller tile, for short prompts. Empty where `qmmq` has it already.
     pub(crate) qmmq_short: Vec<PipelineBundle>,
+    /// The same on the matrix units (`coopmat`), empty unless that path is on.
+    pub(crate) qmmqcm: Vec<PipelineBundle>,
+    /// Grouped (MoE) ones.
+    pub(crate) qmmqgcm: Vec<PipelineBundle>,
     /// qmm_q8 -DACT256 (same order as qmmq) and its 256-group quantizer (OCAK_PREFILL_Q256).
     pub(crate) qmmq256: Vec<PipelineBundle>,
     pub(crate) quant_q8_256: PipelineBundle,
@@ -481,6 +485,8 @@ impl Pipelines {
         .chain(self.qmvi.iter())
         .chain(self.qmmq.iter())
         .chain(self.qmmq_short.iter())
+        .chain(self.qmmqcm.iter())
+        .chain(self.qmmqgcm.iter())
         .chain(self.qmmq256.iter())
         .chain(self.qmvq.iter())
         .chain(self.qmvqr.iter())
@@ -542,6 +548,7 @@ pub(crate) fn build_pipeline(
     push_size: u32,
     use_push_desc: bool,
     required_sg: u32,
+    full_sg: bool,
     cache: vk::PipelineCache,
 ) -> Result<PipelineBundle, VkError> {
     assert_eq!(spv_bytes.len() % 4, 0);
@@ -596,6 +603,9 @@ pub(crate) fn build_pipeline(
         if required_sg != 0 {
             stage = stage.push_next(&mut sg_req);
         }
+        if full_sg {
+            stage = stage.flags(vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS);
+        }
         let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
         let pipeline = dev.create_compute_pipelines(cache, &ci, None).map_err(|(_, e)| {
             dev.destroy_pipeline_layout(layout, None);
@@ -629,6 +639,7 @@ impl Pipelines {
         attn16: AttnSg16,
         attn16_pin: bool,
         row_tiles: bool,
+        coopmat: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         // The packed fp16 build of a module on AMD, where it was measured (GCN 5: up to 3.5x, RDNA2: 1.02-1.3x per prompt).
@@ -660,7 +671,7 @@ impl Pipelines {
                 Sg32Policy::SparseAttn => name == "attn_sparse",
                 Sg32Policy::None => false,
             };
-            build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, cache)
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, if sg32 { 32 } else { 0 }, false, cache)
         };
         macro_rules! qmmq_short {
             ($($fmt:literal)*) => {
@@ -677,12 +688,12 @@ impl Pipelines {
             } else {
                 0
             };
-            build_pipeline(device, spv, name, nb, pc, use_push_desc, req, cache)
+            build_pipeline(device, spv, name, nb, pc, use_push_desc, req, false, cache)
         };
         // Prompt attention with `OCAK_VK_ATTN_SG16`, likewise: every build it is used for reduces over 4 to 16 lanes.
         let bp_attn = |spv: &[u8], name: &'static str, nb: u32, pc: u32| {
             if attn16_pin {
-                build_pipeline(device, spv, name, nb, pc, use_push_desc, 16, cache)
+                build_pipeline(device, spv, name, nb, pc, use_push_desc, 16, false, cache)
             } else {
                 bp(spv, name, nb, pc)
             }
@@ -1491,6 +1502,18 @@ impl Pipelines {
                 bp(qmm_spv!("/qmmq256_mxfp4.spv", "/qmmq256_16_mxfp4.spv"), "qmmq256_mxfp4", 5, 40)?,
                 bp(qmm_spv!("/qmmq256_q2_0.spv", "/qmmq256_16_q2_0.spv"), "qmmq256_q2_0", 5, 40)?,
             ],
+            qmmqcm: coopmat
+                .then_some(crate::coopmat::DENSE)
+                .into_iter()
+                .flatten()
+                .map(|&(name, spv)| build_pipeline(device, spv, name, 5, 40, use_push_desc, crate::coopmat::SGS, true, cache))
+                .collect::<Result<_, _>>()?,
+            qmmqgcm: coopmat
+                .then_some(crate::coopmat::GROUPED)
+                .into_iter()
+                .flatten()
+                .map(|&(name, spv)| build_pipeline(device, spv, name, 6, 52, use_push_desc, crate::coopmat::SGS, true, cache))
+                .collect::<Result<_, _>>()?,
             qmmq: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q4_k.spv")), "qmmq_q4_k", 5, 40)?,
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmq_q5_k.spv")), "qmmq_q5_k", 5, 40)?,

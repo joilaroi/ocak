@@ -1681,6 +1681,8 @@ fn vk_qmm_tiled_bench() {
         WType::IQ4XS,
         WType::IQ4NL,
         WType::NVFP4,
+        WType::Q5_1,
+        WType::MXFP4,
     ] {
         if only.as_deref().is_some_and(|o| !o.split(',').any(|t| t == format!("{wt:?}"))) {
             continue;
@@ -2141,8 +2143,16 @@ fn vk_decode_shapes_bench() {
 
 #[test]
 fn vk_qmm_grouped_matches_qmv() {
+    // The matrix units, when on, take over above 128 tokens.
+    for batch in [45, 150] {
+        qmm_grouped_matches_qmv(batch);
+    }
+}
+
+fn qmm_grouped_matches_qmv(batch: usize) {
     let c = VkContext::new().expect("vulkan init");
-    let (k, m, n_exp, n_used, batch) = (512usize, 70usize, 6usize, 2usize, 45usize);
+    eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
+    let (k, m, n_exp, n_used) = (512usize, 70usize, 6usize, 2usize);
     let mut s = 0x9E37_79B9u64;
     let mut next = || -> u32 {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2185,13 +2195,20 @@ fn vk_qmm_grouped_matches_qmv() {
         WType::IQ1M,
         WType::Q5_0,
         WType::Q4_0,
+        WType::Q5K,
+        WType::Q2K,
+        WType::Q3K,
+        WType::IQ4XS,
+        WType::Q5_1,
+        WType::MXFP4,
     ]
     .into_iter()
     .flat_map(|wt| [(wt, false), (wt, true)])
     {
         let rb = wt.row_bytes(k as u32) as usize;
         let slice = m * rb;
-        let raw: Vec<u8> = (0..n_exp * slice).map(|_| (next() & 0x3F) as u8).collect();
+        let mut raw: Vec<u8> = (0..n_exp * slice).map(|_| (next() & 0x3F) as u8).collect();
+        fix_mxfp4_exponents(wt, &mut raw);
         let bw = c.create_device_buffer(raw.len() as u64).unwrap();
         c.upload(&bw, 0, &raw).unwrap();
         // Expert mode: entry e = t * n_used + slot reads X row t.
@@ -2236,6 +2253,7 @@ fn vk_qmm_grouped_matches_qmv() {
         c.download(&by_g, 0, bytemuck::cast_slice_mut(&mut yg)).unwrap();
         c.download(&by_r, 0, bytemuck::cast_slice_mut(&mut yr)).unwrap();
         let scale = yr.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+        assert!(scale > 1e-3, "{wt:?}: values too small to compare");
         // fp16 tiles: ~5e-4 of scale; int8 activations: ~2e-4 mean, up to ~1e-2 per element.
         let tol = if mmq && qmmq_index(wt).is_some() { 2e-2 } else { 3e-3 };
         for i in 0..n_ent * m {
@@ -2579,12 +2597,30 @@ fn vk_qmm_tiled_matches_qmv() {
     }
 }
 
+/// Gives random MXFP4 blocks (an exponent byte, then 16 bytes of values) the exponents of real weights. With random ones all
+/// products are far below the tolerance, and a kernel that returns zeros passes.
+fn fix_mxfp4_exponents(wt: WType, raw: &mut [u8]) {
+    if wt == WType::MXFP4 {
+        for b in raw.chunks_exact_mut(17) {
+            b[0] = 112 + (b[0] & 0x0F);
+        }
+    }
+}
+
 #[test]
 fn vk_qmm_int8_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
+    eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
     // m and batch not multiples of the 64x128 tile; k spans two 256-blocks. The second shape
-    // (small m, large k) takes the split-K path; the others are short prompts (one narrow tile).
-    for (k, m, batch) in [(512usize, 70usize, 150usize), (4608, 48, 200), (512, 70, 75), (4608, 48, 128)] {
+    // (small m, large k) takes the split-K path; the third and fourth are short prompts (one narrow tile).
+    for (k, m, batch) in [
+        (512usize, 70usize, 150usize),
+        (4608, 48, 200),
+        (512, 70, 75),
+        (4608, 48, 128),
+        (512, 64, 512),
+        (2560, 129, 257),
+    ] {
         let mut s = 0x0BAD_F00Du64;
         let mut next_u8 = || -> u8 {
             s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2602,7 +2638,11 @@ fn vk_qmm_int8_matches_qmv() {
             .collect();
         let bx = c.create_device_buffer((x.len() * 4) as u64).unwrap();
         c.upload(&bx, 0, bytemuck::cast_slice(&x)).unwrap();
-        let by_a = c.create_device_buffer((batch * m * 4) as u64).unwrap();
+        // Filled with a marker, plus a margin: rows the kernel skips and writes past the end both show.
+        const UNWRITTEN: f32 = -777.0;
+        const MARGIN: usize = 1024;
+        let marks = vec![UNWRITTEN; batch * m + MARGIN];
+        let by_a = c.create_device_buffer((marks.len() * 4) as u64).unwrap();
         let by_b = c.create_device_buffer((batch * m * 4) as u64).unwrap();
         let by_ref = c.create_device_buffer((batch * m * 4) as u64).unwrap();
         for wt in [
@@ -2627,11 +2667,14 @@ fn vk_qmm_int8_matches_qmv() {
             WType::Q5_0,
             WType::Q4_0,
             WType::Q5_1,
+            WType::MXFP4,
         ] {
             let rb = wt.row_bytes(k as u32) as usize;
-            let raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();
+            let mut raw: Vec<u8> = (0..m * rb).map(|_| next_u8() & 0x3F).collect();
+            fix_mxfp4_exponents(wt, &mut raw);
             let bw = c.create_device_buffer(raw.len() as u64).unwrap();
             c.upload(&bw, 0, &raw).unwrap();
+            c.upload(&by_a, 0, bytemuck::cast_slice(&marks)).unwrap();
             let mut rec = c.begin();
             rec.set_defer_barriers(true);
             assert!(rec.qmm_int8(wt, &bw, 0, &bx, 0, &by_a, 0, k as u32, m as u32, batch as u32));
@@ -2644,15 +2687,23 @@ fn vk_qmm_int8_matches_qmv() {
             }
             rec.barrier();
             rec.finish_and_wait().unwrap();
-            let mut ya = vec![0f32; batch * m];
+            let mut ya = vec![0f32; marks.len()];
             let mut yb = vec![0f32; batch * m];
             let mut yr = vec![0f32; batch * m];
             c.download(&by_a, 0, bytemuck::cast_slice_mut(&mut ya)).unwrap();
             c.download(&by_b, 0, bytemuck::cast_slice_mut(&mut yb)).unwrap();
             c.download(&by_ref, 0, bytemuck::cast_slice_mut(&mut yr)).unwrap();
+            let past = ya.split_off(batch * m);
+            assert!(
+                past.iter().all(|&v| v == UNWRITTEN),
+                "{wt:?} k={k} m={m} batch={batch}: wrote past the output"
+            );
+            let skipped = ya.iter().filter(|&&v| v == UNWRITTEN).count();
+            assert_eq!(skipped, 0, "{wt:?} k={k} m={m} batch={batch}: values never written");
             assert_eq!(ya, yb, "{wt:?}: reused quantization differs");
             // int8 activations (like llama.cpp's q8_1 MMQ): error ~ amax/254 per element.
             let scale = yr.iter().fold(0f32, |a, v| a.max(v.abs())).max(1e-3);
+            assert!(scale > 1e-3, "{wt:?}: values too small to compare");
             let mut sum_err = 0f64;
             for i in 0..batch * m {
                 let e = (ya[i] - yr[i]).abs();

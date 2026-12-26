@@ -46,6 +46,8 @@ pub struct VkContext {
     pub(crate) subgroup_size: u32,
     pub(crate) vram_bytes: u64,
     pub(crate) use_tn16: bool,
+    /// Prefill matmuls on the matrix units (`coopmat::pick`): `false` unless asked for on RDNA4.
+    pub(crate) coopmat: bool,
     /// Whether batched prefill matmuls use the int8 dot-product kernel (`select::use_mmq_prefill`).
     pub(crate) use_mmq_prefill: bool,
     /// Whether matvecs for several tokens take 4 rows per subgroup (`select::row_tiles`).
@@ -645,7 +647,11 @@ impl VkContext {
             } else {
                 false
             };
+            let coopmat = crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
             let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
+            if coopmat {
+                dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            }
             if use_push_desc {
                 dev_exts.push(ash::khr::push_descriptor::NAME.as_ptr());
             }
@@ -752,11 +758,15 @@ impl VkContext {
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
                 .shader_float16(true)
+                .vulkan_memory_model(coopmat)
+                // With the memory model on, the atomics and barriers of the other shaders need this too.
+                .vulkan_memory_model_device_scope(coopmat)
                 .timeline_semaphore(copy_family.is_some());
             // shaderIntegerDotProduct is a required Vulkan 1.3 feature (int8 dot matmul).
             let mut feat13 = vk::PhysicalDeviceVulkan13Features::default()
                 .shader_integer_dot_product(true)
-                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin);
+                .subgroup_size_control(sg_policy != Sg32Policy::None || dn16_pin || attn16_pin || coopmat)
+                .compute_full_subgroups(coopmat);
             let mut feat2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut feat12).push_next(&mut feat13);
             let mut mixed = MixedDotFeatures {
                 f16_acc32: 1,
@@ -765,6 +775,10 @@ impl VkContext {
             if has_mixed_dot {
                 mixed.p_next = feat2.p_next;
                 feat2.p_next = &mut mixed as *mut MixedDotFeatures as *mut std::ffi::c_void;
+            }
+            let mut cm_feat = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default().cooperative_matrix(true);
+            if coopmat {
+                feat2 = feat2.push_next(&mut cm_feat);
             }
             let dci = vk::DeviceCreateInfo::default()
                 .queue_create_infos(&qci)
@@ -815,6 +829,7 @@ impl VkContext {
                 attn16,
                 attn16_pin,
                 row_tiles || cfg!(test),
+                coopmat,
                 cache,
             );
             if cache != vk::PipelineCache::null() {
@@ -950,6 +965,7 @@ impl VkContext {
                 subgroup_size,
                 vram_bytes,
                 use_tn16,
+                coopmat,
                 use_mmq_prefill,
                 row_tiles,
                 qmmt_min,

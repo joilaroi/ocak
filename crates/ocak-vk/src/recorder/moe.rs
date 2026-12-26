@@ -395,8 +395,9 @@ impl<'a> Recorder<'a> {
                         cols,
                     ];
                     let q8 = self.ctx.q8_scratch;
+                    let p = &self.ctx.pipelines;
                     self.dispatch_raw(
-                        &self.ctx.pipelines.qmmqg[qi],
+                        p.qmmqgcm.get(qi).filter(|_| cols > QMMT_BN).unwrap_or(&p.qmmqg[qi]),
                         &[w.buf, q8, q8, y.buf, self.ctx.iq_buf, lbuf],
                         bytemuck::cast_slice(&pc),
                         m.div_ceil(QMMT_BM),
