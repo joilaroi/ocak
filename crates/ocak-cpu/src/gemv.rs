@@ -591,6 +591,53 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
     gemv_f32(ty, w, x, y, k, m)
 }
 
+#[derive(Copy, Clone)]
+struct SyncMutF32(*mut f32);
+// SAFETY: Only used when parallel tasks write to strictly disjoint row ranges `r0..r1` within each `ys[t * m .. (t+1) * m]`.
+unsafe impl Sync for SyncMutF32 {}
+unsafe impl Send for SyncMutF32 {}
+
+/// Run `rows_tile_dot8_q8` over row range `r0..r0+n_rows` in cache-friendly 16-row blocks, writing
+/// contiguous 16-float strips directly to `ys[t * m + r]` (zero intermediate buffer, zero transpose).
+#[inline]
+fn gemm_rows_dot8(
+    ty: GgmlType,
+    w: &[u8],
+    rb: usize,
+    batch: &crate::q8::Q8Batch,
+    ys_ptr: SyncMutF32,
+    m: usize,
+    r0: usize,
+    n_rows: usize,
+) {
+    const RB_TILE: usize = 16;
+    let mut buf = [[0.0f32; 8]; RB_TILE];
+    let n = batch.n_tokens;
+    let mut off_r = 0usize;
+    while off_r < n_rows {
+        let rows = (n_rows - off_r).min(RB_TILE);
+        let r_base = r0 + off_r;
+        let w_sub = &w[r_base * rb..(r_base + rows) * rb];
+        for tile in 0..batch.n_tiles {
+            crate::q8::rows_tile_dot8_q8(ty, w_sub, rb, rows, batch, tile, &mut buf[..rows]);
+            let t0 = tile * 8;
+            let rem = (n - t0).min(8);
+            // SAFETY: Caller guarantees `[r0..r0+n_rows]` is disjoint across all concurrent workers
+            // and `ys` has length `>= n * m`.
+            unsafe {
+                let base = ys_ptr.0;
+                for j in 0..rem {
+                    let dst = base.add((t0 + j) * m + r_base);
+                    for i in 0..rows {
+                        *dst.add(i) = buf[i][j];
+                    }
+                }
+            }
+        }
+        off_r += rows;
+    }
+}
+
 /// Batched `gemv`: `ys[t*m + r] = dot(W row r, xs[t*k..])` for `n` activation vectors. Each weight row is read from
 /// memory once and reused for all `n` tokens (it stays in L1), so prefill stops re-streaming the weights per token.
 pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usize, n: usize) {
@@ -599,8 +646,27 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
     }
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
     assert!(w.len() >= rb * m && ys.len() >= n * m && xs.len() >= n * k);
-    let mut rt = vec![0f32; m * n]; // [row][token], so a chunk of rows is contiguous
     let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32);
+    if q8 && crate::q8::has_dot8(ty) {
+        let ys_ptr = SyncMutF32(ys.as_mut_ptr());
+        crate::q8::with_batch(xs, k, n, true, |batch| {
+            if m <= 64 {
+                gemm_rows_dot8(ty, w, rb, batch, ys_ptr, m, 0, m);
+            } else {
+                let n_threads = rayon::current_num_threads().max(1);
+                // Align chunks to 16 rows (64-byte cache line in `ys[t * m + r]`) and avoid fine-grained stealing.
+                let chunk = (m.div_ceil(n_threads * 2).max(16) + 15) & !15;
+                let n_chunks = m.div_ceil(chunk);
+                (0..n_chunks).into_par_iter().for_each(|ci| {
+                    let r0 = ci * chunk;
+                    let n_rows = (m - r0).min(chunk);
+                    gemm_rows_dot8(ty, w, rb, batch, ys_ptr, m, r0, n_rows);
+                });
+            }
+        });
+        return;
+    }
+    let mut rt = vec![0f32; m * n]; // [row][token], so a chunk of rows is contiguous
     let acts: Vec<crate::q8::Q8Act> = if q8 {
         (0..n)
             .map(|t| {
@@ -646,6 +712,13 @@ pub fn gemm_serial(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize,
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
     assert!(w.len() >= rb * m && ys.len() >= n * m && xs.len() >= n * k);
     let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32);
+    if q8 && crate::q8::has_dot8(ty) {
+        let ys_ptr = SyncMutF32(ys.as_mut_ptr());
+        crate::q8::with_batch(xs, k, n, false, |batch| {
+            gemm_rows_dot8(ty, w, rb, batch, ys_ptr, m, 0, m);
+        });
+        return;
+    }
     let acts: Vec<crate::q8::Q8Act> = if q8 {
         (0..n)
             .map(|t| {
