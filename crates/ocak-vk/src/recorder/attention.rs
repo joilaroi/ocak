@@ -1086,6 +1086,13 @@ impl<'a> Recorder<'a> {
             );
             return;
         };
+        let cm = self.ctx.pipelines.attention_prefill_cm.as_ref();
+        let (pipe, rows) = match cm {
+            Some(cm) if crate::coopmat_attn::fits(head_dim, group, sliding_window, self.attn_sinks.is_some()) => {
+                (cm, crate::coopmat_attn::ROWS)
+            }
+            _ => (pipe, rows),
+        };
         let has_sinks = self.attn_sinks.is_some() as u32;
         let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
         let pc = [
