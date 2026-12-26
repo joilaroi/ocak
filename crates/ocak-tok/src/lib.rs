@@ -134,7 +134,7 @@ mod tests {
             let iters = 3;
             let mut allowed = 0;
             for _ in 0..iters {
-                let bits = g.build_mask(&tok, n);
+                let (bits, _) = g.build_mask(&tok, n);
                 allowed = bits.iter().map(|w| w.count_ones() as usize).sum::<usize>();
             }
             eprintln!(
