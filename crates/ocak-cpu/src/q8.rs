@@ -2645,7 +2645,12 @@ pub fn has_dot8(ty: GgmlType) -> bool {
 /// Caller ensures `has_dot8(ty)`, `enabled()`, `w.len() >= n_rows * rb`, `out.len() >= n_rows`.
 #[cfg(target_arch = "x86_64")]
 pub fn rows_tile_dot8_q8(ty: GgmlType, w: &[u8], rb: usize, n_rows: usize, batch: &Q8Batch, tile: usize, out: &mut [[f32; 8]]) {
-    assert!(w.len() >= n_rows * rb && out.len() >= n_rows && tile < batch.n_tiles);
+    assert!(
+        w.len() >= n_rows * rb
+            && out.len() >= n_rows
+            && tile < batch.n_tiles
+            && ty.row_bytes(batch.n_blocks * 32) == Some(rb)
+    );
     let q_off = tile * batch.n_blocks * 256;
     let s_off = tile * batch.n_blocks * 8;
     unsafe {

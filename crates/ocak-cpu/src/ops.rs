@@ -10,12 +10,8 @@ thread_local! {
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn rms_norm_avx2(x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
+unsafe fn rms_norm_raw_avx2(xp: *const f32, wp: *const f32, op: *mut f32, n: usize, eps: f32) {
     use std::arch::x86_64::*;
-    let n = x.len();
-    let xp = x.as_ptr();
-    let wp = w.as_ptr();
-    let op = out.as_mut_ptr();
     let mut a0 = _mm256_setzero_ps();
     let mut a1 = _mm256_setzero_ps();
     let mut i = 0usize;
@@ -66,7 +62,7 @@ pub fn rms_norm(x: &[f32], w: &[f32], out: &mut [f32], eps: f32) {
     #[cfg(target_arch = "x86_64")]
     if n >= 16 && w.len() >= n && out.len() >= n && is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
         // SAFETY: feature-detected avx2+fma and lengths verified above.
-        unsafe { rms_norm_avx2(x, w, out, eps) };
+        unsafe { rms_norm_raw_avx2(x.as_ptr(), w.as_ptr(), out.as_mut_ptr(), n, eps) };
         return;
     }
     // 8-way unrolled sum-of-squares breaks the serial FP add latency chain for SIMD auto-vectorization.
@@ -941,11 +937,10 @@ pub fn rms_norm_heads(x: &mut [f32], w: &[f32], n_heads: usize, head_dim: usize,
         let sl = &mut x[h * head_dim..(h + 1) * head_dim];
         #[cfg(target_arch = "x86_64")]
         if use_avx2 {
-            // SAFETY: feature-detected avx2+fma; rms_norm_avx2 reads `sl` before writing `sl` elementwise.
+            // SAFETY: feature-detected avx2+fma; raw pointers derived from `sl` avoid aliasing `&`/`&mut` references.
             unsafe {
-                let ptr = sl.as_ptr();
-                let ro = std::slice::from_raw_parts(ptr, head_dim);
-                rms_norm_avx2(ro, w, sl, eps);
+                let p = sl.as_mut_ptr();
+                rms_norm_raw_avx2(p as *const f32, w.as_ptr(), p, head_dim, eps);
             }
             continue;
         }
@@ -1262,6 +1257,9 @@ pub fn deltanet_batch(
     eps: f32,
 ) {
     assert!(k_conv >= 2);
+    if n == 0 {
+        return;
+    }
     let conv_ch = (2 * n_k_heads + n_v_heads) * head_dim;
     let v_dim = n_v_heads * head_dim;
     let k_total = n_k_heads * head_dim;

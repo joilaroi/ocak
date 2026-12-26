@@ -653,11 +653,11 @@ pub fn gemv_multi(x: &[f32], k: usize, targets: &mut [(GgmlType, &[u8], &mut [f3
 /// Compute multiple `gemm` outputs sharing the exact same input batch `xs` (`n` vectors of width `k`)
 /// in a single `Q8Batch` quantization and a single Rayon parallel dispatch (zero heap allocation).
 pub fn gemm_multi(xs: &[f32], k: usize, n: usize, targets: &mut [(GgmlType, &[u8], &mut [f32], usize)]) {
+    if n == 0 || targets.is_empty() {
+        return;
+    }
     if n == 1 {
         return gemv_multi(xs, k, targets);
-    }
-    if targets.is_empty() {
-        return;
     }
     let all_dot8 =
         crate::q8::enabled() && k.is_multiple_of(32) && targets.iter().all(|(ty, _, _, _)| crate::q8::has_dot8(*ty));
