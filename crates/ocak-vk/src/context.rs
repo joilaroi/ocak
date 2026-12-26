@@ -648,6 +648,7 @@ impl VkContext {
                 false
             };
             let coopmat = crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
+            let coopmat_attn = crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
             let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
             if coopmat {
                 dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -830,6 +831,7 @@ impl VkContext {
                 attn16_pin,
                 row_tiles || cfg!(test),
                 coopmat,
+                coopmat_attn,
                 cache,
             );
             if cache != vk::PipelineCache::null() {

@@ -292,6 +292,8 @@ pub(crate) struct Pipelines {
     pub(crate) attention_prefill_q: Vec<(u32, PipelineBundle, u32)>,
     /// The same for contexts of up to `PREFILL_SHORT_KEYS` tokens.
     pub(crate) attention_prefill_short: Option<(u32, PipelineBundle, u32)>,
+    /// Prefill attention on the matrix units (`coopmat_attn`), `None` unless that path is on.
+    pub(crate) attention_prefill_cm: Option<PipelineBundle>,
     pub(crate) argmax: PipelineBundle,
     pub(crate) sum_splits: PipelineBundle,
     pub(crate) quant_q8: PipelineBundle,
@@ -504,6 +506,7 @@ impl Pipelines {
         .chain(self.attention_prefill_512.iter())
         .chain(self.attention_prefill_q.iter().map(|(_, p, _)| p))
         .chain(self.attention_prefill_short.iter().map(|(_, p, _)| p))
+        .chain(self.attention_prefill_cm.iter())
         .chain(self.qmmqg.iter())
         .chain(std::iter::once(&self.quant_swiglu_q8))
         .chain([
@@ -643,6 +646,7 @@ impl Pipelines {
         attn16_pin: bool,
         row_tiles: bool,
         coopmat: bool,
+        coopmat_attn: bool,
         cache: vk::PipelineCache,
     ) -> Result<Self, VkError> {
         // The packed fp16 build of a module on AMD, where it was measured (GCN 5: up to 3.5x, RDNA2: 1.02-1.3x per prompt).
@@ -1353,6 +1357,23 @@ impl Pipelines {
             },
             attention_prefill_256_f2: if has_mixed_dot && shared_max >= PREFILL_256_SHARED {
                 Some(bp(kv_spv!("attention_prefill_256_f2"), "attention_prefill_256_f2", 5, 52)?)
+            } else {
+                None
+            },
+            attention_prefill_cm: if coopmat_attn {
+                let spv = include_bytes!(concat!(env!("OUT_DIR"), "/attention_prefill_cm_128.spv"));
+                let wave = crate::coopmat_attn::WAVE;
+                Some(build_pipeline(
+                    device,
+                    spv,
+                    "attention_prefill_cm_128",
+                    5,
+                    52,
+                    use_push_desc,
+                    wave,
+                    true,
+                    cache,
+                )?)
             } else {
                 None
             },

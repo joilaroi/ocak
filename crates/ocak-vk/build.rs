@@ -208,6 +208,8 @@ fn main() {
         ),
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),
         ("attention_prefill_256", "shaders/attention_prefill.comp", &["-DHDMAX=256"]),
+        // On RDNA4's matrix units (src/coopmat_attn.rs), 8-bit KV only.
+        ("attention_prefill_cm_128", "shaders/attention_prefill_cm.comp", &[]),
         (
             "attention_prefill_512",
             "shaders/attention_prefill.comp",

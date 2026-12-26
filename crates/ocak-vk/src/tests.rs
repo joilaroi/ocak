@@ -1930,6 +1930,85 @@ fn vk_attention_prefill_matches_batch() {
     }
 }
 
+/// Needs `OCAK_QMM_COOPMAT=1 OCAK_ATTN_COOPMAT=1` on RDNA4, passes without checking anything elsewhere.
+#[test]
+fn vk_attention_prefill_coopmat_matches_batch() {
+    let c = VkContext::new().expect("vulkan init");
+    if c.pipelines.attention_prefill_cm.is_none() {
+        eprintln!("skipped: no prefill attention on the matrix units");
+        return;
+    }
+    let mut s = 0x51ED_2701u64;
+    let mut rnd = || -> f32 {
+        s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        ((s >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+    };
+    // (n_heads, n_kv_heads, head_dim, pos0, n_tok, sliding_window, softcap, vis_end, query range)
+    for &(nh, nkv, hd, pos0, ntok, sw, softcap, vis, qr) in &[
+        (16u32, 4u32, 128u32, 37u32, 75u32, 0u32, 0.0f32, 0u32, 2.0f32),
+        // One token, one head per KV head, a partial tile of keys
+        (8, 8, 128, 0, 1, 0, 0.0, 0, 2.0),
+        (8, 8, 128, 0, 70, 0, 0.0, 0, 2.0),
+        // Heads per KV head that do not divide the 64 rows
+        (12, 4, 128, 500, 70, 0, 0.0, 0, 2.0),
+        (32, 8, 128, 1000, 512, 0, 0.0, 0, 2.0),
+        // Large queries: one key takes nearly all the weight
+        (16, 4, 128, 1000, 75, 0, 0.0, 0, 60.0),
+        (16, 4, 128, 37, 75, 0, 50.0, 0, 2.0),
+        (8, 4, 128, 0, 70, 0, 0.0, 40, 2.0),
+    ] {
+        let n_ctx = (pos0 + ntok) as usize;
+        let n_pages = n_ctx.div_ceil(16);
+        // Paged KV cache (whichever layout is active) with a shuffled page table, filled through kv_write.
+        let kv_dim = (nkv * hd) as usize;
+        let pt: Vec<u32> = (0..n_pages as u32).rev().collect();
+        let kf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let vf: Vec<f32> = (0..n_ctx * kv_dim).map(|_| rnd()).collect();
+        let bk = c.create_device_buffer((kf.len() * 4) as u64).unwrap();
+        let bv = c.create_device_buffer((vf.len() * 4) as u64).unwrap();
+        c.upload(&bk, 0, bytemuck::cast_slice(&kf)).unwrap();
+        c.upload(&bv, 0, bytemuck::cast_slice(&vf)).unwrap();
+        let qv: Vec<f32> = (0..(ntok * nh * hd) as usize).map(|_| rnd() * qr).collect();
+        let bkv = c
+            .create_device_buffer((n_pages * kv_page_words(nkv as usize, hd as usize) * 4) as u64)
+            .unwrap();
+        let bpt = c.create_device_buffer((pt.len() * 4).max(16) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&pt)).unwrap();
+        let bq = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq, 0, bytemuck::cast_slice(&qv)).unwrap();
+        // The Hadamard KV layouts rotate the queries in place: each kernel gets its own copy.
+        let bq2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        c.upload(&bq2, 0, bytemuck::cast_slice(&qv)).unwrap();
+        // Rows after the output must stay as they are.
+        let guard = vec![7.0f32; 64 * hd as usize];
+        let bo1 = c.create_device_buffer(((qv.len() + guard.len()) * 4) as u64).unwrap();
+        c.upload(&bo1, (qv.len() * 4) as u64, bytemuck::cast_slice(&guard)).unwrap();
+        let bo2 = c.create_device_buffer((qv.len() * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.set_attn_softcap(softcap);
+        rec.set_attn_vis_end(vis);
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd, n_ctx as u32);
+        rec.barrier();
+        rec.attention_prefill(&bq, 0, &bkv, 0, &bpt, 0, &bo1, 0, nh, nkv, hd, pos0, sw, ntok);
+        rec.attention_batch(&bq2, 0, &bkv, 0, &bpt, 0, &bo2, 0, nh, nkv, hd, pos0, sw, ntok);
+        rec.finish_and_wait().unwrap();
+        let mut o1 = vec![0f32; qv.len() + guard.len()];
+        let mut o2 = vec![0f32; qv.len()];
+        c.download(&bo1, 0, bytemuck::cast_slice_mut(&mut o1)).unwrap();
+        c.download(&bo2, 0, bytemuck::cast_slice_mut(&mut o2)).unwrap();
+        assert!(
+            o1[qv.len()..] == guard[..],
+            "attention_prefill_cm wrote past its output: ntok={ntok}"
+        );
+        let maxerr = o1.iter().zip(&o2).fold(0f32, |a, (x, y)| a.max((x - y).abs()));
+        eprintln!("nh={nh} nkv={nkv} pos0={pos0} ntok={ntok} softcap={softcap} vis={vis} qr={qr}: max err {maxerr:.2e}");
+        assert!(
+            maxerr < 2e-3,
+            "attention_prefill_cm mismatch nh={nh} nkv={nkv} hd={hd} pos0={pos0} ntok={ntok} sw={sw} softcap={softcap}: max err {maxerr}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "benchmark"]
 fn vk_attention_prefill_bench() {
