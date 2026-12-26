@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ocak_cpu::{gemv, ops};
+use rayon::prelude::*;
 use ocak_gguf::{quant::dequantize_row, GgufFile, TensorInfo};
 
 use crate::exec::{EngineError, Executor, Out};
@@ -623,17 +624,35 @@ impl Executor for NemotronHCpuExec {
                     let ud = self.g.tensor_data(up_exps);
                     let dd = self.g.tensor_data(down_exps);
                     let (us, dsl) = (ud.len() / n_exp, dd.len() / n_exp);
-                    let mut eu = vec![0.0f32; nf];
-                    let mut ed = vec![0.0f32; dout];
                     let mut acc = vec![0.0f32; dout];
-                    for &(e, _) in &order {
-                        gemv(up_exps.ty, &ud[e * us..(e + 1) * us], &xin, &mut eu, din, nf);
-                        eu.iter_mut().for_each(|v| *v = relu2(*v));
-                        gemv(down_exps.ty, &dd[e * dsl..(e + 1) * dsl], &eu, &mut ed, nf, dout);
+                    let use_shared_q8 = ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(up_exps.ty) && din.is_multiple_of(32);
+                    let u_rb = up_exps.row_bytes();
+                    let shared_act = if use_shared_q8 {
+                        let mut a = ocak_cpu::q8::Q8Act::default();
+                        a.quantize(&xin[..din]);
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    let parts: Vec<(usize, Vec<f32>)> = order
+                        .par_iter()
+                        .map(|&(e, _)| {
+                            let mut eu = vec![0.0f32; nf];
+                            let mut ed = vec![0.0f32; dout];
+                            let uw = &ud[e * us..(e + 1) * us];
+                            if let Some(a) = shared_act.as_ref() {
+                                ocak_cpu::q8::rows_dot_q8(up_exps.ty, uw, u_rb, a, &mut eu);
+                            } else {
+                                ocak_cpu::gemv::gemv_serial(up_exps.ty, uw, &xin, &mut eu, din, nf);
+                            }
+                            eu.iter_mut().for_each(|v| *v = relu2(*v));
+                            ocak_cpu::gemv::gemv_serial(down_exps.ty, &dd[e * dsl..(e + 1) * dsl], &eu, &mut ed, nf, dout);
+                            (e, ed)
+                        })
+                        .collect();
+                    for (e, ed) in parts {
                         let w = probs[e] * mult;
-                        for i in 0..dout {
-                            acc[i] += w * ed[i];
-                        }
+                        ops::axpy_f32(&mut acc, &ed, w);
                     }
                     match latent_up {
                         Some(lu) => self.mv(lu, &acc, &mut upd),

@@ -2575,13 +2575,7 @@ impl XingExec {
                     let mut mx = f32::NEG_INFINITY;
                     for t in 0..=pos {
                         let kc = &kv_slice[t * hd..(t + 1) * hd];
-                        let mut dot = 0f32;
-                        for i in 0..latent {
-                            dot += ql[i] * kc[i];
-                        }
-                        for i in 0..n_rot {
-                            dot += qp[i] * kc[latent + i];
-                        }
+                        let dot = ops::dot_f32(ql, &kc[..latent]) + ops::dot_f32(qp, &kc[latent..latent + n_rot]);
                         let s = dot * kq_scale;
                         scores[t] = s;
                         if s > mx {
@@ -2598,9 +2592,7 @@ impl XingExec {
                     for t in 0..=pos {
                         let w = scores[t] * inv;
                         let vc = &kv_slice[t * hd..t * hd + latent];
-                        for i in 0..latent {
-                            ah[i] += w * vc[i];
-                        }
+                        ops::axpy_f32(ah, vc, w);
                     }
                 });
                 // Fused GPU Submit 3: 32x wv_b -> wo in ONE command buffer!
@@ -2647,9 +2639,7 @@ impl XingExec {
                     val_all.par_chunks_mut(vdim).enumerate().for_each(|(h, val_h)| {
                         let ah = &attn_lat[h * latent..(h + 1) * latent];
                         let wvb_h = &wv_b_raw[h * wv_b_stride..(h + 1) * wv_b_stride];
-                        for r in 0..vdim {
-                            val_h[r] = ocak_cpu::row_dot(wv_b_ti.ty, &wvb_h[r * wv_b_ti.row_bytes()..(r + 1) * wv_b_ti.row_bytes()], ah);
-                        }
+                        ocak_cpu::gemv::gemv_serial(wv_b_ti.ty, wvb_h, ah, val_h, latent, vdim);
                     });
                     #[cfg(feature = "vulkan")]
                     self.mv_hybrid(&self.layers[li].wo, self.layers[li].vk_wo.as_ref(), 0, &val_all, &mut block_out);
@@ -2668,20 +2658,12 @@ impl XingExec {
                     let qp = &q_full[h * c.key_dim + nope..h * c.key_dim + c.key_dim];
                     let mut ql = vec![0f32; latent];
                     let wkb_h = &wk_b_raw[h * wk_b_stride..(h + 1) * wk_b_stride];
-                    for r in 0..latent {
-                        ql[r] = ocak_cpu::row_dot(wk_b_ti.ty, &wkb_h[r * wk_b_ti.row_bytes()..(r + 1) * wk_b_ti.row_bytes()], qn);
-                    }
+                    ocak_cpu::gemv::gemv_serial(wk_b_ti.ty, wkb_h, qn, &mut ql, nope, latent);
                     let mut scores = vec![0f32; pos + 1];
                     let mut mx = f32::NEG_INFINITY;
                     for t in 0..=pos {
                         let kc = &kv_slice[t * hd..(t + 1) * hd];
-                        let mut dot = 0f32;
-                        for i in 0..latent {
-                            dot += ql[i] * kc[i];
-                        }
-                        for i in 0..n_rot {
-                            dot += qp[i] * kc[latent + i];
-                        }
+                        let dot = ops::dot_f32(&ql, &kc[..latent]) + ops::dot_f32(qp, &kc[latent..latent + n_rot]);
                         let s = dot * kq_scale;
                         scores[t] = s;
                         if s > mx {
@@ -2693,18 +2675,15 @@ impl XingExec {
                         *s = (*s - mx).exp();
                         sum += *s;
                     }
+                    let inv = 1.0 / sum;
                     let mut ah = vec![0f32; latent];
                     for t in 0..=pos {
-                        let w = scores[t] / sum;
+                        let w = scores[t] * inv;
                         let vc = &kv_slice[t * hd..t * hd + latent];
-                        for i in 0..latent {
-                            ah[i] += w * vc[i];
-                        }
+                        ops::axpy_f32(&mut ah, vc, w);
                     }
                     let wvb_h = &wv_b_raw[h * wv_b_stride..(h + 1) * wv_b_stride];
-                    for r in 0..vdim {
-                        val_h[r] = ocak_cpu::row_dot(wv_b_ti.ty, &wvb_h[r * wv_b_ti.row_bytes()..(r + 1) * wv_b_ti.row_bytes()], &ah);
-                    }
+                    ocak_cpu::gemv::gemv_serial(wv_b_ti.ty, wvb_h, &ah, val_h, latent, vdim);
                 });
                 #[cfg(feature = "vulkan")]
                 self.mv_hybrid(&self.layers[li].wo, self.layers[li].vk_wo.as_ref(), 0, &val_all, &mut block_out);
