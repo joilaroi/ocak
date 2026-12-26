@@ -573,22 +573,124 @@ pub fn gemv(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize
         let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
         assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
         crate::q8::with_quantized(&x[..k], |a| {
-            let dot_row = |r: usize| crate::q8::row_dot_q8(ty, &w[r * rb..(r + 1) * rb], a);
             if m <= 64 {
-                for (r, yv) in y[..m].iter_mut().enumerate() {
-                    *yv = dot_row(r);
-                }
+                crate::q8::rows_dot_q8(ty, &w[..m * rb], rb, a, &mut y[..m]);
             } else {
-                y[..m].par_chunks_mut(8).enumerate().for_each(|(ci, ys)| {
-                    for (i, yv) in ys.iter_mut().enumerate() {
-                        *yv = dot_row(ci * 8 + i);
-                    }
+                let chunk = if m >= 32768 { 128 } else { 32 };
+                y[..m].par_chunks_mut(chunk).enumerate().for_each(|(ci, ys)| {
+                    let r0 = ci * chunk;
+                    crate::q8::rows_dot_q8(ty, &w[r0 * rb..(r0 + ys.len()) * rb], rb, a, ys);
                 });
             }
         });
         return;
     }
     gemv_f32(ty, w, x, y, k, m)
+}
+
+/// Compute multiple `gemv` outputs sharing the exact same input vector `x` in a single
+/// activation quantization and a single Rayon parallel dispatch.
+pub fn gemv_multi(x: &[f32], k: usize, targets: &mut [(GgmlType, &[u8], &mut [f32], usize)]) {
+    if targets.is_empty() {
+        return;
+    }
+    let all_q8 = crate::q8::enabled() && k.is_multiple_of(32) && targets.iter().all(|(ty, _, _, _)| crate::q8::supported(*ty));
+    if !all_q8 {
+        for (ty, w, y, m) in targets.iter_mut() {
+            gemv(*ty, w, x, y, k, *m);
+        }
+        return;
+    }
+    let mut total_m = 0usize;
+    let mut rbs = [0usize; 8];
+    assert!(targets.len() <= rbs.len());
+    for (i, (ty, w, y, m)) in targets.iter().enumerate() {
+        let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+        assert!(w.len() >= rb * *m && y.len() >= *m && x.len() >= k);
+        rbs[i] = rb;
+        total_m += *m;
+    }
+    crate::q8::with_quantized(&x[..k], |a| {
+        if total_m <= 64 {
+            for (i, (ty, w, y, m)) in targets.iter_mut().enumerate() {
+                crate::q8::rows_dot_q8(*ty, &w[..*m * rbs[i]], rbs[i], a, &mut y[..*m]);
+            }
+            return;
+        }
+        // Build flat list of (target_idx, row_start, row_len) chunks of 32 rows across all targets.
+        let chunk = if total_m >= 32768 { 128 } else { 32 };
+        let mut jobs: Vec<(usize, usize, usize)> = Vec::with_capacity(total_m.div_ceil(chunk) + targets.len());
+        for (ti, (_, _, _, m)) in targets.iter().enumerate() {
+            let mut r0 = 0usize;
+            while r0 < *m {
+                let len = (*m - r0).min(chunk);
+                jobs.push((ti, r0, len));
+                r0 += len;
+            }
+        }
+        let y_ptrs: Vec<SyncMutF32> = targets.iter_mut().map(|(_, _, y, _)| SyncMutF32(y.as_mut_ptr())).collect();
+        let meta: Vec<(GgmlType, &[u8], usize)> = targets.iter().enumerate().map(|(i, (ty, w, _, _))| (*ty, *w, rbs[i])).collect();
+        jobs.par_iter().for_each(|&(ti, r0, len)| {
+            let (ty, w, rb) = meta[ti];
+            // SAFETY: Each `(ti, r0..r0+len)` slice is unique and disjoint within `targets[ti].2`.
+            let dst = unsafe { std::slice::from_raw_parts_mut(y_ptrs[ti].0.add(r0), len) };
+            crate::q8::rows_dot_q8(ty, &w[r0 * rb..(r0 + len) * rb], rb, a, dst);
+        });
+    });
+}
+
+/// Compute multiple `gemm` outputs sharing the exact same input batch `xs` (`n` vectors of width `k`)
+/// in a single `Q8Batch` quantization and a single Rayon parallel dispatch.
+pub fn gemm_multi(xs: &[f32], k: usize, n: usize, targets: &mut [(GgmlType, &[u8], &mut [f32], usize)]) {
+    if n == 1 {
+        return gemv_multi(xs, k, targets);
+    }
+    if targets.is_empty() {
+        return;
+    }
+    let all_dot8 =
+        crate::q8::enabled() && k.is_multiple_of(32) && targets.iter().all(|(ty, _, _, _)| crate::q8::has_dot8(*ty));
+    if !all_dot8 {
+        for (ty, w, ys, m) in targets.iter_mut() {
+            gemm(*ty, w, xs, ys, k, *m, n);
+        }
+        return;
+    }
+    let mut total_m = 0usize;
+    let mut rbs = [0usize; 8];
+    assert!(targets.len() <= rbs.len());
+    for (i, (ty, w, ys, m)) in targets.iter().enumerate() {
+        let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+        assert!(w.len() >= rb * *m && ys.len() >= n * *m && xs.len() >= n * k);
+        rbs[i] = rb;
+        total_m += *m;
+    }
+    let y_ptrs: Vec<SyncMutF32> = targets.iter_mut().map(|(_, _, ys, _)| SyncMutF32(ys.as_mut_ptr())).collect();
+    let meta: Vec<(GgmlType, &[u8], usize, usize)> =
+        targets.iter().enumerate().map(|(i, (ty, w, _, m))| (*ty, *w, rbs[i], *m)).collect();
+    crate::q8::with_batch(xs, k, n, true, |batch| {
+        if total_m <= 64 {
+            for (ti, &(ty, w, rb, m)) in meta.iter().enumerate() {
+                gemm_rows_dot8(ty, w, rb, batch, y_ptrs[ti], m, 0, m);
+            }
+            return;
+        }
+        let n_threads = rayon::current_num_threads().max(1);
+        let chunk = (total_m.div_ceil(n_threads * 2).max(16) + 15) & !15;
+        let mut jobs: Vec<(usize, usize, usize)> = Vec::with_capacity(total_m.div_ceil(chunk) + meta.len());
+        for (ti, &(_, _, _, m)) in meta.iter().enumerate() {
+            let mut r0 = 0usize;
+            while r0 < m {
+                let len = (m - r0).min(chunk);
+                jobs.push((ti, r0, len));
+                r0 += len;
+            }
+        }
+        jobs.par_iter().for_each(|&(ti, r0, len)| {
+            let (ty, w, rb, m) = meta[ti];
+            gemm_rows_dot8(ty, w, rb, batch, y_ptrs[ti], m, r0, len);
+        });
+    });
 }
 
 #[derive(Copy, Clone)]
