@@ -2143,9 +2143,16 @@ fn vk_decode_shapes_bench() {
 
 #[test]
 fn vk_qmm_grouped_matches_qmv() {
+    // The matrix units, when on, take over above 128 tokens.
+    for batch in [45, 150] {
+        qmm_grouped_matches_qmv(batch);
+    }
+}
+
+fn qmm_grouped_matches_qmv(batch: usize) {
     let c = VkContext::new().expect("vulkan init");
     eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
-    let (k, m, n_exp, n_used, batch) = (512usize, 70usize, 6usize, 2usize, 150usize);
+    let (k, m, n_exp, n_used) = (512usize, 70usize, 6usize, 2usize);
     let mut s = 0x9E37_79B9u64;
     let mut next = || -> u32 {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
