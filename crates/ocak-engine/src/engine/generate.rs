@@ -70,7 +70,7 @@ pub(super) fn token_logprob(tokenizer: &Tokenizer, raw: &[f32], tok: u32, k: usi
 
 /// For a drafted position: the token that must come next because the reasoning limit is reached. Without one, `logits`
 /// keep only what the JSON grammar allows. Plain greedy has no `logits` here, and nothing to constrain.
-fn constrain(
+pub(super) fn constrain(
     tok: &Tokenizer,
     gov: &mut Option<ThinkingGovernor>,
     json: &mut Option<JsonGate>,

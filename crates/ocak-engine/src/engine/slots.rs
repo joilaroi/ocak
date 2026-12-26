@@ -1,5 +1,6 @@
 //! Several requests at once: each one has a slot, and a step advances all of them.
 
+use super::generate::constrain;
 use super::*;
 
 /// A request prepared for evaluation: prompt tokens, matched prefix pages and allocated KV pages.
@@ -872,22 +873,20 @@ impl NativeEngine {
         self.rec_slot_free.push(id);
     }
 
-    /// Only Qwen4 text slots with unconstrained output can use the native drafter.
+    /// Only Qwen4 text slots can use the native drafter.
     pub(super) fn slot_mtp_ok(&self, req: &GenRequest) -> bool {
         self.native_mtp
             && self.verify_cap >= 1
             && self.cfg.arch == "qwen4exp"
             && req.images.is_empty()
             && slot_mtp_enabled()
-            && !req.json_mode
-            && req.thinking.is_none()
             && req.logprobs.is_none()
     }
 
     /// One multi-slot decode step with native MTP (Qwen4): the slot drafts 1..3 tokens through the shared MTP
     /// head (its own per-slot drafter KV/indexer caches and hidden state), verifies them in one batched pass on
     /// the slot's own recurrent state, accepts the greedy/sampled prefix and rolls the recurrent state back.
-    /// On any non-eligible step (grammar, thinking, logprobs) it falls back to a plain single-token step.
+    /// With log-probabilities it falls back to a plain single-token step.
     fn step_slot_mtp<F>(&mut self, s: &mut ActiveSlot, i: usize, on_token: &mut F) -> Result<(), EngineError>
     where
         F: FnMut(usize, u32, &str) -> bool,
@@ -896,7 +895,7 @@ impl NativeEngine {
             return self.forward_one_slot(s);
         };
         let pos = s.tokens.len() - 1;
-        let mtp_ready = s.mtp_ok && s.lp_k.is_none() && s.json_g.is_none() && s.think_gov.is_none();
+        let mtp_ready = s.mtp_ok && s.lp_k.is_none();
         if !mtp_ready || s.mtp_h.is_empty() {
             return self.forward_one_slot(s);
         }
@@ -947,7 +946,11 @@ impl NativeEngine {
                 let vtoks: Vec<u32> = std::iter::once(next_tok).chain(drafts.iter().copied()).collect();
                 let greedy = {
                     let p = s.sampler.params();
-                    p.temperature <= 0.0 && (p.repeat_penalty - 1.0).abs() < 1e-6 && p.presence_penalty == 0.0 && p.frequency_penalty == 0.0
+                    p.temperature <= 0.0
+                        && (p.repeat_penalty - 1.0).abs() < 1e-6
+                        && p.presence_penalty == 0.0
+                        && p.frequency_penalty == 0.0
+                        && s.json_g.is_none()
                 };
                 let mut vrows: Option<Vec<u32>> = None;
                 let mut lsrows: Option<Vec<Vec<f32>>> = None;
@@ -968,11 +971,17 @@ impl NativeEngine {
                     verified = true;
                     let nd = drafts.len();
                     s.mtp_drafted += nd;
-                    let mut chosen = if greedy {
-                        vrows.as_ref().unwrap()[0]
-                    } else {
-                        s.sampler.sample(&mut lsrows.as_mut().unwrap()[0])
+                    // The token after row `k`: forced by the reasoning limit, or chosen from the (JSON-masked) row.
+                    let mut choose = |tok: &Tokenizer, s: &mut ActiveSlot, k: usize| {
+                        let mut row = lsrows.as_mut().map(|l| &mut l[k]);
+                        let forced = constrain(tok, &mut s.think_gov, &mut s.json_g, row.as_deref_mut());
+                        forced.unwrap_or_else(|| match (&vrows, row) {
+                            (Some(v), _) => v[k],
+                            (None, Some(l)) => s.sampler.sample(l),
+                            (None, None) => NO_TOKEN,
+                        })
                     };
+                    let mut chosen = choose(&self.tokenizer, s, 0);
                     let mut acc = 0usize;
                     let mut next_pos = p0 + 1;
                     let mut early = false;
@@ -988,6 +997,12 @@ impl NativeEngine {
                         s.mtp_accepted += 1;
                         s.sampler.accept(dt);
                         let b2 = self.tokenizer.token_bytes_ref(dt);
+                        if let Some(tg) = &mut s.think_gov {
+                            tg.observe(dt);
+                        }
+                        if let Some(jg) = &mut s.json_g {
+                            jg.observe(dt, b2);
+                        }
                         let p2 = s.detok.push(b2);
                         s.gen_tokens.push(dt);
                         s.tokens.push(dt);
@@ -1032,11 +1047,7 @@ impl NativeEngine {
                         }
                         acc += 1;
                         if acc < nd {
-                            chosen = if greedy {
-                                vrows.as_ref().unwrap()[acc]
-                            } else {
-                                s.sampler.sample(&mut lsrows.as_mut().unwrap()[acc])
-                            };
+                            chosen = choose(&self.tokenizer, s, acc);
                         }
                     }
                     if !early {
