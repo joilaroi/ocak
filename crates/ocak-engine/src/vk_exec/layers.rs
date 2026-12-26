@@ -1149,7 +1149,34 @@ impl VkExec {
                             // split-K parallelism over long contexts.
                             rec.set_attn_sinks(attn_sinks.as_ref());
                             rec.hold_attn_merges();
+                            // Long contexts: two tokens per pass, so the KV cache is read half as often.
+                            let pairs = *sliding_window == 0
+                                && self.image_vis_end == 0
+                                && ocak_vk::attn_pairs_pay(nh, *n_head_kv, chunk.len(), pos0);
+                            let mut paired = false;
                             for b in 0..chunk.len() {
+                                if std::mem::take(&mut paired) {
+                                    continue;
+                                }
+                                if pairs && b + 1 < chunk.len() {
+                                    paired = rec.attention_pair(
+                                        &self.q,
+                                        (b * qd as usize) as u64,
+                                        kv_buf,
+                                        0,
+                                        self.pt_for(*sliding_window),
+                                        0,
+                                        &self.attn,
+                                        (b * qd as usize) as u64,
+                                        nh,
+                                        *n_head_kv,
+                                        hd,
+                                        (pos0 + b) as u32,
+                                    );
+                                    if paired {
+                                        continue;
+                                    }
+                                }
                                 // Each token of a drafting block sees the whole block.
                                 let last = self.image_vis_end.checked_sub(1).unwrap_or((pos0 + b) as u32);
                                 rec.attention_swa(

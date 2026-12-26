@@ -195,6 +195,17 @@ fn main() {
             "shaders/attention_split_gqa.comp",
             &["-DGMAX=4u", "-DNJ=4u"],
         ),
+        // Two query tokens per pass (`attention_pair`).
+        (
+            "attention_split_gqa4_pair",
+            "shaders/attention_split_gqa.comp",
+            &["-DGMAX=8u", "-DPAIR"],
+        ),
+        (
+            "attention_split_gqa4_pair_n1",
+            "shaders/attention_split_gqa.comp",
+            &["-DGMAX=8u", "-DPAIR", "-DNJ=1u"],
+        ),
         ("attention_prefill_128", "shaders/attention_prefill.comp", &["-DHDMAX=128"]),
         ("attention_prefill_256", "shaders/attention_prefill.comp", &["-DHDMAX=256"]),
         (
@@ -539,6 +550,8 @@ fn main() {
         "attention_split_gqa4_n1",
         "attention_split_gqa8",
         "attention_split_gqa4_wide",
+        "attention_split_gqa4_pair",
+        "attention_split_gqa4_pair_n1",
         "attn_sparse",
         "attn_sparse_f2",
         "attention_prefill_128",
