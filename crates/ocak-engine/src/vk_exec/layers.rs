@@ -1152,7 +1152,7 @@ impl VkExec {
                             // Long contexts: two tokens per pass, so the KV cache is read half as often.
                             let pairs = *sliding_window == 0
                                 && self.image_vis_end == 0
-                                && ocak_vk::attn_pairs_pay(nh, *n_head_kv, chunk.len(), pos0);
+                                && self.ctx.attn_pairs_pay(nh, *n_head_kv, hd, chunk.len(), pos0);
                             let mut paired = false;
                             for b in 0..chunk.len() {
                                 if std::mem::take(&mut paired) {

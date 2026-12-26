@@ -52,6 +52,8 @@ pub struct VkContext {
     pub(crate) row_tiles: bool,
     /// Smallest batch for the tiled matmuls (`select::qmmt_min_batch`).
     pub(crate) qmmt_min: u32,
+    /// AMD RDNA3 or later (`select::is_rdna3_plus`).
+    pub(crate) rdna3_plus: bool,
     pub(crate) pipelines: Pipelines,
     pub(crate) iq_buf: vk::Buffer,
     pub(crate) iq_mem: vk::DeviceMemory,
@@ -187,20 +189,10 @@ const ATTN_PAIR_MIN_TOKENS: u32 = 2048;
 /// pays when the single passes fill the GPU. RX 9060 XT: 8 lost 0.6% (Qwen3.5-2B), 16 was even, 32 gained.
 const ATTN_PAIR_MIN_GROUPS: u32 = 16;
 
-/// Whether to check a batch of `rows` draft tokens starting at `pos` in pairs.
-pub fn attn_pairs_pay(n_heads: u32, n_kv_heads: u32, rows: usize, pos: usize) -> bool {
-    let per_row = n_kv_heads * (n_heads / n_kv_heads.max(1)).div_ceil(4);
-    pos >= attn_pair_min_tokens() as usize && per_row * rows as u32 >= ATTN_PAIR_MIN_GROUPS
-}
-
-fn attn_pair_min_tokens() -> u32 {
-    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        std::env::var("OCAK_ATTN_PAIR_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(ATTN_PAIR_MIN_TOKENS)
-    })
+/// `OCAK_ATTN_PAIR_MIN`, if set.
+fn attn_pair_min_override() -> Option<u32> {
+    static V: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("OCAK_ATTN_PAIR_MIN").ok().and_then(|v| v.parse().ok()))
 }
 
 /// Tokens per split-K decode-attention workgroup for a context of `n_t` tokens. Each of the
@@ -961,6 +953,7 @@ impl VkContext {
                 use_mmq_prefill,
                 row_tiles,
                 qmmt_min,
+                rdna3_plus,
                 pipelines,
                 iq_buf,
                 iq_mem,
@@ -1009,6 +1002,18 @@ impl VkContext {
     /// PCI vendor id of the device (0x1002 AMD, 0x10de NVIDIA, 0x8086 Intel).
     pub fn vendor_id(&self) -> u32 {
         unsafe { self.instance.get_physical_device_properties(self._phys).vendor_id }
+    }
+
+    /// Whether to check a batch of `rows` draft tokens starting at `pos` in pairs (`Recorder::attention_pair`).
+    ///
+    /// Heads wider than 128 only on RDNA3 and later: their pairs need twice the registers, and an RX 6700 XT lost
+    /// 1-2% (Spark 4B, Qwen3.5-4B, 8K and 14K) where heads of 128 gained 3-10%. A set `OCAK_ATTN_PAIR_MIN` overrides this.
+    pub fn attn_pairs_pay(&self, n_heads: u32, n_kv_heads: u32, head_dim: u32, rows: usize, pos: usize) -> bool {
+        let per_row = n_kv_heads * (n_heads / n_kv_heads.max(1)).div_ceil(4);
+        let min = attn_pair_min_override();
+        pos >= min.unwrap_or(ATTN_PAIR_MIN_TOKENS) as usize
+            && per_row * rows as u32 >= ATTN_PAIR_MIN_GROUPS
+            && (head_dim <= 128 || self.rdna3_plus || min.is_some())
     }
 
     /// An AMD integrated GPU. The settings that trade speed for a responsive desktop or were tuned on one (Vega 7) are for
