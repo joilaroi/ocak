@@ -1325,6 +1325,100 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    /// Attention for the tokens at `pos` and `pos + 1` (adjacent rows of `q` and `out`) in one split pass that reads the
+    /// KV cache once. Only between `hold_attn_merges` and `finish_attn_merges`, without a sliding window. Returns false,
+    /// with nothing recorded, where the two have to go through `attention_swa` one by one.
+    pub fn attention_pair(
+        &mut self,
+        q: &Buffer,
+        q_off: u64,
+        kv: &Buffer,
+        layer_kv_off: u64,
+        page_table: &Buffer,
+        pt_off: u64,
+        out: &Buffer,
+        out_off: u64,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        pos: u32,
+    ) -> bool {
+        let group = n_heads / n_kv_heads.max(1);
+        // More than 256 would need twice the registers of the wide build.
+        let gqa = attn_gqa_enabled() && group >= 2 && n_heads.is_multiple_of(n_kv_heads) && head_dim <= 256 && head_dim.is_multiple_of(4);
+        let n_t = pos + 1;
+        let chunk = attn_gqa_chunk(n_t);
+        let n_splits = n_t.div_ceil(chunk);
+        let row_floats = n_heads as u64 * n_splits as u64 * (head_dim as u64 + 2);
+        let bytes = 2 * row_floats * 4;
+        if !gqa
+            || (group > 4 && attn_gqa_hpw() != 4)
+            || !self.attn_split
+            || self.held_merges.is_none()
+            || n_t <= attn_split_min_tokens()
+            || pos < self.attn_vis_end
+            || bytes > self.ctx.attn_scratch_bytes
+            || kv_hadamard_k_bs(head_dim).is_some()
+            || kv_hadamard_v_bs(head_dim).is_some()
+            // Both tokens must be split as they would be alone, or the sums round differently.
+            || attn_gqa_chunk(n_t + 1) != chunk
+            || (n_t + 1).div_ceil(chunk) != n_splits
+        {
+            return false;
+        }
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.run_held_merges();
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
+        let scratch_off = off_u32(self.scratch_cursor / 4);
+        self.scratch_cursor += bytes;
+        let scratch = self.ctx.attn_scratch;
+        let pc = [
+            off_u32(q_off),
+            off_u32(layer_kv_off),
+            off_u32(pt_off),
+            scratch_off,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            pos,
+            0,
+            chunk,
+            self.attn_softcap.to_bits(),
+        ];
+        let pipe = if head_dim <= 128 {
+            &self.ctx.pipelines.attention_split_gqa4_pair_n1
+        } else {
+            &self.ctx.pipelines.attention_split_gqa4_pair
+        };
+        self.dispatch_raw(
+            pipe,
+            &[q.buf, kv.buf, page_table.buf, scratch],
+            bytemuck::cast_slice(&pc),
+            n_kv_heads * group.div_ceil(4),
+            n_splits,
+            1,
+        );
+        let has_sinks = self.attn_sinks.is_some() as u32;
+        let sinks_buf = self.attn_sinks.unwrap_or(out.buf);
+        for t in 0..2u64 {
+            let merge = AttnMerge {
+                bufs: [scratch, out.buf, sinks_buf],
+                pc: [
+                    scratch_off + off_u32(t * row_floats),
+                    off_u32(out_off + t * (n_heads * head_dim) as u64),
+                    head_dim,
+                    n_splits,
+                    has_sinks,
+                ],
+                n_heads,
+            };
+            self.held_merges.as_mut().unwrap().push(merge);
+        }
+        true
+    }
+
     fn attention_merge(&mut self, m: AttnMerge) {
         self.dispatch_raw(
             &self.ctx.pipelines.attention_merge,

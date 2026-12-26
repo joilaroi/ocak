@@ -121,6 +121,9 @@ pub(crate) struct Pipelines {
     pub(crate) attention_split_gqa4_n1: PipelineBundle,
     pub(crate) attention_split_gqa8: PipelineBundle,
     pub(crate) attention_split_gqa4_wide: PipelineBundle,
+    /// Two query tokens per pass, head_dim <= 256 / <= 128.
+    pub(crate) attention_split_gqa4_pair: PipelineBundle,
+    pub(crate) attention_split_gqa4_pair_n1: PipelineBundle,
     pub(crate) attention_merge: PipelineBundle,
     pub(crate) embed: PipelineBundle,
     pub(crate) qmv_f32: PipelineBundle,
@@ -342,6 +345,8 @@ impl Pipelines {
             &self.attention_split_gqa4_n1,
             &self.attention_split_gqa8,
             &self.attention_split_gqa4_wide,
+            &self.attention_split_gqa4_pair,
+            &self.attention_split_gqa4_pair_n1,
             &self.attention_merge,
             &self.embed,
             &self.qmv_f32,
@@ -721,6 +726,8 @@ impl Pipelines {
             attention_split_gqa4_n1: bp(kv_spv!("attention_split_gqa4_n1"), "attention_split_gqa4_n1", 4, 44)?,
             attention_split_gqa8: bp(kv_spv!("attention_split_gqa8"), "attention_split_gqa8", 4, 44)?,
             attention_split_gqa4_wide: bp(kv_spv!("attention_split_gqa4_wide"), "attention_split_gqa4_wide", 4, 44)?,
+            attention_split_gqa4_pair: bp(kv_spv!("attention_split_gqa4_pair"), "attention_split_gqa4_pair", 4, 44)?,
+            attention_split_gqa4_pair_n1: bp(kv_spv!("attention_split_gqa4_pair_n1"), "attention_split_gqa4_pair_n1", 4, 44)?,
             attention_merge: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/attention_merge.spv")),
                 "attention_merge",

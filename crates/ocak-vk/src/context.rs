@@ -181,6 +181,28 @@ pub(crate) fn attn_gqa_chunk(n_t: u32) -> u32 {
     c.max(n_t.div_ceil(40))
 }
 
+/// Context length from which two draft tokens share one attention pass (`attention_pair`); `OCAK_ATTN_PAIR_MIN` overrides.
+const ATTN_PAIR_MIN_TOKENS: u32 = 2048;
+/// Fewest workgroups per split, over all tokens of a batch, for pairs. A pair takes 1.5-1.7x as long as one token, which only
+/// pays when the single passes fill the GPU. RX 9060 XT: 8 lost 0.6% (Qwen3.5-2B), 16 was even, 32 gained.
+const ATTN_PAIR_MIN_GROUPS: u32 = 16;
+
+/// Whether to check a batch of `rows` draft tokens starting at `pos` in pairs.
+pub fn attn_pairs_pay(n_heads: u32, n_kv_heads: u32, rows: usize, pos: usize) -> bool {
+    let per_row = n_kv_heads * (n_heads / n_kv_heads.max(1)).div_ceil(4);
+    pos >= attn_pair_min_tokens() as usize && per_row * rows as u32 >= ATTN_PAIR_MIN_GROUPS
+}
+
+fn attn_pair_min_tokens() -> u32 {
+    static V: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("OCAK_ATTN_PAIR_MIN")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(ATTN_PAIR_MIN_TOKENS)
+    })
+}
+
 /// Tokens per split-K decode-attention workgroup for a context of `n_t` tokens. Each of the
 /// workgroup's 8 waves walks its share of the chunk serially, so short chunks keep that dependent
 /// chain short; the split count is capped at 256 so the merge pass stays cheap at long context.

@@ -2994,6 +2994,63 @@ fn vk_held_attention_merges_match_bitwise() {
     assert_eq!(run(false), run(true), "{rows} rows");
 }
 
+/// Two tokens per split pass against one at a time: head sizes of both builds, groups of 2, 4, 6 (idle rows) and 8, and
+/// key counts around the edges of a split and of a page. The later token's key must not reach the earlier one.
+#[test]
+fn vk_paired_attention_matches_single_bitwise() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let n_tok = 1500usize;
+    for (nh, nkv, hd) in [(8usize, 4usize, 128usize), (16, 4, 64), (12, 2, 128), (16, 2, 256), (16, 4, 256)] {
+        let kv_dim = nkv * hd;
+        let n_pages = n_tok.div_ceil(16);
+        let up = |v: &[f32]| {
+            let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+            c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+            b
+        };
+        let mut rand = |n: usize| (0..n).map(|_| rng.f()).collect::<Vec<f32>>();
+        let (bk, bv) = (up(&rand(n_tok * kv_dim)), up(&rand(n_tok * kv_dim)));
+        let bpt = c.create_device_buffer((n_pages * 4) as u64).unwrap();
+        c.upload(&bpt, 0, bytemuck::cast_slice(&(0..n_pages as u32).rev().collect::<Vec<_>>()))
+            .unwrap();
+        let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+        rec.finish_and_wait().unwrap();
+        let q = rand(2 * nh * hd);
+        let (h, k, d) = (nh as u32, nkv as u32, hd as u32);
+        let mut n_paired = 0;
+        for pos in [40u32, 62, 63, 64, 700, 701, 702, 703, 1278, 1279, 1280, 1497] {
+            let run = |pair: bool| {
+                let (bq, bo) = (up(&q), c.create_device_buffer((q.len() * 4) as u64).unwrap());
+                let mut rec = c.begin();
+                rec.hold_attn_merges();
+                let paired = pair && rec.attention_pair(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, h, k, d, pos);
+                if !paired {
+                    for t in 0..2u32 {
+                        let off = (t * h * d) as u64;
+                        rec.attention(&bq, off, &bkv, 0, &bpt, 0, &bo, off, h, k, d, pos + t);
+                    }
+                }
+                rec.finish_attn_merges();
+                rec.finish_and_wait().unwrap();
+                let mut o = vec![0f32; q.len()];
+                c.download(&bo, 0, bytemuck::cast_slice_mut(&mut o)).unwrap();
+                (o, paired)
+            };
+            let (single, (both, paired)) = (run(false).0, run(true));
+            assert_eq!(single, both, "nh {nh}, nkv {nkv}, hd {hd}, pos {pos}");
+            n_paired += paired as usize;
+        }
+        // Skipped only where the second token would be split differently, or with the grouped kernel off.
+        assert!(
+            n_paired >= 6 || !attn_gqa_enabled() || kv_hadamard_v_bs(d).is_some(),
+            "nh {nh}, nkv {nkv}, hd {hd}: {n_paired} pairs"
+        );
+    }
+}
+
 /// The expert cache (moe_cache_resolve + moe_cache_fill) against a CPU model of the same LRU policy: slot
 /// assignment must match and every id's slot must hold exactly that expert's data afterwards.
 #[test]

@@ -10,6 +10,19 @@
 #ifndef GMAX
 #define GMAX 8u
 #endif
+// PAIR: the first half of the GMAX rows belongs to the query token at `pos`, the second half to the one at `pos + 1`.
+// Each token's rows skip the keys after it, so its partial states are those of its own single-token pass.
+#ifdef PAIR
+#define HPW (GMAX / 2u)
+#define TOK(g) ((g) / HPW)
+#define SEES(g, t) ((t) <= pc.pos + TOK(g))
+#define LAST_POS (pc.pos + 1u)
+#else
+#define HPW GMAX
+#define TOK(g) 0u
+#define SEES(g, t) true
+#define LAST_POS pc.pos
+#endif
 #ifndef NG
 #define NG 4u
 #endif
@@ -80,16 +93,16 @@ vec4 q8_quad(uint base, uint w) {
 
 void main() {
     uint group_full = pc.n_heads / pc.n_kv_heads;
-    uint nsub = (group_full + GMAX - 1u) / GMAX;
+    uint nsub = (group_full + HPW - 1u) / HPW;
     uint kvh = gl_WorkGroupID.x / nsub;
     uint sub = gl_WorkGroupID.x - kvh * nsub;
-    uint h0 = kvh * group_full + sub * GMAX;               // first query head of this workgroup
+    uint h0 = kvh * group_full + sub * HPW;                // first query head of this workgroup
     uint s = gl_WorkGroupID.y;
     uint n_splits = gl_NumWorkGroups.y;
     uint tid = gl_LocalInvocationID.x;
     uint g_wave = tid >> 5;
     uint lane = tid & 31u;
-    uint group = min(GMAX, group_full - sub * GMAX);      // query heads handled here
+    uint group = min(HPW, group_full - sub * HPW);        // query heads handled here
     uint half_hd = pc.head_dim >> 1;
     uint nbk = (half_hd + 15u) / 16u;
     uint hwk = nbk * KV_KW;
@@ -104,7 +117,7 @@ void main() {
     float m[GMAX];
     float l[GMAX];
     for (uint g = 0u; g < GMAX; g++) {
-        uint h = h0 + min(g, group - 1u);
+        uint h = h0 + min(g % HPW, group - 1u) + TOK(g) * pc.n_heads;
         for (uint j = 0u; j < NJ; j++) {
             uint w = lane + j * 32u;
             if (w < quads) {
@@ -120,7 +133,7 @@ void main() {
     }
 
     uint c0 = pc.t_start + s * pc.chunk;
-    uint c1 = min(c0 + pc.chunk, pc.pos + 1u);
+    uint c1 = min(c0 + pc.chunk, LAST_POS + 1u);
     // Two tokens per iteration: both K/V rows are loaded before either is processed, so two memory
     // round trips overlap (this wave walks its tokens serially). The online-softmax updates still run
     // in token order, so the result is bit-identical to a one-token loop.
@@ -155,7 +168,7 @@ void main() {
                 part[g] = sc;
             }
             for (uint g = 0u; g < GMAX; g++) {
-                if (g < group) {
+                if (g % HPW < group && SEES(g, t + u * NG)) {
                     float score = subgroupClusteredAdd(part[g], 32u) * scale;
                     if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
                     float m_new = max(m[g], score);
@@ -177,7 +190,7 @@ void main() {
     }
     // Combine the NG waves' partial states one query head at a time (sm_acc is reused).
     for (uint g = 0u; g < GMAX; g++) {
-        if (g >= group) break;
+        if (g % HPW >= group) continue;
         for (uint j = 0u; j < NJ; j++) {
             uint w = lane + j * 32u;
             if (w < quads) sm_acc[g_wave][w] = acc[g][j];
@@ -191,7 +204,7 @@ void main() {
             wk[k] = (sm_l[k][g] > 0.0) ? exp(sm_m[k][g] - gm) : 0.0;
             L += sm_l[k][g] * wk[k];
         }
-        uint h = h0 + g;
+        uint h = h0 + g % HPW + TOK(g) * pc.n_heads;
         uint base = pc.scratch_off + (h * n_splits + s) * (pc.head_dim + 2u);
         if (tid == 0u) {
             scratch[base] = gm;
