@@ -829,8 +829,27 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
     }
 }
 
+/// Single-threaded `gemv` for callers that are already parallel (one expert or head per task).
+/// Uses Q8 AVX2 when enabled (reusing the thread-local `Q8Act` scratch buffer).
+pub fn gemv_serial(ty: GgmlType, w: &[u8], x: &[f32], y: &mut [f32], k: usize, m: usize) {
+    let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
+    assert!(w.len() >= rb * m && y.len() >= m && x.len() >= k);
+    if crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32) {
+        crate::q8::with_quantized(&x[..k], |a| {
+            crate::q8::rows_dot_q8(ty, &w[..m * rb], rb, a, &mut y[..m]);
+        });
+        return;
+    }
+    for (r, yv) in y[..m].iter_mut().enumerate() {
+        *yv = row_dot(ty, &w[r * rb..(r + 1) * rb], &x[..k]);
+    }
+}
+
 /// `gemm` on the calling thread only, for callers that are already parallel (one expert per task).
 pub fn gemm_serial(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usize, n: usize) {
+    if n == 1 {
+        return gemv_serial(ty, w, xs, ys, k, m);
+    }
     let rb = ty.row_bytes(k).expect("k not a multiple of the block size");
     assert!(w.len() >= rb * m && ys.len() >= n * m && xs.len() >= n * k);
     let q8 = crate::q8::enabled() && crate::q8::supported(ty) && k.is_multiple_of(32);

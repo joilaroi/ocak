@@ -11,6 +11,7 @@
 use std::sync::Arc;
 
 use ocak_cpu::{gemv, ops};
+use rayon::prelude::*;
 use ocak_gguf::{quant::dequantize_row, GgufFile, TensorInfo};
 
 use crate::exec::{EngineError, Executor, Out};
@@ -800,18 +801,43 @@ impl Executor for NemoChonkCpuExec {
                     let dd = self.g.tensor_data(down_exps);
                     let u_slice = ud.len() / c.n_expert;
                     let d_slice = dd.len() / c.n_expert;
-                    let mut eu = vec![0.0f32; *n_ff_exp];
-                    let mut ed = vec![0.0f32; ld];
-                    for &(e, _) in &scored {
+                    let use_shared_q8 = ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(up_exps.ty) && ld.is_multiple_of(32);
+                    let u_rb = up_exps.row_bytes();
+                    let shared_act = if use_shared_q8 {
+                        let mut a = ocak_cpu::q8::Q8Act::default();
+                        a.quantize(&lat_in[..ld]);
+                        Some(a)
+                    } else {
+                        None
+                    };
+                    let parts: Vec<(usize, Vec<f32>)> = scored
+                        .par_iter()
+                        .map(|&(e, _)| {
+                            let mut eu = vec![0.0f32; *n_ff_exp];
+                            let mut ed = vec![0.0f32; ld];
+                            let uw = &ud[e * u_slice..(e + 1) * u_slice];
+                            if let Some(a) = shared_act.as_ref() {
+                                ocak_cpu::q8::rows_dot_q8(up_exps.ty, uw, u_rb, a, &mut eu);
+                            } else {
+                                ocak_cpu::gemv::gemv_serial(up_exps.ty, uw, &lat_in, &mut eu, ld, *n_ff_exp);
+                            }
+                            for v in &mut eu {
+                                *v = relu2_clamp_scalar(*v, c.relu_clamp);
+                            }
+                            ocak_cpu::gemv::gemv_serial(
+                                down_exps.ty,
+                                &dd[e * d_slice..(e + 1) * d_slice],
+                                &eu,
+                                &mut ed,
+                                *n_ff_exp,
+                                ld,
+                            );
+                            (e, ed)
+                        })
+                        .collect();
+                    for (e, ed) in parts {
                         let w = probs[e] * mult;
-                        gemv(up_exps.ty, &ud[e * u_slice..(e + 1) * u_slice], &lat_in, &mut eu, ld, *n_ff_exp);
-                        for v in &mut eu {
-                            *v = relu2_clamp_scalar(*v, c.relu_clamp);
-                        }
-                        gemv(down_exps.ty, &dd[e * d_slice..(e + 1) * d_slice], &eu, &mut ed, *n_ff_exp, ld);
-                        for i in 0..ld {
-                            lat_out[i] += w * ed[i];
-                        }
+                        ops::axpy_f32(&mut lat_out, &ed, w);
                     }
                     let mut lat_normed = vec![0.0f32; ld];
                     ops::rms_norm(&lat_out, routed_norm, &mut lat_normed, c.eps);

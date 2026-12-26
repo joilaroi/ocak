@@ -1475,6 +1475,21 @@ pub(crate) fn cpu_latent_experts(
                     *v = relu2_clamp_scalar(*v, relu_clamp);
                 }
             });
+        } else if ocak_cpu::q8::enabled() && ocak_cpu::q8::supported(up_ti.ty) && ld.is_multiple_of(32) {
+            let mut a = ocak_cpu::q8::Q8Act::default();
+            a.quantize(&lat_in[..ld]);
+            eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
+                let cpe = ffe.div_ceil(up_chunk);
+                let ai = ci / cpe;
+                let r0 = (ci % cpe) * up_chunk;
+                let e = active[ai].0;
+                let rows = dst.len();
+                let wr = &ud[e * u_sl + r0 * u_rb..e * u_sl + (r0 + rows) * u_rb];
+                ocak_cpu::q8::rows_dot_q8(up_ti.ty, wr, u_rb, &a, dst);
+                for v in dst.iter_mut() {
+                    *v = relu2_clamp_scalar(*v, relu_clamp);
+                }
+            });
         } else {
             eu.par_chunks_mut(up_chunk).enumerate().for_each(|(ci, dst)| {
                 let cpe = ffe.div_ceil(up_chunk);
