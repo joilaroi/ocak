@@ -11,8 +11,8 @@
 use std::sync::Arc;
 
 use ocak_cpu::{gemv, ops};
-use rayon::prelude::*;
 use ocak_gguf::{quant::dequantize_row, GgufFile, TensorInfo};
+use rayon::prelude::*;
 
 use crate::exec::{EngineError, Executor, Out};
 
@@ -824,14 +824,7 @@ impl Executor for NemoChonkCpuExec {
                             for v in &mut eu {
                                 *v = relu2_clamp_scalar(*v, c.relu_clamp);
                             }
-                            ocak_cpu::gemv::gemv_serial(
-                                down_exps.ty,
-                                &dd[e * d_slice..(e + 1) * d_slice],
-                                &eu,
-                                &mut ed,
-                                *n_ff_exp,
-                                ld,
-                            );
+                            ocak_cpu::gemv::gemv_serial(down_exps.ty, &dd[e * d_slice..(e + 1) * d_slice], &eu, &mut ed, *n_ff_exp, ld);
                             (e, ed)
                         })
                         .collect();

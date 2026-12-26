@@ -199,7 +199,9 @@ fn mvh_multi(g: &GgufFile, hd: Option<&PrismHadamardConfig>, x: &[f32], pairs: &
         return;
     }
     let k = pairs[0].0.n_cols();
-    let can_fuse = pairs.iter().all(|(ti, _)| ti.n_cols() == k && !hd.is_some_and(|h| h.needs_forward(&ti.name)));
+    let can_fuse = pairs
+        .iter()
+        .all(|(ti, _)| ti.n_cols() == k && !hd.is_some_and(|h| h.needs_forward(&ti.name)));
     if can_fuse {
         let mut targets: Vec<(ocak_gguf::GgmlType, &[u8], &mut [f32], usize)> = pairs
             .iter_mut()
@@ -220,7 +222,9 @@ fn gm_multi(g: &GgufFile, hd: Option<&PrismHadamardConfig>, xs: &[f32], n: usize
         return;
     }
     let k = pairs[0].0.n_cols();
-    let can_fuse = pairs.iter().all(|(ti, _)| ti.n_cols() == k && !hd.is_some_and(|h| h.needs_forward(&ti.name)));
+    let can_fuse = pairs
+        .iter()
+        .all(|(ti, _)| ti.n_cols() == k && !hd.is_some_and(|h| h.needs_forward(&ti.name)));
     if can_fuse {
         let mut targets: Vec<(ocak_gguf::GgmlType, &[u8], &mut [f32], usize)> = pairs
             .iter_mut()
@@ -953,7 +957,14 @@ impl CpuExec {
                         ],
                     );
                     sc.qkv_conv.resize(conv_ch, 0.0);
-                    ops::ssm_conv_silu(&sc.qkv_raw[..conv_ch], conv_w, conv_state, &mut sc.qkv_conv[..conv_ch], conv_ch, *k_conv);
+                    ops::ssm_conv_silu(
+                        &sc.qkv_raw[..conv_ch],
+                        conv_w,
+                        conv_state,
+                        &mut sc.qkv_conv[..conv_ch],
+                        conv_ch,
+                        *k_conv,
+                    );
                     sc.dn_out.resize(v_dim, 0.0);
                     ops::deltanet_step(
                         &sc.qkv_conv[..conv_ch],
@@ -969,7 +980,15 @@ impl CpuExec {
                         c.eps,
                     );
                     sc.dn_norm.resize(v_dim, 0.0);
-                    ops::gated_rms_norm_heads(&sc.dn_out[..v_dim], ssm_norm, &sc.z[..v_dim], &mut sc.dn_norm[..v_dim], *n_v_heads, *state_dim, c.eps);
+                    ops::gated_rms_norm_heads(
+                        &sc.dn_out[..v_dim],
+                        ssm_norm,
+                        &sc.z[..v_dim],
+                        &mut sc.dn_norm[..v_dim],
+                        *n_v_heads,
+                        *state_dim,
+                        c.eps,
+                    );
                     let mut dn_perm = Vec::new();
                     let wout_in: &[f32] = if self
                         .cfg
@@ -1376,7 +1395,13 @@ impl CpuExec {
                     if *gated_q {
                         let mut qg = vec![0f32; n * 2 * q_dim];
                         if *writes_kv {
-                            gm_multi(g, self.cfg.hadamard.as_ref(), &xn, n, &mut [(wq, &mut qg), (wk, &mut k), (wv, &mut v)]);
+                            gm_multi(
+                                g,
+                                self.cfg.hadamard.as_ref(),
+                                &xn,
+                                n,
+                                &mut [(wq, &mut qg), (wk, &mut k), (wv, &mut v)],
+                            );
                         } else {
                             gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut qg, n);
                         }
@@ -1389,7 +1414,13 @@ impl CpuExec {
                             }
                         }
                     } else if *writes_kv {
-                        gm_multi(g, self.cfg.hadamard.as_ref(), &xn, n, &mut [(wq, &mut q), (wk, &mut k), (wv, &mut v)]);
+                        gm_multi(
+                            g,
+                            self.cfg.hadamard.as_ref(),
+                            &xn,
+                            n,
+                            &mut [(wq, &mut q), (wk, &mut k), (wv, &mut v)],
+                        );
                     } else {
                         gm(g, self.cfg.hadamard.as_ref(), wq, &xn, &mut q, n);
                     }

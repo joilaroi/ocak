@@ -34,18 +34,18 @@ Measured on a single laptop APU host (`ocak hw` / `lscpu`):
 - **Thermal warmup:** On a 15W/22W laptop APU, cold runs turbo briefly at ~22W and then settle
   into the 15W sustained envelope (~2–5% drift). Always run 1 warmup pass and average 3 warm runs.
 - **Never benchmark concurrently** with builds, profiling, or other CPU-heavy tasks.
-- **End-to-end benchmark commands** (local models in `/home/mechres/models/`):
+- **End-to-end benchmark commands** (local models in `~/models/`):
   ```bash
   # Dense Q4_K_M + Q6_K (1.03 GiB)
-  ./target/release/ocak bench --backend cpu --models-dir /home/mechres/models \
+  ./target/release/ocak bench --backend cpu --models-dir ~/models \
     --filter Qwen3-1.7B --prompt-tokens 128 --decode-tokens 64
 
   # Hybrid 24× DeltaNet + 8× Full Attention, Q4_K + Q5_K + Q6_K (2.55 GiB)
-  ./target/release/ocak bench --backend cpu --models-dir /home/mechres/models \
+  ./target/release/ocak bench --backend cpu --models-dir ~/models \
     --filter Qwen3.5-4B --prompt-tokens 128 --decode-tokens 32
 
   # Dense IQ4_XS + Q5_K + Q6_K (4.27 GiB)
-  ./target/release/ocak bench --backend cpu --models-dir /home/mechres/models \
+  ./target/release/ocak bench --backend cpu --models-dir ~/models \
     --filter Qwen3-8B --prompt-tokens 64 --decode-tokens 16
   ```
 - **Micro-benchmarks:**
@@ -57,7 +57,7 @@ Measured on a single laptop APU host (`ocak hw` / `lscpu`):
   hot-loop disassemblies were captured with GNU `gprofng` into `perf_artifacts/` (gitignored):
   ```bash
   gprofng collect app -p hi -O perf_artifacts/prof.er -- \
-    ./target/release/ocak bench --backend cpu --models-dir /home/mechres/models \
+    ./target/release/ocak bench --backend cpu --models-dir ~/models \
       --filter Qwen3-1.7B --prompt-tokens 256 --decode-tokens 64
   gprofng display text -limit 30 -functions perf_artifacts/prof.er
   gprofng display text -disasm ocak_cpu::q8::avx2::dot4_q4k perf_artifacts/prof.er
@@ -71,7 +71,7 @@ Measured on a single laptop APU host (`ocak hw` / `lscpu`):
   - Greedy decode parity against baseline (`--temp 0`):
     ```bash
     ./target/release/ocak run --backend cpu --raw --temp 0 --max-tokens 64 \
-      --model /home/mechres/models/Qwen3-1.7B-Q4_K_M.gguf \
+      --model ~/models/Qwen3-1.7B-Q4_K_M.gguf \
       --prompt "The capital of France is"
     ```
 

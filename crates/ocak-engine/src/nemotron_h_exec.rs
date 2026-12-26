@@ -14,8 +14,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use ocak_cpu::{gemv, ops};
-use rayon::prelude::*;
 use ocak_gguf::{quant::dequantize_row, GgufFile, TensorInfo};
+use rayon::prelude::*;
 
 use crate::exec::{EngineError, Executor, Out};
 

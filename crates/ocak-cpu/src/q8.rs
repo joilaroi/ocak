@@ -196,11 +196,13 @@ impl Q8Batch {
 
 /// Runs `f` with `xs` quantized into a thread-local packed `Q8Batch` (reused across calls).
 pub fn with_batch<R>(xs: &[f32], k: usize, n: usize, parallel: bool, f: impl FnOnce(&Q8Batch) -> R) -> R {
-    BATCH_SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        s.quantize_from(xs, k, n, parallel);
-        f(&s)
-    })
+    // Taken out rather than borrowed: on a Rayon thread, `f` may wait for its tasks and meanwhile run another one that
+    // gets here.
+    let mut b = BATCH_SCRATCH.take();
+    b.quantize_from(xs, k, n, parallel);
+    let r = f(&b);
+    BATCH_SCRATCH.set(b);
+    r
 }
 
 /// Activations quantized to int8 with one scale per 256 values (llama.cpp's Q8_K layout without block sums), for IQ
@@ -243,11 +245,12 @@ impl Q8KAct {
 
 /// Runs `f` with `x` quantised (scratch buffer reused across calls on this thread).
 pub fn with_quantized<R>(x: &[f32], f: impl FnOnce(&Q8Act) -> R) -> R {
-    SCRATCH.with(|s| {
-        let mut s = s.borrow_mut();
-        s.quantize(x);
-        f(&s)
-    })
+    // As in `with_batch`.
+    let mut a = SCRATCH.take();
+    a.quantize(x);
+    let r = f(&a);
+    SCRATCH.set(a);
+    r
 }
 
 /// Types with an integer kernel (row length must be a multiple of 32; K-quants already need 256).
@@ -304,13 +307,13 @@ pub fn enabled() -> bool {
 mod avx2 {
     use super::*;
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "f16c")]
     unsafe fn f16_bits(bits: u16) -> f32 {
         _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "f16c")]
     unsafe fn h(b: &[u8], o: usize) -> f32 {
         let bits = std::ptr::read_unaligned(b.as_ptr().add(o) as *const u16);
@@ -318,7 +321,7 @@ mod avx2 {
     }
 
     /// Decode two adjacent f16 values at `p[0..4]` with a single `vcvtph2ps`.
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "f16c")]
     unsafe fn h2_ptr(p: *const u8) -> (f32, f32) {
         let pair = std::ptr::read_unaligned(p as *const i32);
@@ -329,7 +332,7 @@ mod avx2 {
     }
 
     /// Decode two adjacent f16 values at `b[o..o+4]` with a single `vcvtph2ps`.
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "f16c")]
     unsafe fn h2(b: &[u8], o: usize) -> (f32, f32) {
         h2_ptr(b.as_ptr().add(o))
@@ -352,7 +355,7 @@ mod avx2 {
 
     /// Horizontally sum four 8×i32 vectors into `[hsum(v0), hsum(v1), hsum(v2), hsum(v3)]`
     /// using pure unpack + add (avoids slower `vphaddd` on Zen 2).
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn hsum4_epi32(v0: __m256i, v1: __m256i, v2: __m256i, v3: __m256i) -> __m128i {
         let s01 = _mm256_add_epi32(_mm256_unpacklo_epi32(v0, v1), _mm256_unpackhi_epi32(v0, v1));
@@ -610,7 +613,7 @@ mod avx2 {
         let a_d = a.d.as_ptr();
         let a_dsum = a.dsum.as_ptr();
         for sb in 0..n_sb {
-            _mm_prefetch(wp.add(288) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(wp.wrapping_add(288) as *const i8, _MM_HINT_T0);
             let (d, dmin) = h2_ptr(wp);
             let dv = _mm_set1_ps(d);
             let (sc, m) = unpack_scales_k4(wp.add(4));
@@ -705,7 +708,7 @@ mod avx2 {
         let a_d = a.d.as_ptr();
         let a_dsum = a.dsum.as_ptr();
         for sb in 0..n_sb {
-            _mm_prefetch(wp.add(352) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(wp.wrapping_add(352) as *const i8, _MM_HINT_T0);
             let (d, dmin) = h2_ptr(wp);
             let dv = _mm_set1_ps(d);
             let (sc, m) = unpack_scales_k4(wp.add(4));
@@ -720,14 +723,20 @@ mod avx2 {
                 let g0 = half * 2;
                 let b0 = b_base + half * 4;
                 let q0 = ld(wp.add(48 + g0 * 32));
-                let lo0 = _mm256_or_si256(_mm256_and_si256(q0, mask), _mm256_and_si256(_mm256_slli_epi16::<4>(qh_cur), sixteen));
+                let lo0 = _mm256_or_si256(
+                    _mm256_and_si256(q0, mask),
+                    _mm256_and_si256(_mm256_slli_epi16::<4>(qh_cur), sixteen),
+                );
                 let hi0 = _mm256_or_si256(
                     _mm256_and_si256(_mm256_srli_epi16::<4>(q0), mask),
                     _mm256_and_si256(_mm256_slli_epi16::<3>(qh_cur), sixteen),
                 );
                 qh_cur = _mm256_srli_epi16::<2>(qh_cur);
                 let q1 = ld(wp.add(48 + (g0 + 1) * 32));
-                let lo1 = _mm256_or_si256(_mm256_and_si256(q1, mask), _mm256_and_si256(_mm256_slli_epi16::<4>(qh_cur), sixteen));
+                let lo1 = _mm256_or_si256(
+                    _mm256_and_si256(q1, mask),
+                    _mm256_and_si256(_mm256_slli_epi16::<4>(qh_cur), sixteen),
+                );
                 let hi1 = _mm256_or_si256(
                     _mm256_and_si256(_mm256_srli_epi16::<4>(q1), mask),
                     _mm256_and_si256(_mm256_slli_epi16::<3>(qh_cur), sixteen),
@@ -1189,7 +1198,7 @@ mod avx2 {
         hsum_ps(acc)
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn iq4_lut256() -> __m256i {
         _mm256_broadcastsi128_si256(_mm_loadu_si128(ocak_gguf::iq_tables::KVALUES_IQ4NL.as_ptr() as *const __m128i))
@@ -1234,7 +1243,7 @@ mod avx2 {
         let a_qs = a.qs.as_ptr() as *const u8;
         let a_d = a.d.as_ptr();
         for sb in 0..n_sb {
-            _mm_prefetch(wp.add(272) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(wp.wrapping_add(272) as *const i8, _MM_HINT_T0);
             let d = f16_bits(std::ptr::read_unaligned(wp as *const u16));
             let dv = _mm_set1_ps(d);
             let scales_h = std::ptr::read_unaligned(wp.add(2) as *const u16) as u32;
@@ -1397,7 +1406,7 @@ mod avx2 {
     // ---- four-token kernels: each weight block is decoded once and dotted with four activations ----
 
     /// `acc[t] += hsum(dot(w, x_t)) * (dw * d_t[b])` for one 32-weight signed block (`wv` signed, `wa = |wv|`).
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2,fma")]
     unsafe fn acc4_i8_vec(
         acc: __m128,
@@ -1502,12 +1511,7 @@ mod avx2 {
             a[3].qs.as_ptr() as *const u8,
         );
         let (d0, d1, d2, d3) = (a[0].d.as_ptr(), a[1].d.as_ptr(), a[2].d.as_ptr(), a[3].d.as_ptr());
-        let (ds0, ds1, ds2, ds3) = (
-            a[0].dsum.as_ptr(),
-            a[1].dsum.as_ptr(),
-            a[2].dsum.as_ptr(),
-            a[3].dsum.as_ptr(),
-        );
+        let (ds0, ds1, ds2, ds3) = (a[0].dsum.as_ptr(), a[1].dsum.as_ptr(), a[2].dsum.as_ptr(), a[3].dsum.as_ptr());
         for sb in 0..n_sb {
             let (d, dmin) = h2_ptr(wp);
             let (sc, m) = unpack_scales_k4(wp.add(4));
@@ -1569,12 +1573,7 @@ mod avx2 {
             a[3].qs.as_ptr() as *const u8,
         );
         let (d0, d1, d2, d3) = (a[0].d.as_ptr(), a[1].d.as_ptr(), a[2].d.as_ptr(), a[3].d.as_ptr());
-        let (s16_0, s16_1, s16_2, s16_3) = (
-            a[0].sum16.as_ptr(),
-            a[1].sum16.as_ptr(),
-            a[2].sum16.as_ptr(),
-            a[3].sum16.as_ptr(),
-        );
+        let (s16_0, s16_1, s16_2, s16_3) = (a[0].sum16.as_ptr(), a[1].sum16.as_ptr(), a[2].sum16.as_ptr(), a[3].sum16.as_ptr());
         for sb in 0..n_sb {
             let d = f16_bits(std::ptr::read_unaligned(wp.add(208) as *const u16));
             let dv = _mm_set1_ps(d);
@@ -1770,12 +1769,7 @@ mod avx2 {
             a[3].qs.as_ptr() as *const u8,
         );
         let (d0, d1, d2, d3) = (a[0].d.as_ptr(), a[1].d.as_ptr(), a[2].d.as_ptr(), a[3].d.as_ptr());
-        let (ds0, ds1, ds2, ds3) = (
-            a[0].dsum.as_ptr(),
-            a[1].dsum.as_ptr(),
-            a[2].dsum.as_ptr(),
-            a[3].dsum.as_ptr(),
-        );
+        let (ds0, ds1, ds2, ds3) = (a[0].dsum.as_ptr(), a[1].dsum.as_ptr(), a[2].dsum.as_ptr(), a[3].dsum.as_ptr());
         for sb in 0..n_sb {
             let (d, dmin) = h2_ptr(wp);
             let (sc, m) = unpack_scales_k4(wp.add(4));
@@ -2157,8 +2151,8 @@ mod avx2 {
         let a_d = a.d.as_ptr();
         let a_s16 = a.sum16.as_ptr();
         for sb in 0..n_sb {
-            _mm_prefetch(wp.add(420) as *const i8, _MM_HINT_T0);
-            _mm_prefetch(wp.add(420 + 192) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(wp.wrapping_add(420) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(wp.wrapping_add(420 + 192) as *const i8, _MM_HINT_T0);
             let d = f16_bits(std::ptr::read_unaligned(wp.add(208) as *const u16));
             let dv = _mm_set1_ps(d);
             let sc = wp.add(192);
@@ -2232,7 +2226,7 @@ mod avx2 {
 
     // ---- eight-token packed Q8Batch kernels: decode each weight superblock once for 8 contiguous tokens ----
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn dot8_u8_block(w: __m256i, xq: *const u8, ones: __m256i) -> __m256i {
         let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(w, ld(xq)), ones);
@@ -2248,7 +2242,7 @@ mod avx2 {
         _mm256_set_m128i(hi, lo)
     }
 
-    #[inline(always)]
+    #[inline]
     #[target_feature(enable = "avx2")]
     unsafe fn dot8_i8_block(wv: __m256i, wa: __m256i, xq: *const u8, ones: __m256i) -> __m256i {
         let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(wa, _mm256_sign_epi8(ld(xq), wv)), ones);
@@ -2433,14 +2427,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn rows_tile_dot8_iq4xs(
-        w: *const u8,
-        rb: usize,
-        n_rows: usize,
-        qs: *const u8,
-        ad: *const f32,
-        out: &mut [[f32; 8]],
-    ) {
+    pub unsafe fn rows_tile_dot8_iq4xs(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
         let n_sb = rb / 136;
         let lut = iq4_lut256();
         let lut_abs = _mm256_sign_epi8(lut, lut);
@@ -2474,14 +2461,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn rows_tile_dot8_iq4nl(
-        w: *const u8,
-        rb: usize,
-        n_rows: usize,
-        qs: *const u8,
-        ad: *const f32,
-        out: &mut [[f32; 8]],
-    ) {
+    pub unsafe fn rows_tile_dot8_iq4nl(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
         let nb = rb / 18;
         let lut = iq4_lut256();
         let lut_abs = _mm256_sign_epi8(lut, lut);
@@ -2509,14 +2489,7 @@ mod avx2 {
     }
 
     #[target_feature(enable = "avx2,fma,f16c")]
-    pub unsafe fn rows_tile_dot8_q8_0(
-        w: *const u8,
-        rb: usize,
-        n_rows: usize,
-        qs: *const u8,
-        ad: *const f32,
-        out: &mut [[f32; 8]],
-    ) {
+    pub unsafe fn rows_tile_dot8_q8_0(w: *const u8, rb: usize, n_rows: usize, qs: *const u8, ad: *const f32, out: &mut [[f32; 8]]) {
         let nb = rb / 34;
         let ones = _mm256_set1_epi16(1);
         for (r, dst) in out[..n_rows].iter_mut().enumerate() {
@@ -2618,11 +2591,6 @@ mod avx2 {
             _mm256_storeu_ps(dst.as_mut_ptr(), acc);
         }
     }
-
-    #[allow(dead_code)]
-    pub unsafe fn _unused(v: __m256i) -> i32 {
-        hsum_epi32(v)
-    }
 }
 
 /// True when `rows_tile_dot8_q8` has a packed 8-token `Q8Batch` kernel for `ty`.
@@ -2645,12 +2613,7 @@ pub fn has_dot8(ty: GgmlType) -> bool {
 /// Caller ensures `has_dot8(ty)`, `enabled()`, `w.len() >= n_rows * rb`, `out.len() >= n_rows`.
 #[cfg(target_arch = "x86_64")]
 pub fn rows_tile_dot8_q8(ty: GgmlType, w: &[u8], rb: usize, n_rows: usize, batch: &Q8Batch, tile: usize, out: &mut [[f32; 8]]) {
-    assert!(
-        w.len() >= n_rows * rb
-            && out.len() >= n_rows
-            && tile < batch.n_tiles
-            && ty.row_bytes(batch.n_blocks * 32) == Some(rb)
-    );
+    assert!(w.len() >= n_rows * rb && out.len() >= n_rows && tile < batch.n_tiles && ty.row_bytes(batch.n_blocks * 32) == Some(rb));
     let q_off = tile * batch.n_blocks * 256;
     let s_off = tile * batch.n_blocks * 8;
     unsafe {
@@ -2675,15 +2638,7 @@ pub fn rows_tile_dot8_q8(ty: GgmlType, w: &[u8], rb: usize, n_rows: usize, batch
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-pub fn rows_tile_dot8_q8(
-    _ty: GgmlType,
-    _w: &[u8],
-    _rb: usize,
-    _n_rows: usize,
-    _batch: &Q8Batch,
-    _tile: usize,
-    _out: &mut [[f32; 8]],
-) {
+pub fn rows_tile_dot8_q8(_ty: GgmlType, _w: &[u8], _rb: usize, _n_rows: usize, _batch: &Q8Batch, _tile: usize, _out: &mut [[f32; 8]]) {
     unreachable!()
 }
 

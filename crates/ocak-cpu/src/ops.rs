@@ -582,15 +582,7 @@ unsafe fn axpy_f32_2q_avx2(d0: *mut f32, d1: *mut f32, v: *const f32, w0: f32, w
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
-unsafe fn axpy_f32_4q_avx2(
-    d0: *mut f32,
-    d1: *mut f32,
-    d2: *mut f32,
-    d3: *mut f32,
-    v: *const f32,
-    w: [f32; 4],
-    n: usize,
-) {
+unsafe fn axpy_f32_4q_avx2(d0: *mut f32, d1: *mut f32, d2: *mut f32, d3: *mut f32, v: *const f32, w: [f32; 4], n: usize) {
     use std::arch::x86_64::*;
     let vw0 = _mm256_set1_ps(w[0]);
     let vw1 = _mm256_set1_ps(w[1]);
@@ -643,7 +635,11 @@ fn attention_kv_group(
         let mut scores = cell.borrow_mut();
         scores.resize(group * seq_len, 0.0);
         let mut mx = [f32::NEG_INFINITY; 16];
-        let mut mx_vec = if group > mx.len() { vec![f32::NEG_INFINITY; group] } else { Vec::new() };
+        let mut mx_vec = if group > mx.len() {
+            vec![f32::NEG_INFINITY; group]
+        } else {
+            Vec::new()
+        };
         let mx_sl: &mut [f32] = if group <= mx.len() { &mut mx[..group] } else { &mut mx_vec };
 
         // 1. QK^T pass: page-by-page, sharing each K vector across all `group` query heads.
@@ -659,7 +655,14 @@ fn attention_kv_group(
                 if use_avx2 && group == 4 {
                     let qp = q_grp.as_ptr();
                     let dots = unsafe {
-                        dot_f32_4q_avx2(qp, qp.add(head_dim), qp.add(2 * head_dim), qp.add(3 * head_dim), kk.as_ptr(), head_dim)
+                        dot_f32_4q_avx2(
+                            qp,
+                            qp.add(head_dim),
+                            qp.add(2 * head_dim),
+                            qp.add(3 * head_dim),
+                            kk.as_ptr(),
+                            head_dim,
+                        )
                     };
                     for g in 0..4 {
                         let mut s = dots[g] * scale;
@@ -750,7 +753,15 @@ fn attention_kv_group(
                         scores[3 * seq_len + idx],
                     ];
                     unsafe {
-                        axpy_f32_4q_avx2(op, op.add(head_dim), op.add(2 * head_dim), op.add(3 * head_dim), vv.as_ptr(), ws, head_dim);
+                        axpy_f32_4q_avx2(
+                            op,
+                            op.add(head_dim),
+                            op.add(2 * head_dim),
+                            op.add(3 * head_dim),
+                            vv.as_ptr(),
+                            ws,
+                            head_dim,
+                        );
                     }
                     vo += kv_dim;
                     idx += 1;
@@ -823,8 +834,8 @@ pub fn attention_swa_cap_vis_sinks(
                 let h0 = kvh * group;
                 let q_grp = &q[h0 * head_dim..(h0 + group) * head_dim];
                 attention_kv_group(
-                    q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap,
-                    sinks, use_avx2,
+                    q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
+                    use_avx2,
                 );
             });
     } else {
@@ -833,8 +844,8 @@ pub fn attention_swa_cap_vis_sinks(
             let q_grp = &q[h0 * head_dim..(h0 + group) * head_dim];
             let out_grp = &mut out[h0 * head_dim..(h0 + group) * head_dim];
             attention_kv_group(
-                q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap,
-                sinks, use_avx2,
+                q_grp, kv, layer_off, page_table, out_grp, kvh, h0, group, kv_dim, head_dim, t_start, t_last, scale, softcap, sinks,
+                use_avx2,
             );
         }
     }
@@ -1508,7 +1519,9 @@ mod tests {
         let conv_ch = (2 * nk + nv) * hd;
         let v_dim = nv * hd;
         let gen = |len: usize, seed: usize| -> Vec<f32> {
-            (0..len).map(|i| (((i.wrapping_mul(2654435761) ^ seed) % 199) as f32 - 99.0) * 0.01).collect()
+            (0..len)
+                .map(|i| (((i.wrapping_mul(2654435761) ^ seed) % 199) as f32 - 99.0) * 0.01)
+                .collect()
         };
         let qkv_raw = gen(n * conv_ch, 1);
         let z = gen(n * v_dim, 2);
@@ -1525,7 +1538,14 @@ mod tests {
         let mut qkv_c = vec![0.0f32; conv_ch];
         let mut dn_o = vec![0.0f32; v_dim];
         for t in 0..n {
-            ssm_conv_silu(&qkv_raw[t * conv_ch..(t + 1) * conv_ch], &conv_w, &mut c_st1, &mut qkv_c, conv_ch, kc);
+            ssm_conv_silu(
+                &qkv_raw[t * conv_ch..(t + 1) * conv_ch],
+                &conv_w,
+                &mut c_st1,
+                &mut qkv_c,
+                conv_ch,
+                kc,
+            );
             deltanet_step(
                 &qkv_c,
                 &alpha[t * nv..(t + 1) * nv],
@@ -1539,15 +1559,22 @@ mod tests {
                 hd,
                 1e-6,
             );
-            gated_rms_norm_heads(&dn_o, &ssm_norm, &z[t * v_dim..(t + 1) * v_dim], &mut out1[t * v_dim..(t + 1) * v_dim], nv, hd, 1e-6);
+            gated_rms_norm_heads(
+                &dn_o,
+                &ssm_norm,
+                &z[t * v_dim..(t + 1) * v_dim],
+                &mut out1[t * v_dim..(t + 1) * v_dim],
+                nv,
+                hd,
+                1e-6,
+            );
         }
 
         let mut c_st2 = vec![0.0f32; conv_ch * (kc - 1)];
         let mut s_st2 = vec![0.0f32; nv * hd * hd];
         let mut out2 = vec![0.0f32; n * v_dim];
         deltanet_batch(
-            &qkv_raw, &z, &alpha, &beta, &conv_w, &dt_bias, &ssm_a, &ssm_norm, &mut c_st2, &mut s_st2, &mut out2, n, nk, nv, hd,
-            kc, 1e-6,
+            &qkv_raw, &z, &alpha, &beta, &conv_w, &dt_bias, &ssm_a, &ssm_norm, &mut c_st2, &mut s_st2, &mut out2, n, nk, nv, hd, kc, 1e-6,
         );
         assert_eq!(out1, out2);
         assert_eq!(c_st1, c_st2);

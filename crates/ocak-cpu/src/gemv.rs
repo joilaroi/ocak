@@ -659,8 +659,7 @@ pub fn gemm_multi(xs: &[f32], k: usize, n: usize, targets: &mut [(GgmlType, &[u8
     if n == 1 {
         return gemv_multi(xs, k, targets);
     }
-    let all_dot8 =
-        crate::q8::enabled() && k.is_multiple_of(32) && targets.iter().all(|(ty, _, _, _)| crate::q8::has_dot8(*ty));
+    let all_dot8 = crate::q8::enabled() && k.is_multiple_of(32) && targets.iter().all(|(ty, _, _, _)| crate::q8::has_dot8(*ty));
     if !all_dot8 {
         for (ty, w, ys, m) in targets.iter_mut() {
             gemm(*ty, w, xs, ys, k, *m, n);
@@ -722,16 +721,7 @@ unsafe impl Send for SyncMutF32 {}
 /// Run `rows_tile_dot8_q8` over row range `r0..r0+n_rows` in cache-friendly 16-row blocks, writing
 /// contiguous 16-float strips directly to `ys[t * m + r]` (zero intermediate buffer, zero transpose).
 #[inline]
-fn gemm_rows_dot8(
-    ty: GgmlType,
-    w: &[u8],
-    rb: usize,
-    batch: &crate::q8::Q8Batch,
-    ys_ptr: SyncMutF32,
-    m: usize,
-    r0: usize,
-    n_rows: usize,
-) {
+fn gemm_rows_dot8(ty: GgmlType, w: &[u8], rb: usize, batch: &crate::q8::Q8Batch, ys_ptr: SyncMutF32, m: usize, r0: usize, n_rows: usize) {
     const RB_TILE: usize = 16;
     let mut buf = [[0.0f32; 8]; RB_TILE];
     let n = batch.n_tokens;
@@ -1133,6 +1123,25 @@ mod tests {
                 assert_eq!(&y[t * m..(t + 1) * m], &yr[..], "{ty:?} token {t}");
             }
         }
+    }
+
+    /// A Rayon thread that waits for its rows may run another product meanwhile; both use the thread's scratch buffers.
+    #[test]
+    fn products_inside_rayon_tasks() {
+        let (ty, k, m, n) = (GgmlType::Q8_0, 64, 512, 16);
+        let rb = ty.row_bytes(k).unwrap();
+        let w: Vec<u8> = (0..rb * m)
+            .map(|i| if i % 34 < 2 { [0, 0x3C][i % 34] } else { (i * 7 % 251) as u8 })
+            .collect();
+        let xs: Vec<f32> = (0..k * n).map(|i| (i % 37) as f32 - 18.0).collect();
+        let run = || {
+            let (mut ys, mut y) = (vec![0f32; m * n], vec![0f32; m]);
+            gemm(ty, &w, &xs, &mut ys, k, m, n);
+            gemv(ty, &w, &xs[..k], &mut y, k, m);
+            (ys, y)
+        };
+        let want = run();
+        (0..256).into_par_iter().for_each(|_| assert!(run() == want));
     }
 
     #[test]

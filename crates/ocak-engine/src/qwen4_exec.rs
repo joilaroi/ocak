@@ -959,10 +959,8 @@ impl Qwen4Exec {
         let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
         let (ty_g, ty_u, ty_d) = (f.gate_exps.info.ty, f.up_exps.info.ty, f.down_exps.info.ty);
         let (k_gu, k_d) = (f.gate_exps.k(), f.down_exps.k());
-        let use_shared_q8 = ocak_cpu::q8::enabled()
-            && k_gu.is_multiple_of(32)
-            && ocak_cpu::q8::supported(ty_g)
-            && ocak_cpu::q8::supported(ty_u);
+        let use_shared_q8 =
+            ocak_cpu::q8::enabled() && k_gu.is_multiple_of(32) && ocak_cpu::q8::supported(ty_g) && ocak_cpu::q8::supported(ty_u);
         let shared_act = if use_shared_q8 {
             let mut a = ocak_cpu::q8::Q8Act::default();
             a.quantize(&x[..k_gu]);
