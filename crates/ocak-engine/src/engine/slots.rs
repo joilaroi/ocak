@@ -638,10 +638,12 @@ impl NativeEngine {
                 continue;
             }
             let raw_logits = s.lp_k.map(|_| s.logits.clone());
-            let next_tok = if let Some(ft) = s.forced_tok.take() {
-                ft
-            } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+            // The reasoning limit goes first, as in `decode_solo`, from where a waiting token may come.
+            let next_tok = if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+                s.forced_tok = None;
                 forced
+            } else if let Some(ft) = s.forced_tok.take() {
+                ft
             } else {
                 if let Some(jg) = &mut s.json_g {
                     jg.mask_logits(&self.tokenizer, &mut s.logits);

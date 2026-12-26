@@ -158,8 +158,6 @@ impl NativeEngine {
     /// Whether the single-request path drafts with the model's MTP head for `req`.
     fn solo_mtp_ok(&self, req: &GenRequest, has_images: bool) -> bool {
         ((self.mtp.is_some() && !has_images) || self.native_mtp)
-            && !req.json_mode
-            && req.thinking.is_none()
             && req.logprobs.is_none()
             // Sampled decoding is lossless too: the next token is sampled from the target model's
             // own logits and the draft is accepted only if it equals that sample.
@@ -179,7 +177,6 @@ impl NativeEngine {
             && !slot.done
             && slot.pager_epoch == self.pager_epoch
             && slot.cache_keys.is_empty()
-            && (!self.has_mtp() || !req.json_mode && req.thinking.is_none())
             && req.logprobs.is_none()
             && req.images.is_empty()
     }
@@ -705,7 +702,6 @@ impl NativeEngine {
             && req.sampler.presence_penalty == 0.0
             && req.sampler.frequency_penalty == 0.0
             && json_g.is_none()
-            && think_gov.is_none()
             && req.logprobs.is_none()
             && !use_mtp;
         let prof_mtp = std::env::var("OCAK_MTP_PROFILE").is_ok();
@@ -730,8 +726,7 @@ impl NativeEngine {
             && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
             && req.sampler.presence_penalty == 0.0
             && req.sampler.frequency_penalty == 0.0
-            && json_g.is_none()
-            && think_gov.is_none();
+            && json_g.is_none();
         let (mut ms_draft, mut ms_v2, mut ms_rej) = (0.0f64, 0.0f64, 0.0f64);
         // Prompt-lookup drafting for models without an MTP drafter: propose the tokens that
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
@@ -788,10 +783,12 @@ impl NativeEngine {
             }
             // Raw model logits for the log-probabilities, taken before grammar masks and sampling.
             let raw_logits = req.logprobs.map(|_| logits_buf.clone());
-            let next_tok = if let Some(ft) = forced_tok.take() {
-                ft
-            } else if let Some(forced) = think_gov.as_mut().and_then(|g| g.forced_next()) {
+            // The reasoning limit goes first: a token that is waiting was chosen without looking at it.
+            let next_tok = if let Some(forced) = think_gov.as_mut().and_then(|g| g.forced_next()) {
+                forced_tok = None;
                 forced
+            } else if let Some(ft) = forced_tok.take() {
+                ft
             } else {
                 if let Some(jg) = &mut json_g {
                     jg.mask_logits(&self.tokenizer, &mut logits_buf);
@@ -1304,6 +1301,7 @@ impl NativeEngine {
                         match self.exec.forward_verify2_argmax([next_tok, dt], pos, &pages) {
                             Ok(Some(([v1, v2], [h0, h1]))) => {
                                 ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
+                                let v1 = constrain(&self.tokenizer, &mut think_gov, &mut json_g, None).unwrap_or(v1);
                                 if v1 == dt {
                                     mtp_accepted += 1;
                                     eval_len = pos + 2;
@@ -1315,6 +1313,12 @@ impl NativeEngine {
                                     }
                                     sampler.accept(dt);
                                     let b2 = self.tokenizer.token_bytes_ref(dt);
+                                    if let Some(tg) = &mut think_gov {
+                                        tg.observe(dt);
+                                    }
+                                    if let Some(jg) = &mut json_g {
+                                        jg.observe(dt, b2);
+                                    }
                                     let p2 = detok.push(b2);
                                     gen_tokens.push(dt);
                                     stat_n += 1;
@@ -1388,7 +1392,8 @@ impl NativeEngine {
                     match self.exec.forward_verify2([next_tok, dt], pos, &pages) {
                         Ok(Some(([mut l0, l1], [h0, h1]))) => {
                             ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
-                            let v1 = sampler.sample(&mut l0);
+                            let forced = constrain(&self.tokenizer, &mut think_gov, &mut json_g, Some(&mut l0));
+                            let v1 = forced.unwrap_or_else(|| sampler.sample(&mut l0));
                             if v1 == dt {
                                 // ACCEPTED! Emit draft token immediately and carry forward (l1, h1)!
                                 mtp_accepted += 1;
@@ -1400,6 +1405,12 @@ impl NativeEngine {
                                 }
                                 sampler.accept(dt);
                                 let b2 = self.tokenizer.token_bytes_ref(dt);
+                                if let Some(tg) = &mut think_gov {
+                                    tg.observe(dt);
+                                }
+                                if let Some(jg) = &mut json_g {
+                                    jg.observe(dt, b2);
+                                }
                                 let p2 = detok.push(b2);
                                 gen_tokens.push(dt);
                                 stat_n += 1;

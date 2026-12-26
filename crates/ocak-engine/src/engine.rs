@@ -800,12 +800,8 @@ impl NativeEngine {
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).
         let drafter = self.draft.is_some() || self.has_dflash();
         // So do prompt lookup and a model's own drafts. An image request would not move to a slot from there.
-        let lookup = (self.prompt_lookup || self.exec.self_drafts() > 0)
-            && self.verify_cap > 0
-            // An MTP head drafts neither for JSON mode nor with a reasoning limit.
-            && (!self.has_mtp() || !req.json_mode && req.thinking.is_none())
-            && req.logprobs.is_none()
-            && req.images.is_empty();
+        let lookup =
+            (self.prompt_lookup || self.exec.self_drafts() > 0) && self.verify_cap > 0 && req.logprobs.is_none() && req.images.is_empty();
         (self.cfg.is_hybrid || drafter || lookup) && solo
     }
 

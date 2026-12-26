@@ -699,11 +699,11 @@ fn lone_dense_request_runs_where_it_can_draft() {
     assert!(!e.slots_only_when_concurrent(&req), "prompt lookup is off");
 }
 
-/// An MTP head drafts neither for JSON mode nor with a reasoning limit, so such a request has no reason to leave the
-/// slots. `interval` 1 is a dense model, 2 one with a recurrent layer.
+/// An MTP head also drafts for JSON mode and with a reasoning limit, but not with log-probabilities. `interval` 1 is a
+/// dense model, 2 one with a recurrent layer.
 #[test]
 #[ignore = "needs a Vulkan GPU"]
-fn mtp_models_keep_undrafted_requests_in_slots() {
+fn mtp_models_leave_the_slots_to_draft() {
     for interval in [1, 2] {
         let opts = EngineOptions {
             backend: BackendKind::Vulkan,
@@ -735,7 +735,16 @@ fn mtp_models_keep_undrafted_requests_in_slots() {
             thinking: Some(ocak_engine::ThinkingCfg { max_tokens: 9 }),
             ..plain.clone()
         };
-        for (what, req, drafted) in [("plain", plain, true), ("JSON", json, false), ("limit", limit, false)] {
+        let logprobs = GenRequest {
+            logprobs: Some(1),
+            ..plain.clone()
+        };
+        for (what, req, drafted) in [
+            ("plain", plain, true),
+            ("JSON", json, true),
+            ("limit", limit, true),
+            ("log-probabilities", logprobs, false),
+        ] {
             let slot = e.open_slot(req.clone()).unwrap();
             assert_eq!(
                 e.can_resume_solo(&slot, &req),
@@ -757,14 +766,18 @@ fn mtp_models_keep_undrafted_requests_in_slots() {
 #[test]
 #[ignore = "needs a Vulkan GPU"]
 fn drafts_keep_the_grammar_and_the_reasoning_limit() {
-    let mut toks = Model::tiny().tokens();
-    let json = ["{", "}", "\"", ":", ",", "[", "]", "1", "2", " ", "true", "\\"];
-    toks.splice(30..42, json.map(String::from));
-    toks.splice(62..64, ["<think>", "</think>"].map(String::from));
-    let mut m = Model::tiny().set("tokenizer.ggml.tokens", Kv::Strs(toks));
-    if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
-        t[62..].fill(4);
-    }
+    let with_json = |m: Model| {
+        let mut toks = m.tokens();
+        let json = ["{", "}", "\"", ":", ",", "[", "]", "1", "2", " ", "true", "\\"];
+        toks.splice(30..42, json.map(String::from));
+        toks.splice(62..64, ["<think>", "</think>"].map(String::from));
+        let mut m = m.set("tokenizer.ggml.tokens", Kv::Strs(toks));
+        if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
+            t[62..].fill(4);
+        }
+        m
+    };
+    let m = with_json(Model::tiny());
     let load = |m: &Model| {
         let p = std::env::temp_dir().join(format!("ocak-drafts-{}.gguf", std::process::id()));
         std::fs::write(&p, m.bytes()).unwrap();
@@ -781,6 +794,8 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
     // The same model, but it drafts for itself as Nemotron-Labs-Diffusion does.
     let own = m.set("tokenizer.ggml.mask_token_id", Kv::U32(0));
     let mut own = load(&own.set("nemotron_labs.diffusion.block_length", Kv::U32(8)));
+    // With an MTP head: a dense model and one with a recurrent layer.
+    let mut heads = [1, 2].map(|interval| load(&with_json(Model::tiny_mtp(interval))));
     let schema = serde_json::json!({
         "type": "object",
         "properties": {"a": {"type": "array", "items": {"type": "integer"}, "minItems": 20, "maxItems": 40}},
@@ -795,6 +810,7 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
         ("JSON after limited reasoning", true, Some(schema), Some(9)),
     ] {
         let (mut drafted, mut accepted, mut own_drafted, mut cut) = (0, 0, 0, 0);
+        let (mut mtp_drafted, mut mtp_accepted) = (0, 0);
         for (seed, temperature) in (1..9).flat_map(|s| [(s, 0.0), (s, 0.9)]) {
             let req = GenRequest {
                 prompt: format!(
@@ -826,6 +842,21 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
             let (plain, r, o) = (reply(&mut e, false), reply(&mut e, true), reply(&mut own, false));
             assert_eq!(r.tokens, plain.tokens, "{what}, seed {seed}, temperature {temperature}");
             assert_eq!(o.tokens, plain.tokens, "own drafts: {what}, seed {seed}, temperature {temperature}");
+            for h in &mut heads {
+                // Log-probabilities turn drafts off.
+                let undrafted = GenRequest {
+                    logprobs: Some(1),
+                    ..req.clone()
+                };
+                h.clear_kv();
+                let plain = h.generate(&undrafted, |_, _| true).unwrap();
+                assert_eq!(plain.timings.mtp_drafted, 0);
+                h.clear_kv();
+                let r = h.generate(&req, |_, _| true).unwrap();
+                assert_eq!(r.tokens, plain.tokens, "MTP head: {what}, seed {seed}, temperature {temperature}");
+                mtp_drafted += r.timings.mtp_drafted;
+                mtp_accepted += r.timings.mtp_accepted;
+            }
             own_drafted += o.timings.mtp_drafted;
             drafted += r.timings.mtp_drafted;
             accepted += r.timings.mtp_accepted;
@@ -835,8 +866,12 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
         // take, and JSON without a schema does not repeat itself that long here.
         assert!(accepted > 0 || what == "JSON", "{what}: {accepted} of {drafted} drafts kept");
         assert!(own_drafted > 0, "{what}: no drafts of its own");
+        assert!(
+            mtp_accepted > 0,
+            "{what}: {mtp_accepted} of {mtp_drafted} drafts of the MTP heads kept"
+        );
         assert!(limit.is_none() || cut > 0, "{what}: no reply reached it");
-        eprintln!("{what}: {accepted} of {drafted} drafts kept, {own_drafted} own drafts, reasoning cut {cut} times");
+        eprintln!("{what}: {accepted} of {drafted} drafts kept, {own_drafted} own drafts, {mtp_accepted} of {mtp_drafted} MTP drafts kept, reasoning cut {cut} times");
     }
 }
 
