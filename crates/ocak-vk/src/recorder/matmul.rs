@@ -410,9 +410,13 @@ impl<'a> Recorder<'a> {
         let Some(q_off) = self.quantize_q8_mode(x, x_off, k, batch, g256) else {
             return false;
         };
+        // The matrix units, when on, have no build for 256-value activation groups and lose on short prompts.
+        let cm = self.ctx.coopmat && !g256 && batch > QMMT_BN;
         // One smaller tile covers a short prompt; the wide one would be half empty.
         let short = self.ctx.use_tn16 && batch <= QMMT_BN && !g256;
-        let pipe = if g256 {
+        let pipe = if cm {
+            &self.ctx.pipelines.qmmqcm[qi]
+        } else if g256 {
             &self.ctx.pipelines.qmmq256[qi]
         } else if short {
             &self.ctx.pipelines.qmmq_short[qi]
@@ -422,7 +426,7 @@ impl<'a> Recorder<'a> {
         let n = batch as u64 * k as u64;
         let q8 = self.ctx.q8_scratch;
         // Formats with a block minimum keep the smaller tile (`HAS_MIN` in qmm_q8.comp).
-        let bn = if self.ctx.use_tn16 && !short && !matches!(ty, WType::Q4K | WType::Q5K | WType::Q2K | WType::Q5_1) {
+        let bn = if cm || self.ctx.use_tn16 && !short && !matches!(ty, WType::Q4K | WType::Q5K | WType::Q2K | WType::Q5_1) {
             QMMQ_BN
         } else {
             QMMT_BN

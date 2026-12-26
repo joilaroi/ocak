@@ -644,6 +644,17 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/dequant8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_multi.comp");
     println!("cargo:rerun-if-changed=shaders/qmv_id_multi.comp");
+    // The int8 matmuls on RDNA4's matrix units (src/coopmat.rs), dense and grouped.
+    let cm = "shaders/qmm_q8_cm.comp";
+    println!("cargo:rerun-if-changed={cm}");
+    for (name, def) in tiled.iter().filter(|(n, _)| !matches!(*n, "f16" | "f32" | "bf16")) {
+        jobs.push((format!("qmmqcm_{name}"), cm.to_string(), vec![format!("-D{def}")]));
+        jobs.push((
+            format!("qmmqgcm_{name}"),
+            cm.to_string(),
+            vec![format!("-D{def}"), "-DGROUPED".to_string()],
+        ));
+    }
     // kind 0 = tiled, 1 = grouped tiled, 2 = small-batch matvec, 3 = MoE id matvec
     for (name, def, kind) in tiled.iter().flat_map(|&(n, d)| [(n, d, 0), (n, d, 1), (n, d, 2), (n, d, 3)]) {
         let prefix = ["qmmt", "qmmg", "qmvm", "qmvi"][kind];

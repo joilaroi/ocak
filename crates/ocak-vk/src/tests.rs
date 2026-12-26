@@ -2144,7 +2144,8 @@ fn vk_decode_shapes_bench() {
 #[test]
 fn vk_qmm_grouped_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
-    let (k, m, n_exp, n_used, batch) = (512usize, 70usize, 6usize, 2usize, 45usize);
+    eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
+    let (k, m, n_exp, n_used, batch) = (512usize, 70usize, 6usize, 2usize, 150usize);
     let mut s = 0x9E37_79B9u64;
     let mut next = || -> u32 {
         s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
@@ -2602,6 +2603,7 @@ fn fix_mxfp4_exponents(wt: WType, raw: &mut [u8]) {
 #[test]
 fn vk_qmm_int8_matches_qmv() {
     let c = VkContext::new().expect("vulkan init");
+    eprintln!("{}, matrix units: {:?}", c.device_name(), c.coopmat);
     // m and batch not multiples of the 64x128 tile; k spans two 256-blocks. The second shape
     // (small m, large k) takes the split-K path; the third and fourth are short prompts (one narrow tile).
     for (k, m, batch) in [
