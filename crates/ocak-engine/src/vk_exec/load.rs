@@ -335,15 +335,16 @@ impl VkExec {
         // physical system RAM, so caching or staging GTT experts into "VRAM" only wastes RAM and bandwidth.
         let (resident_layers, cache_slots) = match (&cfg.moe, g4_moe) {
             // A canvas is too many tokens for the cache.
-            (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => crate::expert_cache::plan(
-                true,
-                crate::expert_cache::TARGET_QWEN3_GEMMA4,
-                cfg.n_layer,
-                cfg.n_layer.saturating_sub(moe_gtt_layers),
-                m.n_expert,
-                m.n_used,
-                None,
-            ),
+            (Some(m), _) if moe_gtt_layers > 0 && !uma && cfg.canvas.is_none() => {
+                let bytes = |i: usize, n: &str| g.tensor(&format!("blk.{i}.{n}")).map_or(0, |t| t.n_bytes);
+                let layer_bytes: Vec<u64> = (0..cfg.n_layer).map(|i| stage_names.iter().map(|n| bytes(i, n)).sum()).collect();
+                crate::expert_cache::plan_for_host(
+                    cfg.n_layer.saturating_sub(moe_gtt_layers),
+                    m,
+                    &layer_bytes,
+                    crate::gpu_mem::free_host_visible(&ctx),
+                )
+            }
             _ => (cfg.n_layer.saturating_sub(moe_gtt_layers), 0),
         };
         if cache_slots > 0 {

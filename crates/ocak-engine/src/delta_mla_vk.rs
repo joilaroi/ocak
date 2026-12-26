@@ -504,11 +504,7 @@ impl DeltaMlaVkExec {
             Some(t) => t.vram_total_bytes.saturating_sub(t.vram_used_bytes),
             None => crate::gpu_mem::free_vram(&ctx).unwrap_or(ctx.vram_bytes()),
         };
-        let free_host = match &tel {
-            Some(t) if t.gtt_total_bytes > 0 => crate::gpu_mem::clamp_to_host(t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes)),
-            // Host-visible memory elsewhere is system RAM: what is available, at most 16 GiB.
-            _ => crate::gpu_mem::clamp_to_host(16u64 << 30),
-        };
+        let free_host = crate::gpu_mem::free_host_visible(&ctx);
         let reserve = (env("OCAK_VRAM_RESERVE_MB").unwrap_or(768) as u64) << 20;
         let bytes: Vec<u64> = experts.iter().map(|(_, t)| t.iter().map(|t| t.n_bytes).sum()).collect();
         let largest = experts.iter().flat_map(|(_, t)| t.iter().map(|t| t.n_bytes)).max().unwrap_or(0);

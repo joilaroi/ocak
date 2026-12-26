@@ -137,6 +137,20 @@ impl NativeEngine {
         }
     }
 
+    /// Feeds the pairs of a copied passage to the drafter from slot `pos` on; returns the next free slot.
+    pub(super) fn dr_catch_up(&mut self, due: &mut Vec<(Vec<f32>, u32)>, pos: usize) -> usize {
+        let (hs, toks): (Vec<_>, Vec<_>) = due.drain(..).unzip();
+        match self.mtp.as_mut().filter(|_| !toks.is_empty()) {
+            Some(m) => pos + m.warmup_kv_batch(&hs, &toks, pos).unwrap_or(0),
+            None => pos,
+        }
+    }
+
+    /// Whether the last draft is likely enough to verify; `so_far` is the probability of the step's drafts together.
+    pub(super) fn dr_sure(&self, so_far: &mut f32) -> bool {
+        self.mtp.as_ref().is_none_or(|m| m.sure(so_far))
+    }
+
     /// Feeds one accepted pair to the drafter's KV; true when it was taken.
     pub(super) fn dr_warm(&mut self, h: &[f32], tok: u32, pos: usize) -> bool {
         if let Some(m) = self.mtp.as_mut() {

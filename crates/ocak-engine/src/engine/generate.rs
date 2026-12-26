@@ -76,6 +76,12 @@ pub(super) const SHORT_DFLASH_DRAFTS: usize = 7;
 /// From this many matching tokens on, prompt lookup drafts instead of the DFlash drafter.
 const COPY_MATCH: usize = 5;
 
+/// The same next to an MTP head in host memory, whose own drafts are good too.
+const MTP_COPY_MATCH: usize = 8;
+
+/// Rows of a copied passage kept for the MTP head's context.
+const MTP_DUE_ROWS: usize = 256;
+
 /// Default drafted tokens per prompt-lookup step (and starting length for adaptive lookup).
 pub(super) const LOOKUP_MAX_DRAFTS: usize = 3;
 /// Peak drafted tokens per adaptive prompt-lookup step on pure-attention Vulkan models
@@ -693,6 +699,9 @@ impl NativeEngine {
         let mtp_fill_gaps = std::env::var("OCAK_MTP_NOFILL").is_err();
         // Greedy MTP drafts per step (chained through the drafter's own hidden state).
         let (mut chain_ema, mut mtp_step) = (0.6f32, 0usize);
+        // Outputs and tokens of a copied passage that the head has not seen yet.
+        let mut mtp_due: Vec<(Vec<f32>, u32)> = Vec::new();
+        let mtp_copies = use_mtp && self.prompt_lookup && self.mtp.as_ref().is_some_and(|m| m.is_moe());
         let n_drafts = if self.native_mtp || self.mtp.as_ref().is_some_and(|m| m.has_gpu()) {
             std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
@@ -715,7 +724,7 @@ impl NativeEngine {
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
         let use_draft = self.draft.is_some();
-        let mut use_lookup = self.mtp.is_none()
+        let mut use_lookup = (self.mtp.is_none() || has_images)
             && !self.native_mtp
             && !req.json_mode
             && req.thinking.is_none()
@@ -912,6 +921,8 @@ impl NativeEngine {
             // falls through (chain or verify unavailable): the 2-token path reuses it instead of
             // drafting the same pair again at the next slot.
             let mut pre_draft: Option<u32> = None;
+            // The head finds its first draft unlikely: a plain step.
+            let mut unsure = false;
             let t_step = Instant::now();
             // Drafting with DFlash only while it is faster than going without (`DraftGate`).
             #[cfg(feature = "vulkan")]
@@ -937,7 +948,24 @@ impl NativeEngine {
                 }
             };
             let mtp_now = use_mtp && !std::mem::take(&mut no_hidden);
-            if (mtp_now && nd >= 2) || lookup_now {
+            // A copied passage next to an MTP head: these drafts save the head's passes.
+            let mut copied = Vec::new();
+            if mtp_now && mtp_copies {
+                if lk_cool > 0 {
+                    lk_cool -= 1;
+                } else {
+                    let k = lookup_cap
+                        .min(req.max_tokens.saturating_sub(gen_tokens.len() + 1))
+                        .min(self.max_ctx.saturating_sub(tokens.len() + 1));
+                    let (d, len) = lookup_draft(&tokens, k);
+                    if len >= MTP_COPY_MATCH && d.len() >= 2 {
+                        mtp_due.push((hidden_buf.clone(), next_tok));
+                        copied = d;
+                    }
+                }
+            }
+            let copy_now = !copied.is_empty();
+            if (mtp_now && nd >= 2) || lookup_now || copy_now {
                 let t0 = Instant::now();
                 let mut drafts: Vec<u32> = Vec::with_capacity(nd);
                 let mut draft_dists: Vec<Vec<(u32, f32)>> = Vec::new();
@@ -990,19 +1018,30 @@ impl NativeEngine {
                             },
                         };
                     }
-                } else if let Some(d) = self.dr_draft(&hidden_buf, next_tok, mtp_pos) {
+                } else if copy_now {
+                    drafts = copied;
+                } else if let Some(d) = {
+                    mtp_pos = self.dr_catch_up(&mut mtp_due, mtp_pos);
+                    self.dr_draft(&hidden_buf, next_tok, mtp_pos)
+                } {
                     mtp_pos += 1;
+                    let mut likely = 1.0;
+                    unsure = !self.dr_sure(&mut likely);
                     drafts.push(d);
-                    while drafts.len() < nd {
+                    while !unsure && drafts.len() < nd {
                         // Speculative drafter KV slot (overwritten by the true pair if accepted).
                         match self.dr_chain(*drafts.last().unwrap(), mtp_pos + drafts.len() - 1) {
-                            Some(d) => drafts.push(d),
+                            Some(d) if self.dr_sure(&mut likely) => drafts.push(d),
+                            Some(_) => {
+                                chain_ema *= 0.9;
+                                break;
+                            }
                             None => break,
                         }
                     }
                 }
                 ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
-                if drafts.len() >= if lookup_now { 1 } else { 2 } {
+                if !unsure && drafts.len() >= if lookup_now { 1 } else { 2 } {
                     let nd = drafts.len();
                     if let Err(e) = ensure_page(&mut self.pager, &mut pages, pos + nd) {
                         self.pager.release(&pages);
@@ -1028,7 +1067,7 @@ impl NativeEngine {
                         Ok(Some((v, mut ls, hs))) => {
                             ms_v2 += t2.elapsed().as_secs_f64() * 1000.0;
                             mtp_drafted += nd;
-                            if lookup_now {
+                            if lookup_now || copy_now {
                                 lk_total_drafted += nd;
                             }
                             let mut acc = 0usize;
@@ -1045,7 +1084,7 @@ impl NativeEngine {
                             };
                             let (mut chosen, mut accepted) = pick(&mut ls, 0, &mut sampler);
                             while acc < nd && accepted {
-                                if acc >= 1 {
+                                if acc >= 1 && !copy_now {
                                     chain_ema = 0.9 * chain_ema + 0.1;
                                 }
                                 let dt = drafts[acc];
@@ -1109,13 +1148,21 @@ impl NativeEngine {
                                     finish = f;
                                     break 'gen;
                                 }
-                                if mtp_fill_gaps && self.dr_warm(&hs[acc], dt, mtp_pos) {
+                                if copy_now {
+                                    mtp_due.push((hs[acc].clone(), dt));
+                                } else if mtp_fill_gaps && self.dr_warm(&hs[acc], dt, mtp_pos) {
                                     mtp_pos += 1;
                                 }
                                 acc += 1;
                                 if acc < nd {
                                     (chosen, accepted) = pick(&mut ls, acc, &mut sampler);
                                 }
+                            }
+                            if copy_now {
+                                lk_total_accepted += acc;
+                                mtp_due.drain(..mtp_due.len().saturating_sub(MTP_DUE_ROWS));
+                                lk_miss = if acc == 0 { lk_miss + 1 } else { 0 };
+                                lk_cool = if acc == 0 { 2u32 << lk_miss.min(4) } else { 0 };
                             }
                             if lookup_now {
                                 lk_total_accepted += acc;
@@ -1173,7 +1220,7 @@ impl NativeEngine {
                                     self.self_gate.plain_step(secs, acc + 1);
                                 }
                             }
-                            if acc >= 1 && acc < nd {
+                            if acc >= 1 && acc < nd && !copy_now {
                                 chain_ema *= 0.9; // a chained draft after an accepted one was rejected
                             }
                             if acc < nd {
@@ -1208,19 +1255,20 @@ impl NativeEngine {
                         }
                     }
                 }
-                if lookup_now {
+                if lookup_now || copy_now {
                     pre_draft = None;
                 } else {
                     pre_draft = drafts.first().copied();
                 }
             }
             // Real 2-token batched speculative MTP verify when greedy + MTP drafter available
-            if mtp_now && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
+            if mtp_now && !unsure && gen_tokens.len() + 1 < req.max_tokens && tokens.len() + 1 < self.max_ctx {
                 let t0 = Instant::now();
                 let draft_tok = pre_draft.or_else(|| {
+                    mtp_pos = self.dr_catch_up(&mut mtp_due, mtp_pos);
                     let dt = self.dr_draft(&hidden_buf, next_tok, mtp_pos)?;
                     mtp_pos += 1;
-                    Some(dt)
+                    self.dr_sure(&mut 1.0).then_some(dt)
                 });
                 ms_draft += t0.elapsed().as_secs_f64() * 1000.0;
                 if let Some(dt) = draft_tok {

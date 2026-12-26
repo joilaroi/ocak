@@ -587,10 +587,16 @@ impl NativeEngine {
             let leases = crate::swa_pool::SwaLeases::new(p.n_leases);
             (p, leases)
         });
+        let mtp_off = std::env::var_os("OCAK_DISABLE_MTP").is_some();
         let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
-            crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx)
-                .ok()
-                .flatten()
+            match crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx) {
+                // A mixture-of-experts head runs on Vulkan only, and a DFlash drafter drafts more tokens.
+                Ok(m) => m.filter(|m| !m.is_moe() || (matches!(opts.backend, BackendKind::Vulkan) && !has_dflash && !mtp_off)),
+                Err(e) => {
+                    eprintln!("ocak: MTP head not used: {e}");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -609,8 +615,13 @@ impl NativeEngine {
         }
         #[cfg(feature = "vulkan")]
         if let (Some(m), Some((ctx, hb, hty, hk, hm))) = (mtp.as_mut(), exec.mtp_gpu_shared()) {
-            if let Err(e) = m.attach_gpu(ctx, hb, hty, hk, hm) {
-                eprintln!("ocak: MTP head could not be placed on the GPU ({e}); drafting on CPU");
+            if let Err(e) = m.attach_gpu(ctx, hb, hty, hk, hm, n_cpu_moe > 0) {
+                if m.is_moe() {
+                    eprintln!("ocak: MTP disabled: head could not be placed on the GPU ({e})");
+                    mtp = None;
+                } else {
+                    eprintln!("ocak: MTP head could not be placed on the GPU ({e}); drafting on CPU");
+                }
             }
         }
         #[cfg(feature = "hip")]
@@ -654,7 +665,9 @@ impl NativeEngine {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(2)
                 .clamp(1, 3);
-            verify_cap = exec.reserve_verify_state(want);
+            // Copied passages are drafted by prompt lookup next to such a head.
+            let copies = prompt_lookup_on && mtp.as_ref().is_some_and(|m| m.is_moe());
+            verify_cap = exec.reserve_verify_state(if copies { want.max(LOOKUP_MAX_DRAFTS) } else { want });
             if verify_cap == 0 {
                 eprintln!("ocak: MTP disabled: no VRAM left for its verify state");
                 mtp = None;

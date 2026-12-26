@@ -35,6 +35,15 @@ pub fn is_uma(ctx: &VkContext) -> bool {
     amd_telemetry(ctx).map_or_else(|| ctx.is_integrated(), |t| t.is_apu())
 }
 
+/// Host memory the GPU can still use for weights, on a discrete card.
+pub fn free_host_visible(ctx: &VkContext) -> u64 {
+    match amd_telemetry(ctx) {
+        Some(t) if t.gtt_total_bytes > 0 => clamp_to_host(t.gtt_total_bytes.saturating_sub(t.gtt_used_bytes)),
+        // Elsewhere it is system RAM: what is available, at most 16 GiB.
+        _ => clamp_to_host(16u64 << 30),
+    }
+}
+
 /// `bytes` clamped by the host's available RAM, when known.
 pub fn clamp_to_host(bytes: u64) -> u64 {
     match ocak_sysfs::amdgpu::host_memory().available_bytes {

@@ -74,6 +74,10 @@ pub(crate) fn copy_experts_first(ctx: &ocak_vk::VkContext, rows: u32, min_rows: 
 /// Gemma 4 MoE keep gaining decode speed up to about 32 for little prefill cost.
 pub const TARGET_INKLING: usize = 24;
 pub const TARGET_QWEN3_GEMMA4: usize = 32;
+/// The same with 256 experts per layer (Qwen3.5-35B-A3B), as far as host memory allows: Ornith 35B decodes at 68 tok/s
+/// with 32, 73 with 48 and 77 with 64.
+#[cfg(feature = "vulkan")]
+const TARGETS_256: [usize; 4] = [64, 56, 48, 40];
 /// Xing has 64 experts per layer (4 used), so less to gain and a smaller cache: decode 37.6 -> 40.6 tok/s at 16.
 pub const TARGET_XING: usize = 16;
 
@@ -117,6 +121,22 @@ pub fn plan(
         return (resident_now, 0);
     }
     (r, slots)
+}
+
+/// `plan` for the generic Vulkan executor. `layer_bytes`: the experts of each layer, the last layers go to host memory;
+/// `free_host`: what is left of that.
+#[cfg(feature = "vulkan")]
+pub fn plan_for_host(resident_now: usize, m: &crate::config::MoeConfig, layer_bytes: &[u64], free_host: u64) -> (usize, usize) {
+    let with = |target| plan(true, target, layer_bytes.len(), resident_now, m.n_expert, m.n_used, None);
+    // A bigger cache moves more layers to host memory. Running out of it loses the device, so some is left for other
+    // programs, a draft head and what the driver evicts from VRAM.
+    let fits = |&(resident, _): &(usize, usize)| layer_bytes[resident..].iter().sum::<u64>() + (1536 << 20) <= free_host;
+    TARGETS_256
+        .into_iter()
+        .filter(|_| m.n_expert >= 256)
+        .map(with)
+        .find(fits)
+        .unwrap_or_else(|| with(TARGET_QWEN3_GEMMA4))
 }
 
 #[cfg(feature = "vulkan")]
@@ -396,6 +416,28 @@ mod tests {
         std::env::remove_var("OCAK_EXPERT_CACHE");
         let (r, slots) = super::plan(true, super::TARGET_QWEN3_GEMMA4, 48, 24, 128, 8, None);
         assert!(r < 24 && slots >= 16 && r * 128 + (48 - r) * slots <= 24 * 128);
+        // 256 experts: a bigger cache while host memory lasts, else as before.
+        #[cfg(feature = "vulkan")]
+        {
+            let mut m = crate::config::MoeConfig {
+                n_expert: 256,
+                n_used: 8,
+                n_ff_exp: 512,
+                scale: 1.0,
+                gemma4: false,
+                sigmoid: false,
+                norm_weights: true,
+                leading_dense: 0,
+                n_ff_shexp: 512,
+                bias_on_logit: false,
+            };
+            let run = |m: &_, gb: u64| super::plan_for_host(16, m, &[450 << 20; 40], gb << 30);
+            let (big, mid, small) = (run(&m, 32), run(&m, 16), run(&m, 8));
+            assert!(big.1 >= 64 && (40..64).contains(&mid.1) && (32..40).contains(&small.1));
+            assert_eq!(small, super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 256, 8, None));
+            m.n_expert = 128;
+            assert_eq!(run(&m, 32), super::plan(true, super::TARGET_QWEN3_GEMMA4, 40, 16, 128, 8, None));
+        }
         // Everything resident, or not Vulkan: no cache.
         assert_eq!(super::plan(true, 24, 24, 24, 128, 8, None), (24, 0));
         assert_eq!(super::plan(false, 24, 24, 12, 128, 8, None), (12, 0));

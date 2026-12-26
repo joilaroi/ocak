@@ -1405,7 +1405,8 @@ fn mask_drafting_mistral3_cpu_and_vk_match() {
     let _ = std::fs::remove_file(&path);
 }
 
-fn build_qwen35moe(path: &std::path::Path) {
+/// `mtp`: with a multi-token-prediction head, itself a mixture of experts.
+fn build_qwen35moe(path: &std::path::Path, mtp: bool) {
     let mut r = Rng(0x3535_AABB_CCDD_EEFF);
     let mut mat = |name: String, dims: &[u64]| {
         let n: u64 = dims.iter().product();
@@ -1437,8 +1438,12 @@ fn build_qwen35moe(path: &std::path::Path) {
     let conv_dim = 2 * key_dim + val_dim;
 
     let mut ts = vec![mat("token_embd.weight".into(), &[e, V as u64])];
-    for l in 0..n_layer {
+    for l in 0..n_layer + usize::from(mtp) {
         let p = |s: &str| format!("blk.{l}.{s}");
+        if l == n_layer {
+            ts.push(mat(p("nextn.eh_proj.weight"), &[2 * e, e]));
+            ts.extend(["enorm", "hnorm", "shared_head_norm"].map(|n| ones(p(&format!("nextn.{n}.weight")), E)));
+        }
         ts.push(ones(p("attn_norm.weight"), E));
         if l == 0 {
             // Gated DeltaNet layer
@@ -1480,7 +1485,8 @@ fn build_qwen35moe(path: &std::path::Path) {
     ts.push(mat("output.weight".into(), &[e, V as u64]));
     let kvs = vec![
         Kv::Str("general.architecture", "qwen35moe".into()),
-        Kv::U32("qwen35moe.block_count", n_layer as u32),
+        Kv::U32("qwen35moe.block_count", n_layer as u32 + u32::from(mtp)),
+        Kv::U32("qwen35moe.nextn_predict_layers", mtp.into()),
         Kv::U32("qwen35moe.embedding_length", E as u32),
         Kv::U32("qwen35moe.attention.head_count", NH as u32),
         Kv::U32("qwen35moe.attention.head_count_kv", NKV as u32),
@@ -1506,7 +1512,7 @@ fn build_qwen35moe(path: &std::path::Path) {
 #[test]
 fn qwen35moe_cpu_vk_and_hip_match() {
     let path = std::env::temp_dir().join(format!("ocak-qwen35moe-synth-{}.gguf", std::process::id()));
-    build_qwen35moe(&path);
+    build_qwen35moe(&path, false);
     let g = Arc::new(GgufFile::open(&path).unwrap());
     let cfg = ModelConfig::from_gguf(&g).unwrap();
     let m = cfg.moe.unwrap();
@@ -1521,6 +1527,47 @@ fn qwen35moe_cpu_vk_and_hip_match() {
     assert!(err_cpu < 1e-5, "qwen35moe CPU batched != per-token (err={err_cpu})");
 
     verify_vk_and_hip("qwen35moe", &g, &cfg, &a, 0);
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The draft head of a mixture-of-experts model gives the same logits on the GPU, from VRAM and through the expert cache.
+#[test]
+fn qwen35moe_draft_head_matches() {
+    use ocak_engine::mtp::MtpDrafter;
+    let path = std::env::temp_dir().join(format!("ocak-qwen35moe-mtp-synth-{}.gguf", std::process::id()));
+    build_qwen35moe(&path, true);
+    let g = Arc::new(GgufFile::open(&path).unwrap());
+    let cfg = ModelConfig::from_gguf(&g).unwrap();
+    assert_eq!(cfg.n_layer, 2);
+    let head = || MtpDrafter::try_load(g.clone(), cfg.clone(), 64).unwrap().unwrap();
+    let hidden = |i: usize| -> Vec<f32> { (0..E).map(|j| ((i * 31 + j * 17) % 23) as f32 / 11.0 - 1.0).collect() };
+    let run = |m: &mut MtpDrafter| -> Vec<Vec<f32>> {
+        m.reset();
+        let warm: Vec<_> = (0..3).map(hidden).collect();
+        assert_eq!(m.warmup_kv_batch(&warm, &[1, 2, 3], 0).unwrap(), 3);
+        (3..12).map(|i| m.draft_logits(&hidden(i), i as u32 + 1, i).unwrap()).collect()
+    };
+    let mut cpu = head();
+    assert!(cpu.is_moe());
+    let want = run(&mut cpu);
+    assert!(want.iter().flatten().all(|v| v.is_finite()));
+
+    #[cfg(feature = "vulkan")]
+    {
+        let _gpu = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(vk) = ocak_engine::vk_exec::VkExec::new(g.clone(), cfg.clone(), 4, 0, None) {
+            for host_experts in [false, true] {
+                let mut m = head();
+                let (ctx, buf, ty, k, rows) = vk.mtp_gpu_shared().unwrap();
+                m.attach_gpu(ctx, buf, ty, k, rows, host_experts).unwrap();
+                for (i, (a, b)) in want.iter().zip(run(&mut m)).enumerate() {
+                    assert_logits_match(&format!("draft {i}, experts in host memory: {host_experts}"), a, &b);
+                    let best = (0..b.len()).max_by(|&x, &y| b[x].total_cmp(&b[y])).unwrap();
+                    assert_eq!(m.draft_token(&hidden(i + 3), i as u32 + 4, i + 3).unwrap(), best as u32);
+                }
+            }
+        }
+    }
     let _ = std::fs::remove_file(&path);
 }
 

@@ -1,15 +1,19 @@
 //! Native Qwen3.5 / RVN NextN Multi-Token Prediction (MTP) self-speculative draft head (`blk.{n_layer}.*`).
 use crate::config::ModelConfig;
+#[cfg(feature = "vulkan")]
+use crate::config::MoeConfig;
 use crate::exec::EngineError;
 #[cfg(feature = "hip")]
 use crate::exec::HipMtpShared;
+#[cfg(feature = "vulkan")]
+use crate::expert_cache::ExpertCache;
 use ocak_cpu::{gemv, ops};
 use ocak_gguf::quant::dequantize_row;
 use ocak_gguf::{GgufFile, TensorInfo};
 #[cfg(feature = "hip")]
 use ocak_hip::{HipBuffer, HipGraphExec, HipIqKernels, HipStream, HipWType};
 #[cfg(feature = "vulkan")]
-use ocak_vk::{Buffer, VkContext, WType};
+use ocak_vk::{Buffer, Recorder, VkContext, WType};
 use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
@@ -33,6 +37,30 @@ struct WarmBufs {
     xn: Buffer,
     k: Buffer,
     v: Buffer,
+}
+
+/// Experts of the head kept in VRAM when the rest are in host memory.
+#[cfg(feature = "vulkan")]
+const HEAD_CACHE_SLOTS: usize = 64;
+
+/// Routed-experts FFN of a head whose model is a mixture of experts (Qwen3.5-35B-A3B). `ffn_gate`, `ffn_up` and `ffn_down`
+/// of `MtpGpu` are then the stacked experts.
+#[cfg(feature = "vulkan")]
+struct MtpGpuMoe {
+    cfg: MoeConfig,
+    router: MtpGpuMat,
+    shexp: [MtpGpuMat; 3],
+    shexp_gate: MtpGpuMat,
+    /// Bytes of one expert in `ffn_gate`, `ffn_up` and `ffn_down`.
+    slices: [u64; 3],
+    cache: Option<ExpertCache>,
+    router_logits: Buffer,
+    top_ids: Buffer,
+    top_w: Buffer,
+    slot_ids: Buffer,
+    misses: Buffer,
+    /// Output of each routed expert.
+    outs: Buffer,
 }
 
 #[cfg(feature = "vulkan")]
@@ -78,10 +106,76 @@ struct MtpGpu {
     h_out: Buffer,
     logits: Buffer,
     argmax_out: Buffer,
+    moe: Option<MtpGpuMoe>,
     /// Optional PrismML forward Hadamard `(signs_buf, scratch_buf, block_size)` before `head_buf`.
     head_hadamard: Option<(Option<Buffer>, Buffer, u32)>,
     /// Batched prompt-warmup scratch (allocated on first use).
     warm: Option<WarmBufs>,
+}
+
+#[cfg(feature = "vulkan")]
+impl MtpGpu {
+    fn qmv(rec: &mut Recorder<'_>, w: &MtpGpuMat, x: &Buffer, y: &Buffer) {
+        rec.qmv(w.ty, &w.buf, 0, x, 0, y, 0, w.k, w.m);
+    }
+
+    /// `o = ffn(xn)`, ending in a barrier.
+    fn record_ffn(&self, rec: &mut Recorder<'_>) {
+        if let Some(m) = &self.moe {
+            return self.record_moe(rec, m);
+        }
+        Self::qmv(rec, &self.ffn_gate, &self.xn, &self.gf);
+        Self::qmv(rec, &self.ffn_up, &self.xn, &self.uf);
+        rec.barrier();
+        rec.swiglu(&self.gf, 0, &self.uf, 0, &self.af, 0, self.ffn_gate.m);
+        rec.barrier();
+        Self::qmv(rec, &self.ffn_down, &self.af, &self.o);
+        rec.barrier();
+    }
+
+    /// The routed experts and the gated shared one, as `VkExec::record_moe_ffn` runs them for one token.
+    fn record_moe(&self, rec: &mut Recorder<'_>, m: &MtpGpuMoe) {
+        let (n_exp, n_used, n_ff) = (m.cfg.n_expert as u32, m.cfg.n_used as u32, m.cfg.n_ff_exp as u32);
+        let ne = m.router.k;
+        let w = [&self.ffn_gate, &self.ffn_up, &self.ffn_down];
+        Self::qmv(rec, &m.router, &self.xn, &m.router_logits);
+        rec.barrier();
+        rec.moe_topk_softmax_batch(&m.router_logits, &m.top_ids, &m.top_w, n_exp, n_used, m.cfg.scale, None, 1);
+        rec.barrier();
+        let (ids, bufs) = match &m.cache {
+            Some(c) => {
+                let srcs = w.map(|w| &w.buf);
+                c.record(rec, &m.top_ids, &m.slot_ids, &m.misses, n_used, n_exp, &srcs, &m.slices);
+                (&m.slot_ids, [&c.bufs[0], &c.bufs[1], &c.bufs[2]])
+            }
+            None => (&m.top_ids, w.map(|w| &w.buf)),
+        };
+        let run = |rec: &mut Recorder<'_>, i: usize, x: &Buffer, stride: u32, y: &Buffer| {
+            rec.qmv_id_batch(w[i].ty, bufs[i], ids, 0, n_used, x, 0, stride, y, 0, w[i].k, w[i].m, m.slices[i]);
+        };
+        run(rec, 0, &self.xn, 0, &self.gf);
+        run(rec, 1, &self.xn, 0, &self.uf);
+        rec.barrier();
+        rec.swiglu(&self.gf, 0, &self.uf, 0, &self.af, 0, n_used * n_ff);
+        rec.barrier();
+        run(rec, 2, &self.af, n_ff, &m.outs);
+        rec.barrier();
+        rec.add_scaled_id_tokens(&self.o, 0, &m.outs, 0, &m.top_w, ne, 0, n_used, true, 1);
+        rec.barrier();
+        let [gate, up, down] = &m.shexp;
+        Self::qmv(rec, gate, &self.xn, &self.gf);
+        Self::qmv(rec, up, &self.xn, &self.uf);
+        Self::qmv(rec, &m.shexp_gate, &self.xn, &m.router_logits);
+        rec.barrier();
+        rec.swiglu(&self.gf, 0, &self.uf, 0, &self.af, 0, gate.m);
+        rec.barrier();
+        Self::qmv(rec, down, &self.af, &m.outs);
+        rec.barrier();
+        rec.mul_head_sigmoid_batch(&m.outs, &m.router_logits, 1, ne, 1);
+        rec.barrier();
+        rec.add(&self.o, 0, &m.outs, 0, ne);
+        rec.barrier();
+    }
 }
 
 #[cfg(feature = "hip")]
@@ -190,6 +284,17 @@ impl MtpHip {
     }
 }
 
+/// Drafts of a head with experts are kept while the head gives all of a step together at least this probability
+/// (`OCAK_MTP_MIN_PROB`): every verified row reads experts of its own, so a wrong draft costs half a decode step.
+const MOE_MIN_PROB: f32 = 0.6;
+
+/// Tensors of a mixture-of-experts head besides the experts themselves.
+struct HeadMoe {
+    router: TensorInfo,
+    shexp: [TensorInfo; 3],
+    shexp_gate: TensorInfo,
+}
+
 pub struct MtpDrafter {
     g: Arc<GgufFile>,
     cfg: ModelConfig,
@@ -208,6 +313,11 @@ pub struct MtpDrafter {
     ffn_gate: TensorInfo,
     ffn_up: TensorInfo,
     ffn_down: TensorInfo,
+    moe: Option<HeadMoe>,
+    /// Drafts less likely than this are not verified (0: all are).
+    min_prob: f32,
+    /// Probability of the last draft, where `min_prob` needs it.
+    prob: f32,
     head_norm: Vec<f32>,
     head_w: TensorInfo,
     kv: Vec<f32>,
@@ -257,6 +367,28 @@ impl MtpDrafter {
             .unwrap_or_else(|| embd.clone());
 
         let kv_dim = cfg.n_head_kv * cfg.head_dim;
+        Self::check_shapes(&g, &cfg)?;
+        let moe = if cfg.moe.is_some() {
+            Some(HeadMoe {
+                router: req(&g, &p("ffn_gate_inp.weight"))?,
+                shexp: [
+                    req(&g, &p("ffn_gate_shexp.weight"))?,
+                    req(&g, &p("ffn_up_shexp.weight"))?,
+                    req(&g, &p("ffn_down_shexp.weight"))?,
+                ],
+                shexp_gate: req(&g, &p("ffn_gate_inp_shexp.weight"))?,
+            })
+        } else {
+            None
+        };
+        let ffn = |s: &str| req(&g, &p(&format!("ffn_{s}{}.weight", if moe.is_some() { "_exps" } else { "" })));
+        let min_prob = match &moe {
+            Some(_) => std::env::var("OCAK_MTP_MIN_PROB")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(MOE_MIN_PROB),
+            None => 0.0,
+        };
         Ok(Some(Self {
             eh_proj: req(&g, &p("nextn.eh_proj.weight"))?,
             enorm: f32v(&g, &p("nextn.enorm.weight"))?,
@@ -269,9 +401,12 @@ impl MtpDrafter {
             wo: req(&g, &p("attn_output.weight"))?,
             q_norm: f32v(&g, &p("attn_q_norm.weight"))?,
             k_norm: f32v(&g, &p("attn_k_norm.weight"))?,
-            ffn_gate: req(&g, &p("ffn_gate.weight"))?,
-            ffn_up: req(&g, &p("ffn_up.weight"))?,
-            ffn_down: req(&g, &p("ffn_down.weight"))?,
+            ffn_gate: ffn("gate")?,
+            ffn_up: ffn("up")?,
+            ffn_down: ffn("down")?,
+            moe,
+            min_prob,
+            prob: 1.0,
             head_norm,
             head_w,
             embd,
@@ -287,7 +422,62 @@ impl MtpDrafter {
         }))
     }
 
+    /// The kernels trust these sizes.
+    fn check_shapes(g: &GgufFile, c: &ModelConfig) -> Result<(), EngineError> {
+        let (ne, qd, kv_dim) = (c.n_embd, c.n_head * c.head_dim, c.n_head_kv * c.head_dim);
+        let mut want = vec![
+            ("nextn.eh_proj", vec![2 * ne, ne]),
+            ("nextn.enorm", vec![ne]),
+            ("nextn.hnorm", vec![ne]),
+            ("attn_norm", vec![ne]),
+            ("post_attention_norm", vec![ne]),
+            ("attn_q", vec![ne, 2 * qd]),
+            ("attn_k", vec![ne, kv_dim]),
+            ("attn_v", vec![ne, kv_dim]),
+            ("attn_output", vec![qd, ne]),
+            ("attn_q_norm", vec![c.head_dim]),
+            ("attn_k_norm", vec![c.head_dim]),
+        ];
+        match c.moe {
+            Some(m) => want.extend([
+                ("ffn_gate_inp", vec![ne, m.n_expert]),
+                ("ffn_gate_exps", vec![ne, m.n_ff_exp, m.n_expert]),
+                ("ffn_up_exps", vec![ne, m.n_ff_exp, m.n_expert]),
+                ("ffn_down_exps", vec![m.n_ff_exp, ne, m.n_expert]),
+                ("ffn_gate_shexp", vec![ne, m.n_ff_shexp]),
+                ("ffn_up_shexp", vec![ne, m.n_ff_shexp]),
+                ("ffn_down_shexp", vec![m.n_ff_shexp, ne]),
+                ("ffn_gate_inp_shexp", vec![ne]),
+            ]),
+            None => want.extend([
+                ("ffn_gate", vec![ne, c.n_ff]),
+                ("ffn_up", vec![ne, c.n_ff]),
+                ("ffn_down", vec![c.n_ff, ne]),
+            ]),
+        }
+        for (name, dims) in want {
+            let ti = req(g, &format!("blk.{}.{name}.weight", c.n_layer))?;
+            let same = (0..ti.ne.len()).all(|i| ti.ne[i].max(1) == dims.get(i).map_or(1, |&d| d as u64));
+            if !same {
+                return Err(EngineError::Unsupported(format!("{} is {:?}, not {dims:?}", ti.name, ti.ne)));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the head is a mixture of experts (Vulkan only).
+    pub fn is_moe(&self) -> bool {
+        self.moe.is_some()
+    }
+
+    /// Whether a step's drafts, likely enough up to `so_far`, still are with the last one; updates `so_far`.
+    pub fn sure(&self, so_far: &mut f32) -> bool {
+        *so_far *= self.prob;
+        self.min_prob <= 0.0 || *so_far >= self.min_prob
+    }
+
     /// Attaches a shared Vulkan context + `lm_head` weight so MTP drafting runs in 1 GPU submit (~3-5 ms).
+    /// `host_experts`: the model keeps experts in host memory, so a mixture-of-experts head does too.
     #[cfg(feature = "vulkan")]
     pub fn attach_gpu(
         &mut self,
@@ -296,6 +486,7 @@ impl MtpDrafter {
         head_ty: WType,
         head_k: u32,
         head_m: u32,
+        host_experts: bool,
     ) -> Result<(), EngineError> {
         let up_mat = |ti: &TensorInfo| -> Result<MtpGpuMat, EngineError> {
             let ty = WType::from_ggml(ti.ty).map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -352,15 +543,72 @@ impl MtpDrafter {
             None
         };
 
+        let n_ff = c.moe.map_or(c.n_ff, |m| m.scratch_ff(c.n_ff));
+        let (ffn, moe) = match (&self.moe, c.moe) {
+            (Some(h), Some(m)) => {
+                let tis = [&self.ffn_gate, &self.ffn_up, &self.ffn_down];
+                let bytes: u64 = tis.iter().map(|t| t.n_bytes).sum();
+                let gtt = host_experts || !crate::qwen4_vk::vram_fits(&ctx, bytes);
+                if gtt && crate::gpu_mem::free_host_visible(&ctx) < bytes + (1 << 30) {
+                    return Err(EngineError::Backend("not enough host memory".into()));
+                }
+                let mut slices = [0u64; 3];
+                let mut mats = Vec::with_capacity(3);
+                for (ti, slice) in tis.into_iter().zip(&mut slices) {
+                    let raw = self.g.tensor_data(ti);
+                    *slice = raw.len() as u64 / ti.ne[2].max(1);
+                    let buf = if gtt {
+                        ctx.create_gtt_buffer_from_slice(raw)
+                    } else {
+                        ctx.create_device_buffer_from_slice(raw)
+                    };
+                    mats.push(MtpGpuMat {
+                        buf: buf.map_err(|e| EngineError::Backend(e.to_string()))?,
+                        ty: WType::from_ggml(ti.ty).map_err(|e| EngineError::Backend(e.to_string()))?,
+                        k: ti.ne[0] as u32,
+                        m: ti.ne[1] as u32,
+                    });
+                }
+                let slots = HEAD_CACHE_SLOTS.min(m.n_expert);
+                let cached = gtt
+                    && !crate::gpu_mem::is_uma(&ctx)
+                    && m.n_used <= crate::expert_cache::MAX_IDS.min(slots)
+                    && crate::qwen4_vk::vram_fits(&ctx, slices.iter().sum::<u64>() * slots as u64);
+                let moe = MtpGpuMoe {
+                    cfg: m,
+                    router: up_mat(&h.router)?,
+                    shexp: [up_mat(&h.shexp[0])?, up_mat(&h.shexp[1])?, up_mat(&h.shexp[2])?],
+                    shexp_gate: up_mat(&h.shexp_gate)?,
+                    slices,
+                    cache: if cached {
+                        ExpertCache::new(&ctx, &slices, m.n_expert, slots)
+                    } else {
+                        None
+                    },
+                    router_logits: mk(m.n_expert)?,
+                    top_ids: mk(m.n_used)?,
+                    top_w: mk(m.n_used)?,
+                    slot_ids: mk(crate::expert_cache::MAX_IDS)?,
+                    misses: mk(1 + 2 * crate::expert_cache::MAX_IDS)?,
+                    outs: mk(m.n_used * c.n_embd)?,
+                };
+                (mats, Some(moe))
+            }
+            _ => (vec![up_mat(&self.ffn_gate)?, up_mat(&self.ffn_up)?, up_mat(&self.ffn_down)?], None),
+        };
+        let Ok([ffn_gate, ffn_up, ffn_down]) = <[MtpGpuMat; 3]>::try_from(ffn) else {
+            return Err(EngineError::Backend("MTP FFN".into()));
+        };
+
         self.gpu = Some(MtpGpu {
             eh_proj: up_mat(&self.eh_proj)?,
             wq: up_mat(&self.wq)?,
             wk: up_mat(&self.wk)?,
             wv: up_mat(&self.wv)?,
             wo: up_mat(&self.wo)?,
-            ffn_gate: up_mat(&self.ffn_gate)?,
-            ffn_up: up_mat(&self.ffn_up)?,
-            ffn_down: up_mat(&self.ffn_down)?,
+            ffn_gate,
+            ffn_up,
+            ffn_down,
             enorm: up_f32(&self.enorm)?,
             hnorm: up_f32(&self.hnorm)?,
             attn_norm: up_f32(&self.attn_norm)?,
@@ -382,12 +630,13 @@ impl MtpDrafter {
             v: mk(kv_dim)?,
             attn: mk(qd)?,
             o: mk(c.n_embd)?,
-            gf: mk(c.n_ff)?,
-            uf: mk(c.n_ff)?,
-            af: mk(c.n_ff)?,
+            gf: mk(n_ff)?,
+            uf: mk(n_ff)?,
+            af: mk(n_ff)?,
             h_out: mk(c.n_embd)?,
             logits: mk(c.n_vocab)?,
             argmax_out: mk(4)?,
+            moe,
             head_hadamard,
             warm: None,
             ctx,
@@ -427,6 +676,9 @@ impl MtpDrafter {
     /// Attaches a shared HIP context + compiled kernels + `lm_head` weight so MTP drafting runs on HIP.
     #[cfg(feature = "hip")]
     pub fn attach_hip(&mut self, mut shared: HipMtpShared) -> Result<(), EngineError> {
+        if self.is_moe() {
+            return Err(EngineError::Unsupported("a mixture-of-experts head needs Vulkan".into()));
+        }
         let map_e = |e: ocak_hip::HipError| EngineError::Backend(e.to_string());
         let up_mat = |ti: &TensorInfo| -> Result<MtpHipMat, EngineError> {
             let ty = crate::hip_exec::hip_wtype(ti.ty)?;
@@ -557,6 +809,21 @@ impl MtpDrafter {
 
     fn mv(&self, ti: &TensorInfo, x: &[f32], y: &mut [f32]) {
         gemv(ti.ty, self.g.tensor_data(ti), x, y, ti.n_cols(), ti.n_rows());
+    }
+
+    /// `o += w * down(swiglu(gate(x), up(x)))` with matrix `e` of each stacked tensor.
+    fn add_glu(&self, [gate, up, down]: [&TensorInfo; 3], e: usize, w: f32, x: &[f32], o: &mut [f32]) {
+        let n_ff = gate.ne[1] as usize;
+        let mv = |t: &TensorInfo, x: &[f32], y: &mut [f32]| {
+            let bytes = t.row_bytes() * y.len();
+            gemv(t.ty, &self.g.tensor_data(t)[e * bytes..(e + 1) * bytes], x, y, x.len(), y.len());
+        };
+        let (mut g, mut u, mut a, mut y) = (vec![0f32; n_ff], vec![0f32; n_ff], vec![0f32; n_ff], vec![0f32; o.len()]);
+        mv(gate, x, &mut g);
+        mv(up, x, &mut u);
+        ops::swiglu(&g, &u, &mut a);
+        mv(down, &a, &mut y);
+        o.iter_mut().zip(&y).for_each(|(o, y)| *o += w * y);
     }
 
     fn lookup_embd_into(&self, token: u32, dst: &mut [f32]) {
@@ -1056,33 +1323,7 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.post_attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(
-                gp.ffn_gate.ty,
-                &gp.ffn_gate.buf,
-                0,
-                &gp.xn,
-                0,
-                &gp.gf,
-                0,
-                gp.ffn_gate.k,
-                gp.ffn_gate.m,
-            );
-            rec.qmv(gp.ffn_up.ty, &gp.ffn_up.buf, 0, &gp.xn, 0, &gp.uf, 0, gp.ffn_up.k, gp.ffn_up.m);
-            rec.barrier();
-            rec.swiglu(&gp.gf, 0, &gp.uf, 0, &gp.af, 0, c.n_ff as u32);
-            rec.barrier();
-            rec.qmv(
-                gp.ffn_down.ty,
-                &gp.ffn_down.buf,
-                0,
-                &gp.af,
-                0,
-                &gp.o,
-                0,
-                gp.ffn_down.k,
-                gp.ffn_down.m,
-            );
-            rec.barrier();
+            gp.record_ffn(&mut rec);
             rec.add(&gp.x, 0, &gp.o, 0, ne as u32);
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.head_norm, 0, &gp.h_out, 0, ne as u32, c.eps);
@@ -1098,9 +1339,17 @@ impl MtpDrafter {
             rec.barrier();
             rec.argmax(&gp.logits, 0, &gp.argmax_out, c.n_vocab as u32);
             rec.barrier();
-            let mut best = [0u32; 1];
-            rec.finish_and_read(&mut [(&gp.argmax_out, 0, bytemuck::cast_slice_mut(&mut best))])
+            let mut best = [0u32, 1f32.to_bits()];
+            let n = if self.min_prob > 0.0 {
+                rec.token_prob(&gp.logits, &gp.argmax_out, 0, 1, c.n_vocab as u32, 0.0);
+                rec.barrier();
+                2
+            } else {
+                1
+            };
+            rec.finish_and_read(&mut [(&gp.argmax_out, 0, bytemuck::cast_slice_mut(&mut best[..n]))])
                 .map_err(|e| EngineError::Backend(e.to_string()))?;
+            self.prob = f32::from_bits(best[1]);
             return Ok(best[0]);
         }
         #[cfg(feature = "hip")]
@@ -1396,33 +1645,7 @@ impl MtpDrafter {
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.post_attn_norm, 0, &gp.xn, 0, ne as u32, c.eps);
             rec.barrier();
-            rec.qmv(
-                gp.ffn_gate.ty,
-                &gp.ffn_gate.buf,
-                0,
-                &gp.xn,
-                0,
-                &gp.gf,
-                0,
-                gp.ffn_gate.k,
-                gp.ffn_gate.m,
-            );
-            rec.qmv(gp.ffn_up.ty, &gp.ffn_up.buf, 0, &gp.xn, 0, &gp.uf, 0, gp.ffn_up.k, gp.ffn_up.m);
-            rec.barrier();
-            rec.swiglu(&gp.gf, 0, &gp.uf, 0, &gp.af, 0, c.n_ff as u32);
-            rec.barrier();
-            rec.qmv(
-                gp.ffn_down.ty,
-                &gp.ffn_down.buf,
-                0,
-                &gp.af,
-                0,
-                &gp.o,
-                0,
-                gp.ffn_down.k,
-                gp.ffn_down.m,
-            );
-            rec.barrier();
+            gp.record_ffn(&mut rec);
             rec.add(&gp.x, 0, &gp.o, 0, ne as u32);
             rec.barrier();
             rec.rms_norm(&gp.x, 0, &gp.head_norm, 0, &gp.h_out, 0, ne as u32, c.eps);
@@ -1638,13 +1861,25 @@ impl MtpDrafter {
         ops::add(&mut x, &o);
 
         ops::rms_norm(&x, &self.post_attn_norm, &mut xn, c.eps);
-        let mut gf = vec![0f32; c.n_ff];
-        let mut uf = vec![0f32; c.n_ff];
-        let mut af = vec![0f32; c.n_ff];
-        self.mv(&self.ffn_gate, &xn, &mut gf);
-        self.mv(&self.ffn_up, &xn, &mut uf);
-        ops::swiglu(&gf, &uf, &mut af);
-        self.mv(&self.ffn_down, &af, &mut o);
+        let dense = [&self.ffn_gate, &self.ffn_up, &self.ffn_down];
+        o.fill(0.0);
+        if let (Some(h), Some(m)) = (&self.moe, c.moe) {
+            let mut router = vec![0f32; m.n_expert];
+            self.mv(&h.router, &xn, &mut router);
+            let mut top: Vec<usize> = (0..m.n_expert).collect();
+            top.sort_by(|&a, &b| router[b].total_cmp(&router[a]));
+            top.truncate(m.n_used);
+            let p: Vec<f32> = top.iter().map(|&e| (router[e] - router[top[0]]).exp()).collect();
+            let sum: f32 = p.iter().sum();
+            for (&e, p) in top.iter().zip(&p) {
+                self.add_glu(dense, e, p / sum * m.scale, &xn, &mut o);
+            }
+            let mut gate = [0f32];
+            self.mv(&h.shexp_gate, &xn, &mut gate);
+            self.add_glu(h.shexp.each_ref(), 0, 1.0 / (1.0 + (-gate[0]).exp()), &xn, &mut o);
+        } else {
+            self.add_glu(dense, 0, 1.0, &xn, &mut o);
+        }
         ops::add(&mut x, &o);
 
         let mut h_out = vec![0f32; ne];
