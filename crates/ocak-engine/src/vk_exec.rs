@@ -1562,7 +1562,7 @@ impl Executor for VkExec {
             return Err(EngineError::Unsupported("image batch does not fit this model".into()));
         }
         // Gemma has no single-token image path: a batch of one goes through the batched layer loop.
-        if !linear && (embds.len() <= 1 || self.cfg.is_hybrid) {
+        if !linear && embds.len() <= 1 {
             for i in 0..embds.len() {
                 let last = i + 1 == embds.len();
                 self.forward_image_embd(

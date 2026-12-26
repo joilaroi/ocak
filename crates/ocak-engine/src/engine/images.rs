@@ -220,7 +220,9 @@ impl NativeEngine {
     ) -> Result<Vec<ImageSpan>, EngineError> {
         // Hybrid models cannot take images, except Qwen4 (its executors carry multimodal RoPE positions).
         let linear = self.cfg.image_linear_positions();
-        if (self.cfg.rope_sections.is_none() && !linear) || (self.cfg.is_hybrid && self.cfg.arch != "qwen4exp") {
+        if (self.cfg.rope_sections.is_none() && !linear)
+            || (self.cfg.is_hybrid && !matches!(self.cfg.arch.as_str(), "qwen4exp" | "qwen35" | "qwen35moe"))
+        {
             return Err(EngineError::Unsupported("this model does not take image input".into()));
         }
         let pad_name = image_pad_token(&self.cfg.arch);

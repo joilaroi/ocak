@@ -12,7 +12,7 @@
 | `--presets FILE` | `<models-dir>/models-preset.ini` | Per-model presets (below). |
 | `--sleep-idle-seconds N` | `120` | Unload an idle model and release the GPU after N seconds (`0`: use `sleep-idle-seconds` from the preset file's `[*]` section, else 120). On an AMD APU running on battery (Linux) the default becomes 30 s; a value you set is kept. |
 | `--max-ctx N` | `16384` | Context window per request. Clamped per model to its training context and to the VRAM free at load time. |
-| `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
+| `--native-vision BOOL` | true | Serve vision models (Qwen3-VL, the Qwen3.5 family, Qwen4, Gemma 3, Gemma 4, Muse Glimmer: decoder + `mmproj` in the same directory) with the native engine, with image input (and audio input on Gemma 4 E2B / E4B / 12B); `false` keeps them on the llama-server bridge. See SERVER.md. Also `OCAK_NATIVE_VISION`. |
 | `--vision-max-tokens N` | 512 | Most decoder tokens one image may take (Gemma 4: at least 70; Gemma 3 and Gemma 4 12B+ at most 256). Also `OCAK_VISION_MAX_TOKENS`. |
 | `--kv-pages N` | twice the context (`1× + 16` on `<= 16 GiB` APUs) | Number of 16-token KV pages (shared by the prefix cache and concurrent requests). On AMD APUs with `<= 16 GiB` of RAM, `ocakd` defaults to one context window plus 16 pages instead of two. Also `OCAK_KV_PAGES`. |
 | `--backend vk\|hip\|cpu` | `vk` | GPU backend: Vulkan, HIP (needs the ROCm runtime at run time), or the CPU fallback. |

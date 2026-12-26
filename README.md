@@ -51,7 +51,7 @@ https://github.com/user-attachments/assets/a656eda9-a26e-41b3-9249-a7a4ffdd46f0
 
 | | Models |
 | :--- | :--- |
-| **Qwen** | Qwen4 35B 🖼️ · Qwen3.8 27B · Qwen3.5 (4B, 35B, 122B) · Qwen3 (0.6B-32B, 30B-A3B) · Qwen3-VL 🖼️ · Qwen3-ASR 🎤 · Qwen2 |
+| **Qwen** | Qwen4 35B 🖼️ · Qwen3.8 27B 🖼️ · Qwen3.5 (4B, 35B, 122B) 🖼️ · Qwen3 (0.6B-32B, 30B-A3B) · Qwen3-VL 🖼️ · Qwen3-ASR 🎤 · Qwen2 |
 | **Google** | Gemma 4 (E2B, E4B, 12B, 26B, 31B) 🖼️ 🎤 · DiffusionGemma 26B · Gemma 3 🖼️ · Gemma 2 |
 | **Meta** | Muse Glimmer 1.5 30B 🖼️ · Llama |
 | **OpenAI** | gpt-oss 20B, 120B · Whisper (tiny to large-v3-turbo) 🎤 |

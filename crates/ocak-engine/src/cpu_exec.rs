@@ -851,7 +851,8 @@ impl CpuExec {
                         }
                     }
                     let rf = if *use_rope_factors { self.rope_factors.as_deref() } else { None };
-                    if let Some(sec) = c.rope_sections {
+                    // Text has the same position in every section, which is the plain rotation.
+                    if let Some(sec) = c.rope_sections.filter(|_| rope4 != [rope_pos; 4]) {
                         ops::rope_imrope(q, n_h, hd, *n_rot, rope4, sec, *rope_base);
                         if *writes_kv {
                             ops::rope_imrope(k, n_kv, hd, *n_rot, rope4, sec, *rope_base);
@@ -1126,12 +1127,11 @@ impl CpuExec {
         }
     }
 
-    /// True when `forward_batch` can use the batched path: no per-layer embeddings, no multi-section rope, no pending
-    /// image / embedding. Every mixer kind (attention, short conv, DeltaNet) and routed-experts FFNs are handled.
+    /// True when `forward_batch` can use the batched path: no per-layer embeddings, no pending image / embedding (so the
+    /// rope has one position per token). Every mixer kind (attention, short conv, DeltaNet) and routed-experts FFNs are handled.
     fn batchable(&self) -> bool {
         self.pending_embd.is_none()
             && self.pending_image.is_none()
-            && self.cfg.rope_sections.is_none()
             && self.ple_tok.is_none()
             && !self.layers.is_empty()
             && self.layers.iter().all(|l| l.ple.is_none())

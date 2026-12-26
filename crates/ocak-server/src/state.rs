@@ -166,9 +166,11 @@ impl AppState {
     /// `gemma4uv` for Gemma 4, `gemma3` for Gemma 3, `muse-glimmer[-1.5]` for Muse Glimmer; not the ASR model).
     pub(crate) fn vision_mmproj(&self, e: &CatalogEntry) -> Option<std::path::PathBuf> {
         if !self.cfg.native_vision
-            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "gemma3" | "gemma4" | "muse-glimmer")
+            || !matches!(e.arch.as_str(), "qwen3vl" | "qwen4exp" | "qwen35" | "qwen35moe" | "gemma3" | "gemma4" | "muse-glimmer")
             || e.is_mmproj
             || e.id.to_lowercase().contains("asr")
+            // The HIP executor has no image path for the recurrent layers.
+            || (self.cfg.backend == BackendKind::Hip && e.arch.starts_with("qwen35"))
         {
             return None;
         }
@@ -200,7 +202,10 @@ impl AppState {
                         "gemma4" => matches!(ty, Some("gemma4v" | "gemma4uv")),
                         "gemma3" => ty == Some("gemma3"),
                         "muse-glimmer" => matches!(ty, Some("muse-glimmer" | "muse-glimmer-1.5")),
-                        _ => ty == Some("qwen3vl_merger"),
+                        // The same encoder, but only Qwen3-VL takes DeepStack features from it.
+                        a => {
+                            ty == Some("qwen3vl_merger") && (a == "qwen3vl") == g.tensors.iter().any(|t| t.name.starts_with("v.deepstack"))
+                        }
                     };
                     family && width.is_none_or(|w| g.get_u64("clip.vision.projection_dim").is_none_or(|d| d == w))
                 })

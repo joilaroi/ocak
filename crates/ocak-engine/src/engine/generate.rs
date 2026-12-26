@@ -156,8 +156,8 @@ impl NativeEngine {
     }
 
     /// Whether the single-request path drafts with the model's MTP head for `req`.
-    fn solo_mtp_ok(&self, req: &GenRequest, has_images: bool) -> bool {
-        ((self.mtp.is_some() && !has_images) || self.native_mtp)
+    fn solo_mtp_ok(&self, req: &GenRequest) -> bool {
+        self.has_mtp()
             && req.logprobs.is_none()
             // Sampled decoding is lossless too: the next token is sampled from the target model's
             // own logits and the draft is accepted only if it equals that sample.
@@ -172,7 +172,7 @@ impl NativeEngine {
             && !self.native_mtp
             && !self.hybrid_pending
             && (self.cfg.is_hybrid || !self.has_dflash())
-            && (self.solo_mtp_ok(req, false) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
+            && (self.solo_mtp_ok(req) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
             && slot.pager_epoch == self.pager_epoch
@@ -206,7 +206,7 @@ impl NativeEngine {
             self.swa_solo = Some(l);
             self.exec.set_swa_lease(l);
         }
-        let use_mtp = self.solo_mtp_ok(req, false);
+        let use_mtp = self.solo_mtp_ok(req);
         // The drafter still holds the rows from before the hand-over; the tokens since then are missing in its context.
         let mtp_pos = slot.solo_mtp_pos.unwrap_or_else(|| {
             if let Some(m) = &mut self.mtp {
@@ -380,9 +380,7 @@ impl NativeEngine {
             return Err(e);
         }
 
-        // Image prompts draft with the executor's own MTP head (Qwen4; the drafter is warmed from the text after the
-        // last image). The separate `MtpDrafter` path has not been checked with images, so it still skips them.
-        let use_mtp = self.solo_mtp_ok(req, has_images);
+        let use_mtp = self.solo_mtp_ok(req);
         if let Some(m) = &mut self.mtp {
             m.reset();
         }
@@ -415,14 +413,7 @@ impl NativeEngine {
                     let win_start = prompt_len.saturating_sub(256).max(seg_start);
                     let tail_rows = &rows[win_start - seg_start..];
                     let n_rows = prompt_len - 1 - win_start;
-                    if self.native_mtp {
-                        if let Ok(n) = self
-                            .exec
-                            .mtp_warm(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos)
-                        {
-                            mtp_pos += n;
-                        }
-                    }
+                    mtp_pos += self.warm_mtp(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos);
                 }
                 Ok(_) => {}
                 Err(e) => {
@@ -507,18 +498,7 @@ impl NativeEngine {
             }
             if collect_mtp && rows_ok && tail_rows.len() == prompt_len - win_start {
                 let n_rows = prompt_len - 1 - win_start;
-                if let Some(m) = self.mtp.as_mut() {
-                    if let Ok(n) = m.warmup_kv_batch(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos) {
-                        mtp_pos += n;
-                    }
-                } else if self.native_mtp {
-                    if let Ok(n) = self
-                        .exec
-                        .mtp_warm(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos)
-                    {
-                        mtp_pos += n;
-                    }
-                }
+                mtp_pos += self.warm_mtp(&tail_rows[..n_rows], &tokens[win_start + 1..prompt_len], mtp_pos);
             }
         }
         let pending_snap = if !has_images && !self.rec_ok && end_snap_arch(&self.cfg.arch) && prompt_len > 1 {
@@ -732,7 +712,7 @@ impl NativeEngine {
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
         let use_draft = self.draft.is_some();
-        let mut use_lookup = (self.mtp.is_none() || has_images)
+        let mut use_lookup = self.mtp.is_none()
             && !self.native_mtp
             && req.logprobs.is_none()
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)

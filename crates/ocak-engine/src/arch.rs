@@ -276,6 +276,7 @@ pub const ARCH_SPECS: &[ArchSpec] = &[
         layout: LayerLayout::DeltaNetHybrid,
         attn_gate: AttnGateStyle::InterleavedQ,
         ffn_norm_suffix: "post_attention_norm.weight",
+        use_rope_sections: true,
         supports_mtp_drafter: true,
         ..ArchSpec::base("qwen35")
     },

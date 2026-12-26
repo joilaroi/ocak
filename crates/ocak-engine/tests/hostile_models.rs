@@ -875,6 +875,82 @@ fn drafts_keep_the_grammar_and_the_reasoning_limit() {
     }
 }
 
+/// Pictures on Qwen3.5: the image rows go through the recurrent and the attention layers in one batch, with a position per
+/// row and column. Same answer as on the CPU, which takes them one by one, and as without drafts.
+#[test]
+#[ignore = "needs a Vulkan GPU"]
+fn qwen35_reads_images() {
+    for interval in [1, 2] {
+        let mut toks = Model::tiny().tokens();
+        toks[62] = "<|image_pad|>".into();
+        let mut m = Model::tiny_mtp(interval)
+            .set("tokenizer.ggml.tokens", Kv::Strs(toks))
+            .set("qwen35.rope.dimension_sections", Kv::Ints(vec![2, 1, 1, 0]));
+        if let Kv::Ints(t) = &mut m.kv.iter_mut().find(|(k, _)| k == "tokenizer.ggml.token_type").unwrap().1 {
+            t[62] = 4;
+        }
+        let p = std::env::temp_dir().join(format!("ocak-vl-{interval}-{}.gguf", std::process::id()));
+        std::fs::write(&p, m.bytes()).unwrap();
+        let load = |backend| {
+            let opts = EngineOptions {
+                backend,
+                max_ctx: 128,
+                kv_pages: 16,
+            };
+            NativeEngine::load(&p, opts).unwrap()
+        };
+        let (mut gpu, mut cpu) = (load(BackendKind::Vulkan), load(BackendKind::CpuAvx2));
+        std::fs::remove_file(&p).ok();
+        let picture = |seed| {
+            let mut rng = Rng(seed);
+            let rows = (0..12)
+                .map(|_| (0..N_EMBD).map(|_| (rng.below(2001) as f32 - 1000.0) / 1000.0).collect())
+                .collect();
+            std::sync::Arc::new(ocak_engine::vision::VisionEmbeds::new((3, 4), rows, Vec::new()))
+        };
+        let ask = |e: &mut NativeEngine, seed, logprobs| {
+            let req = GenRequest {
+                prompt: format!("ab<|image_pad|>{}", "1,2,".repeat(seed as usize)).into(),
+                max_tokens: 24,
+                parse_special: true,
+                sampler: ocak_engine::SamplerParams {
+                    temperature: 0.0,
+                    ..Default::default()
+                },
+                stop: Vec::new(),
+                json_mode: false,
+                json_schema: None,
+                logprobs,
+                thinking: None,
+                images: vec![picture(seed)],
+            };
+            e.generate(&req, |_, _| true).unwrap()
+        };
+        let (mut drafted, mut first) = (0, Vec::new());
+        for seed in 1..6 {
+            let (plain, r, c) = (
+                ask(&mut gpu, seed, Some(1)),
+                ask(&mut gpu, seed, None),
+                ask(&mut cpu, seed, Some(1)),
+            );
+            assert_eq!(
+                r.tokens, plain.tokens,
+                "interval {interval}, picture {seed}: drafts change the reply"
+            );
+            let (g, c) = (plain.logprobs[0].logprob, c.logprobs[0].logprob);
+            assert!(
+                (g - c).abs() < 0.02,
+                "interval {interval}, picture {seed}: {g} on the GPU, {c} on the CPU"
+            );
+            drafted += r.timings.mtp_drafted;
+            first.push(g.to_bits());
+        }
+        first.dedup();
+        assert!(first.len() > 1, "interval {interval}: every picture looks the same");
+        assert!(drafted > 0, "interval {interval}: no drafts");
+    }
+}
+
 /// Tensors of other sizes than the metadata says must not make the GPU read past a buffer. A matrix brings its own row
 /// count, so a short one only gives a wrong answer; what cannot fit is refused before it is submitted.
 #[test]

@@ -115,6 +115,16 @@ impl NativeEngine {
     pub fn detach_draft_model(&mut self) {
         self.draft = None;
     }
+    /// Feeds the end of the prompt to the MTP drafter at slot `pos`; returns how many pairs it took.
+    pub(super) fn warm_mtp(&mut self, hs: &[Vec<f32>], toks: &[u32], pos: usize) -> usize {
+        let taken = match self.mtp.as_mut() {
+            Some(m) => m.warmup_kv_batch(hs, toks, pos),
+            None if self.native_mtp => self.exec.mtp_warm(hs, toks, pos),
+            None => Ok(0),
+        };
+        taken.unwrap_or(0)
+    }
+
     /// Draft for the pair (`h`, `tok`) at drafter slot `pos` (the drafter's own or the executor's).
     pub(super) fn dr_draft(&mut self, h: &[f32], tok: u32, pos: usize) -> Option<u32> {
         if let Some(m) = self.mtp.as_mut() {
