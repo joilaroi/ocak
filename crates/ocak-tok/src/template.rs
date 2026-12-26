@@ -131,6 +131,11 @@ pub enum TemplateFamily {
     Raw,
 }
 
+/// Whether a chat template has a switch that closes the `<think>` block before the reply.
+pub fn can_skip_think(chat_template: Option<&str>) -> bool {
+    chat_template.is_some_and(|t| t.contains("enable_thinking") && t.contains("</think>"))
+}
+
 /// True when a chat template opens `<think>` only for an explicit `enable_thinking: true` (Qwen3.5:
 /// `if enable_thinking is defined and enable_thinking is true` -> `<think>\n`, otherwise an empty
 /// think block). Such models skip reasoning unless the prompt opens the block.
@@ -1091,6 +1096,9 @@ mod think_tests {
         // Qwen3: an empty block when thinking is off and nothing otherwise (the model opens it itself).
         let qwen3 = "{%- if add_generation_prompt %}\n    {{- '<|im_start|>assistant\\n' }}\n    {%- if enable_thinking is defined and enable_thinking is false %}\n        {{- '<think>\\n\\n</think>\\n\\n' }}\n    {%- endif %}\n{%- endif %}";
         assert!(!opens_think_on_request(Some(qwen3)));
+        // Both kinds can answer without reasoning; a template without the switch cannot.
+        assert!(super::can_skip_think(Some(ornith)) && super::can_skip_think(Some(qwen3)));
+        assert!(!super::can_skip_think(Some("{{- '<|im_start|>assistant\n' }}")) && !super::can_skip_think(None));
     }
 
     #[test]
