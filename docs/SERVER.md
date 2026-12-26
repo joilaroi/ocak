@@ -202,7 +202,7 @@ pre-fill stops at a token boundary of the model's own call text (for example `<t
 
 **JSON mode.** `response_format: {"type": "json_object"}` (or `json_schema`) constrains decoding to
 a valid JSON *object*; with `json_schema` the reply is constrained to the schema (see Structured output). With reasoning models the constraint
-starts after the reasoning block.
+starts after the reasoning block. Whitespace between JSON tokens and after the document is limited, so it cannot fill the reply up to `max_tokens`.
 
 **Cancellation.** Closing the connection cancels the generation (also when tools are in use).
 

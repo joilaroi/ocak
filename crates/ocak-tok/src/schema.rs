@@ -879,4 +879,15 @@ mod tests {
         let e = SchemaGrammar::new(&json!({ "type": "widget" })).err().unwrap();
         assert!(e.contains("widget"), "{e}");
     }
+
+    #[test]
+    fn whitespace_between_tokens_is_limited() {
+        let schema = json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"] });
+        let mut g = SchemaGrammar::new(&schema).unwrap();
+        assert_eq!((0..1000).take_while(|_| g.feed_byte(b'\n')).count(), super::WS_MAX);
+        assert!(g.feed_byte(b'{'), "the document can still start");
+        let long = " ".repeat(1000);
+        assert!(accepts(schema.clone(), &format!("{{\"a\": \"{long}\"}}")));
+        assert!(!accepts(schema, &format!("{{\"a\":{long}\"\"}}")));
+    }
 }
