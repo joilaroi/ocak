@@ -1,6 +1,11 @@
 //! Attention kernels: paged / split-K / flash prefill, SWA, MLA and Inkling attention, KV writes.
 use crate::*;
 
+/// Scratch bytes of one context split of MLA attention for `rows` (token, head) pairs.
+fn mla_split_bytes(rows: u32, latent: u32) -> u64 {
+    rows as u64 * (latent as u64 + 2) * 4
+}
+
 impl<'a> Recorder<'a> {
     #[allow(clippy::too_many_arguments)]
     pub fn mla_attn(
@@ -73,30 +78,11 @@ impl<'a> Recorder<'a> {
             return;
         }
         let max_nt = pos + batch; // longest context in the batch (token b attends pos + b + 1)
-                                  // Smaller chunks for short contexts keep enough workgroups in flight (each covers 8 heads).
-        let mla_chunk: u32 = if max_nt <= 1024 { 16 } else { 64 };
         let scratch = self.ctx.attn_scratch;
         let gx = nh.div_ceil(8);
-        if max_nt <= mla_chunk {
-            let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
-            self.dispatch_raw(
-                &self.ctx.pipelines.mla_attn,
-                &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
-                bytemuck::cast_slice(&pc),
-                gx,
-                batch,
-                1,
-            );
-            return;
-        }
-        // Split-K over context chunks (each workgroup: 8 heads x one chunk), then merge per (token, head).
-        let per_split = nh as u64 * batch as u64 * (latent as u64 + 2) * 4;
-        let mut n_splits = max_nt.div_ceil(mla_chunk);
-        while n_splits > 1 && per_split * n_splits as u64 > self.ctx.attn_scratch_bytes {
-            n_splits = n_splits.div_ceil(2);
-        }
-        if n_splits <= 1 {
-            // Large batch: (heads/8 x batch) workgroups already fill the GPU, and a single split
+        let (n_splits, chunk) = self.mla_splits(max_nt, nh * batch, latent);
+        if n_splits == 1 {
+            // A short context, or a large batch whose (heads/8 x batch) workgroups already fill the GPU: a single split
             // writes normalized output directly (the merge pass would read unwritten scratch).
             let pc = [key_dim, nope, n_rot, latent, pos, kv_layer_off, kq_scale.to_bits(), max_nt, 0, nh];
             self.dispatch_raw(
@@ -109,8 +95,8 @@ impl<'a> Recorder<'a> {
             );
             return;
         }
-        let chunk = max_nt.div_ceil(n_splits);
-        let bytes = per_split * n_splits as u64;
+        // Split-K over context chunks (each workgroup: 8 heads x one chunk), then merge per (token, head).
+        let bytes = mla_split_bytes(nh * batch, latent) * n_splits as u64;
         if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
             self.barrier();
             self.scratch_cursor = 0;
@@ -148,6 +134,97 @@ impl<'a> Recorder<'a> {
             latent.div_ceil(128),
             1,
         );
+    }
+
+    /// (splits, keys per split) of MLA attention over `n_keys` keys for `rows` (token, head) pairs.
+    fn mla_splits(&self, n_keys: u32, rows: u32, latent: u32) -> (u32, u32) {
+        // Smaller chunks for short contexts keep enough workgroups in flight (each covers 8 heads).
+        let chunk: u32 = if n_keys <= 1024 { 16 } else { 64 };
+        let mut n = n_keys.div_ceil(chunk);
+        while n > 1 && mla_split_bytes(rows, latent) * n as u64 > self.ctx.attn_scratch_bytes {
+            n = n.div_ceil(2);
+        }
+        (n, n_keys.div_ceil(n))
+    }
+
+    /// `mla_attn` for `rows` tokens from `pos` on, each split over the context as it would be alone, so that every row is
+    /// bit-identical to its single step. For checking drafts; `mla_attn_batch` is faster for more tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mla_attn_rows(
+        &mut self,
+        q_lat: &Buffer,
+        q_full: &Buffer,
+        kv_cache: &Buffer,
+        out: &Buffer,
+        nh: u32,
+        key_dim: u32,
+        nope: u32,
+        n_rot: u32,
+        latent: u32,
+        pos: u32,
+        kv_layer_off: u32,
+        kq_scale: f32,
+        rows: u32,
+    ) {
+        assert!(latent <= 512 && n_rot <= 128, "mla_attn supports latent <= 512, n_rot <= 128");
+        let scratch = self.ctx.attn_scratch;
+        let mut merges: Vec<[u32; 5]> = Vec::new();
+        for row in 0..rows {
+            let (n_splits, chunk) = self.mla_splits(pos + row + 1, nh, latent);
+            let mut scratch_off = 0;
+            if n_splits > 1 {
+                let bytes = mla_split_bytes(nh, latent) * n_splits as u64;
+                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+                    self.mla_merge_rows(&mut merges, out, nh);
+                    self.barrier();
+                    self.scratch_cursor = 0;
+                }
+                scratch_off = off_u32(self.scratch_cursor / 4);
+                self.scratch_cursor += bytes;
+                merges.push([scratch_off, row * nh * latent, latent, n_splits, 0]);
+            }
+            let pc = [
+                key_dim,
+                nope,
+                n_rot,
+                latent,
+                pos + row,
+                kv_layer_off,
+                kq_scale.to_bits(),
+                chunk,
+                scratch_off,
+                nh,
+                row,
+            ];
+            self.dispatch_raw(
+                &self.ctx.pipelines.mla_attn_row,
+                &[q_lat.buf, q_full.buf, kv_cache.buf, out.buf, scratch],
+                bytemuck::cast_slice(&pc),
+                nh.div_ceil(8),
+                1,
+                n_splits,
+            );
+        }
+        self.mla_merge_rows(&mut merges, out, nh);
+    }
+
+    fn mla_merge_rows(&mut self, merges: &mut Vec<[u32; 5]>, out: &Buffer, nh: u32) {
+        if merges.is_empty() {
+            return;
+        }
+        self.dep_barrier();
+        let scratch = self.ctx.attn_scratch;
+        for pc in merges.drain(..) {
+            assert!(pc[3] <= 1024, "attention_merge supports <= 1024 splits");
+            self.dispatch_raw(
+                &self.ctx.pipelines.attention_merge,
+                &[scratch, out.buf, out.buf],
+                bytemuck::cast_slice(&pc),
+                nh,
+                pc[2].div_ceil(128),
+                1,
+            );
+        }
     }
 
     /// Whether `mla_mha_prefill` is available (see `VkContext::has_mla_mha_prefill`).

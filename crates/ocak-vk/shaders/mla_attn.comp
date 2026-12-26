@@ -29,7 +29,16 @@ layout(push_constant) uniform PC {
     uint chunk;
     uint scratch_off;
     uint n_heads;
+#ifdef ROW
+    uint row;       // row of QLat / QFull / Out; `pos` is this token's own position
+#endif
 } pc;
+// ROW: one token of a batch, split like a batch of one (checking drafts must round as single steps do).
+#ifdef ROW
+#define IN_ROW pc.row
+#else
+#define IN_ROW b
+#endif
 
 void main() {
     uint tid = gl_LocalInvocationID.x;
@@ -45,7 +54,7 @@ void main() {
     uint half_rot = pc.n_rot >> 1;
     uint half_hd = half_lat + half_rot;
     uint n_t = pc.pos + b + 1u;
-    uint qh = b * nh + h;
+    uint qh = IN_ROW * nh + h;
     uint ql_base = qh * pc.latent;
     uint qp_base = qh * pc.key_dim + pc.nope;
 
@@ -99,7 +108,11 @@ void main() {
             }
         }
     } else {
+#ifdef ROW
+        uint base = pc.scratch_off + (h * n_splits + s) * (pc.latent + 2u);
+#else
         uint base = pc.scratch_off + (qh * n_splits + s) * (pc.latent + 2u);
+#endif
         if (lane == 0u) {
             scratch[base] = m;
             scratch[base + 1u] = l;   // l == 0 marks an empty split

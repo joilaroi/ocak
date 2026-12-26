@@ -238,6 +238,8 @@ pub(crate) struct Pipelines {
     pub(crate) hc_mix: PipelineBundle,
     pub(crate) rope_yarn_mla: PipelineBundle,
     pub(crate) mla_attn: PipelineBundle,
+    /// mla_attn.comp -DROW: one token of a batch (`mla_attn_rows`).
+    pub(crate) mla_attn_row: PipelineBundle,
     pub(crate) moe_topk: PipelineBundle,
     pub(crate) moe_topk_softmax: PipelineBundle,
     pub(crate) qmv_nvfp4_id: PipelineBundle,
@@ -463,6 +465,7 @@ impl Pipelines {
             &self.hc_mix,
             &self.rope_yarn_mla,
             &self.mla_attn,
+            &self.mla_attn_row,
             &self.mla_unpack_latent,
             &self.moe_topk,
             &self.moe_topk_softmax,
@@ -1049,6 +1052,7 @@ impl Pipelines {
                 48,
             )?,
             mla_attn: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn.spv")), "mla_attn", 5, 40)?,
+            mla_attn_row: bp(include_bytes!(concat!(env!("OUT_DIR"), "/mla_attn_row.spv")), "mla_attn_row", 5, 44)?,
             mla_unpack_latent: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/mla_unpack_latent.spv")),
                 "mla_unpack_latent",

@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 #[cfg(feature = "vulkan")]
 const XING_PREFILL_BATCH: usize = 1024;
+/// Most drafted tokens checked in one pass.
+const XING_MAX_DRAFTS: usize = 12;
 /// Most layers per queue submit in batched prefill; `SubmitPacer` lowers it as the context grows.
 #[cfg(feature = "vulkan")]
 const XING_LAYERS_PER_SUBMIT: usize = 8;
@@ -585,7 +587,9 @@ impl XingExec {
         #[cfg(feature = "vulkan")]
         let (cache_slot_ids, cache_misses) = match (&vk, cache_slots > 0) {
             (Some(c), true) => (
-                c.create_device_buffer((crate::expert_cache::MAX_IDS * 4) as u64).ok(),
+                // A verify looks its tokens up in groups, but numbers the slots of all of them.
+                c.create_device_buffer((crate::expert_cache::MAX_IDS.max((XING_MAX_DRAFTS + 1) * cfg.n_used) * 4) as u64)
+                    .ok(),
                 c.create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64).ok(),
             ),
             _ => (None, None),
@@ -1281,12 +1285,10 @@ impl Executor for XingExec {
 
     fn max_verify_drafts(&self) -> usize {
         #[cfg(feature = "vulkan")]
-        // Only enable batched verify when all MoE layers are resident in VRAM (`moe_stage.is_none()`):
-        // GTT-spilled layers rely on the single-token LRU expert cache, which is faster than uncached GTT `qmm_grouped`.
-        if self.gpu_pipe.is_some() && self.vk.is_some() && self.vk_output.is_some() && self.moe_stage.is_none() {
+        if self.gpu_pipe.is_some() && self.vk.is_some() && self.vk_output.is_some() {
             // Reuses `gp.q_lat` (XING_PREFILL_BATCH * n_head * kv_rank floats) for the batched verify logits.
             let cap = (XING_PREFILL_BATCH * self.cfg.n_head * self.cfg.kv_rank) / self.cfg.n_vocab.max(1);
-            return cap.saturating_sub(1).min(12);
+            return cap.saturating_sub(1).min(XING_MAX_DRAFTS);
         }
         0
     }
@@ -1452,6 +1454,9 @@ impl XingExec {
         let (ne, nh, latent, n_rot, nope, vdim) = (c.n_embd, c.n_head, c.kv_rank, c.n_rot, c.key_dim - c.n_rot, c.value_dim);
         let hd = latent + n_rot;
         let bs = chunk.len();
+        // Checking drafts: every row must round as its own single step does, or drafts change the text. So these rows run
+        // the kernels of `forward_inner`, not the prefill ones.
+        let exact = verify != XingVerifyOut::None;
         let batch = bs as u32;
         let yc = c.yarn();
         let kq_scale = yc.kq_scale;
@@ -1663,7 +1668,25 @@ impl XingExec {
                 }
             } else {
                 // Per-head absorbed K projection: one grouped matmul (group = head, entry = t*nh + h).
-                if !rec.qmm_grouped(
+                if exact {
+                    for t in 0..bs {
+                        rec.qmv_id_batch(
+                            vkb.ty,
+                            &vkb.buf,
+                            &gp.head_ids,
+                            0,
+                            nh as u32,
+                            &gp.q_full,
+                            (t * nh * c.key_dim) as u64,
+                            c.key_dim as u32,
+                            &gp.q_lat,
+                            (t * nh * latent) as u64,
+                            vkb.k,
+                            vkb.m,
+                            vkb.slice_bytes,
+                        );
+                    }
+                } else if !rec.qmm_grouped(
                     vkb.ty,
                     &vkb.buf,
                     0,
@@ -1698,23 +1721,59 @@ impl XingExec {
                     }
                 }
                 rec.barrier();
-                rec.mla_attn_batch(
-                    &gp.q_lat,
-                    &gp.q_full,
-                    &gp.kv_cache,
-                    &gp.attn_lat,
-                    nh as u32,
-                    c.key_dim as u32,
-                    nope as u32,
-                    n_rot as u32,
-                    latent as u32,
-                    pos0 as u32,
-                    kv_layer_off,
-                    kq_scale,
-                    batch,
-                );
+                if exact {
+                    rec.mla_attn_rows(
+                        &gp.q_lat,
+                        &gp.q_full,
+                        &gp.kv_cache,
+                        &gp.attn_lat,
+                        nh as u32,
+                        c.key_dim as u32,
+                        nope as u32,
+                        n_rot as u32,
+                        latent as u32,
+                        pos0 as u32,
+                        kv_layer_off,
+                        kq_scale,
+                        batch,
+                    );
+                } else {
+                    rec.mla_attn_batch(
+                        &gp.q_lat,
+                        &gp.q_full,
+                        &gp.kv_cache,
+                        &gp.attn_lat,
+                        nh as u32,
+                        c.key_dim as u32,
+                        nope as u32,
+                        n_rot as u32,
+                        latent as u32,
+                        pos0 as u32,
+                        kv_layer_off,
+                        kq_scale,
+                        batch,
+                    );
+                }
                 rec.barrier();
-                if !rec.qmm_grouped(
+                if exact {
+                    for t in 0..bs {
+                        rec.qmv_id_batch(
+                            vvb.ty,
+                            &vvb.buf,
+                            &gp.head_ids,
+                            0,
+                            nh as u32,
+                            &gp.attn_lat,
+                            (t * nh * latent) as u64,
+                            latent as u32,
+                            &gp.val_all,
+                            (t * nh * vdim) as u64,
+                            vvb.k,
+                            vvb.m,
+                            vvb.slice_bytes,
+                        );
+                    }
+                } else if !rec.qmm_grouped(
                     vvb.ty,
                     &vvb.buf,
                     0,
@@ -1802,6 +1861,7 @@ impl XingExec {
                     vk_gate_exps,
                     vk_up_exps,
                     vk_down_exps,
+                    vk_cache,
                     vk_gate_sh,
                     vk_up_sh,
                     vk_down_sh,
@@ -1857,151 +1917,207 @@ impl XingExec {
                     );
                     // Shared down (batched qmm) + all B tokens' routed gate/up in parallel!
                     rec.qmm(vds.ty, &vds.buf, 0, ba, sh_off, &gp.block_out, 0, vds.k, vds.m, batch);
-                    // Routed experts: bucket the bs*n_used (token, slot) entries by expert, then one
-                    // grouped tiled matmul per projection (each expert's weights read once per tile).
-                    let grouped = qmmt_ok(vg.ty) && qmmt_ok(vu.ty) && qmmt_ok(vd.ty) && c.n_expert <= 256;
-                    let n_exp = c.n_expert as u32;
-                    // GTT-resident experts: one DMA copy per tensor into VRAM staging (only worthwhile when
-                    // enough tokens activate most experts; small verify/prefill batches read only active experts).
-                    let staged: Option<[&Buffer; 3]> = match &self.moe_stage {
-                        Some(st)
-                            if grouped
-                                && vg.in_gtt
-                                && bs >= 16
-                                && crate::expert_cache::copy_experts_first(c_vk, batch, 96, &[vg.ty, vu.ty, vd.ty]) =>
-                        {
-                            for (src, dst) in [(vg, &st[0]), (vu, &st[1]), (vd, &st[2])] {
-                                rec.copy_buf_bytes(&src.buf, dst, src.slice_bytes * c.n_expert as u64);
+                    if exact {
+                        let cached = vk_cache.as_ref().zip(self.cache_slot_ids.as_ref()).zip(self.cache_misses.as_ref());
+                        let step = cached.map_or(batch, |((cache, _), _)| cache.group_tokens(n_used).max(1));
+                        // One group of tokens at a time: the next lookup may evict this one's experts.
+                        for t0 in (0..batch).step_by(step as usize) {
+                            let n = step.min(batch - t0);
+                            if let Some(((cache, slot_ids), misses)) = cached {
+                                cache.record_at(
+                                    &mut rec,
+                                    &gp.top_ids,
+                                    t0 * n_used,
+                                    slot_ids,
+                                    misses,
+                                    n * n_used,
+                                    c.n_expert as u32,
+                                    &[&vg.buf, &vu.buf, &vd.buf],
+                                    &[vg.slice_bytes, vu.slice_bytes, vd.slice_bytes],
+                                );
                             }
-                            Some([&st[0], &st[1], &st[2]])
+                            let (ids, wg, wu, wd) = match cached {
+                                Some(((cache, slot_ids), _)) => (slot_ids, &cache.bufs[0], &cache.bufs[1], &cache.bufs[2]),
+                                None => (&gp.top_ids, &vg.buf, &vu.buf, &vd.buf),
+                            };
+                            let ffn = (c.n_used * c.n_ff_exp) as u64;
+                            for t in t0..t0 + n {
+                                let (x, y) = (t as u64 * ne as u64, t as u64 * ffn);
+                                let slot = t * n_used;
+                                rec.qmv_id_batch(vg.ty, wg, ids, slot, n_used, &gp.normed, x, 0, bg, y, vg.k, vg.m, vg.slice_bytes);
+                                rec.qmv_id_batch(vu.ty, wu, ids, slot, n_used, &gp.normed, x, 0, bu, y, vu.k, vu.m, vu.slice_bytes);
+                            }
+                            rec.barrier();
+                            let off = t0 as u64 * ffn;
+                            rec.swiglu(bg, off, bu, off, ba, off, n * ffn as u32);
+                            rec.barrier();
+                            for t in t0..t0 + n {
+                                rec.qmv_id_batch(
+                                    vd.ty,
+                                    wd,
+                                    ids,
+                                    t * n_used,
+                                    n_used,
+                                    ba,
+                                    t as u64 * ffn,
+                                    c.n_ff_exp as u32,
+                                    &gp.moe_tmp,
+                                    t as u64 * (c.n_used * ne) as u64,
+                                    vd.k,
+                                    vd.m,
+                                    vd.slice_bytes,
+                                );
+                            }
+                            rec.barrier();
                         }
-                        _ => None,
-                    };
-                    let (wg_buf, wu_buf, wd_buf) = match staged {
-                        Some([a, b, d]) => (a, b, d),
-                        None => (&vg.buf, &vu.buf, &vd.buf),
-                    };
-                    if grouped {
-                        rec.barrier();
-                        rec.moe_group(&gp.top_ids, &gp.moe_list, batch * n_used, n_exp, batch);
-                        rec.barrier();
-                        rec.qmm_grouped(
-                            vg.ty,
-                            wg_buf,
-                            0,
-                            vg.slice_bytes,
-                            &gp.normed,
-                            0,
-                            ne as u32,
-                            n_used,
-                            batch,
-                            bg,
-                            0,
-                            vg.k,
-                            vg.m,
-                            n_exp,
-                            Some(&gp.moe_list),
-                            batch,
-                        );
-                        rec.qmm_grouped(
-                            vu.ty,
-                            wu_buf,
-                            0,
-                            vu.slice_bytes,
-                            &gp.normed,
-                            0,
-                            ne as u32,
-                            n_used,
-                            batch,
-                            bu,
-                            0,
-                            vu.k,
-                            vu.m,
-                            n_exp,
-                            Some(&gp.moe_list),
-                            batch,
-                        );
-                    } else {
-                        for t in 0..bs {
-                            let slot_base = (t * c.n_used) as u32;
-                            let y_off = (t * c.n_used * c.n_ff_exp) as u64;
-                            rec.qmv_id_batch(
+                    }
+                    if !exact {
+                        // Routed experts: bucket the bs*n_used (token, slot) entries by expert, then one
+                        // grouped tiled matmul per projection (each expert's weights read once per tile).
+                        let grouped = qmmt_ok(vg.ty) && qmmt_ok(vu.ty) && qmmt_ok(vd.ty) && c.n_expert <= 256;
+                        let n_exp = c.n_expert as u32;
+                        // GTT-resident experts: one DMA copy per tensor into VRAM staging (only worthwhile when
+                        // enough tokens activate most experts; small verify/prefill batches read only active experts).
+                        let staged: Option<[&Buffer; 3]> = match &self.moe_stage {
+                            Some(st)
+                                if grouped
+                                    && vg.in_gtt
+                                    && bs >= 16
+                                    && crate::expert_cache::copy_experts_first(c_vk, batch, 96, &[vg.ty, vu.ty, vd.ty]) =>
+                            {
+                                for (src, dst) in [(vg, &st[0]), (vu, &st[1]), (vd, &st[2])] {
+                                    rec.copy_buf_bytes(&src.buf, dst, src.slice_bytes * c.n_expert as u64);
+                                }
+                                Some([&st[0], &st[1], &st[2]])
+                            }
+                            _ => None,
+                        };
+                        let (wg_buf, wu_buf, wd_buf) = match staged {
+                            Some([a, b, d]) => (a, b, d),
+                            None => (&vg.buf, &vu.buf, &vd.buf),
+                        };
+                        if grouped {
+                            rec.barrier();
+                            rec.moe_group(&gp.top_ids, &gp.moe_list, batch * n_used, n_exp, batch);
+                            rec.barrier();
+                            rec.qmm_grouped(
                                 vg.ty,
-                                &vg.buf,
-                                &gp.top_ids,
-                                slot_base,
-                                n_used,
-                                &gp.normed,
-                                (t * ne) as u64,
+                                wg_buf,
                                 0,
+                                vg.slice_bytes,
+                                &gp.normed,
+                                0,
+                                ne as u32,
+                                n_used,
+                                batch,
                                 bg,
-                                y_off,
+                                0,
                                 vg.k,
                                 vg.m,
-                                vg.slice_bytes,
+                                n_exp,
+                                Some(&gp.moe_list),
+                                batch,
                             );
-                            rec.qmv_id_batch(
+                            rec.qmm_grouped(
                                 vu.ty,
-                                &vu.buf,
-                                &gp.top_ids,
-                                slot_base,
-                                n_used,
-                                &gp.normed,
-                                (t * ne) as u64,
+                                wu_buf,
                                 0,
+                                vu.slice_bytes,
+                                &gp.normed,
+                                0,
+                                ne as u32,
+                                n_used,
+                                batch,
                                 bu,
-                                y_off,
+                                0,
                                 vu.k,
                                 vu.m,
-                                vu.slice_bytes,
+                                n_exp,
+                                Some(&gp.moe_list),
+                                batch,
                             );
+                        } else {
+                            for t in 0..bs {
+                                let slot_base = (t * c.n_used) as u32;
+                                let y_off = (t * c.n_used * c.n_ff_exp) as u64;
+                                rec.qmv_id_batch(
+                                    vg.ty,
+                                    &vg.buf,
+                                    &gp.top_ids,
+                                    slot_base,
+                                    n_used,
+                                    &gp.normed,
+                                    (t * ne) as u64,
+                                    0,
+                                    bg,
+                                    y_off,
+                                    vg.k,
+                                    vg.m,
+                                    vg.slice_bytes,
+                                );
+                                rec.qmv_id_batch(
+                                    vu.ty,
+                                    &vu.buf,
+                                    &gp.top_ids,
+                                    slot_base,
+                                    n_used,
+                                    &gp.normed,
+                                    (t * ne) as u64,
+                                    0,
+                                    bu,
+                                    y_off,
+                                    vu.k,
+                                    vu.m,
+                                    vu.slice_bytes,
+                                );
+                            }
                         }
-                    }
-                    rec.barrier();
-                    rec.swiglu(bg, 0, bu, 0, ba, 0, batch * n_used * c.n_ff_exp as u32);
-                    rec.barrier();
-                    if grouped {
-                        rec.qmm_grouped(
-                            vd.ty,
-                            wd_buf,
-                            0,
-                            vd.slice_bytes,
-                            ba,
-                            0,
-                            c.n_ff_exp as u32,
-                            1,
-                            batch * n_used,
-                            &gp.moe_tmp,
-                            0,
-                            vd.k,
-                            vd.m,
-                            n_exp,
-                            Some(&gp.moe_list),
-                            batch,
-                        );
-                    } else {
-                        for t in 0..bs {
-                            let slot_base = (t * c.n_used) as u32;
-                            let a_off = (t * c.n_used * c.n_ff_exp) as u64;
-                            let tmp_off = (t * c.n_used * ne) as u64;
-                            rec.qmv_id_batch(
+                        rec.barrier();
+                        rec.swiglu(bg, 0, bu, 0, ba, 0, batch * n_used * c.n_ff_exp as u32);
+                        rec.barrier();
+                        if grouped {
+                            rec.qmm_grouped(
                                 vd.ty,
-                                &vd.buf,
-                                &gp.top_ids,
-                                slot_base,
-                                n_used,
+                                wd_buf,
+                                0,
+                                vd.slice_bytes,
                                 ba,
-                                a_off,
+                                0,
                                 c.n_ff_exp as u32,
+                                1,
+                                batch * n_used,
                                 &gp.moe_tmp,
-                                tmp_off,
+                                0,
                                 vd.k,
                                 vd.m,
-                                vd.slice_bytes,
+                                n_exp,
+                                Some(&gp.moe_list),
+                                batch,
                             );
+                        } else {
+                            for t in 0..bs {
+                                let slot_base = (t * c.n_used) as u32;
+                                let a_off = (t * c.n_used * c.n_ff_exp) as u64;
+                                let tmp_off = (t * c.n_used * ne) as u64;
+                                rec.qmv_id_batch(
+                                    vd.ty,
+                                    &vd.buf,
+                                    &gp.top_ids,
+                                    slot_base,
+                                    n_used,
+                                    ba,
+                                    a_off,
+                                    c.n_ff_exp as u32,
+                                    &gp.moe_tmp,
+                                    tmp_off,
+                                    vd.k,
+                                    vd.m,
+                                    vd.slice_bytes,
+                                );
+                            }
                         }
+                        rec.barrier();
                     }
-                    rec.barrier();
                     rec.add_scaled_id_tokens(&gp.block_out, 0, &gp.moe_tmp, 0, &gp.top_w, ne as u32, 0, n_used, false, batch);
                     rec.barrier();
                 }
@@ -2914,6 +3030,41 @@ impl XingExec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Checking drafts gives the logits of single steps, bit for bit: `OCAK_VERIFY_MODEL=file.gguf cargo test --release
+    /// -p ocak-engine xing_verify -- --ignored --nocapture`. A 12 GB GPU keeps part of the experts in host memory.
+    #[test]
+    #[ignore = "needs a Vulkan GPU and a GLM / Xing / DeepSeek2 model"]
+    fn xing_verify_matches_single_steps_bitwise() {
+        let Ok(p) = std::env::var("OCAK_VERIFY_MODEL") else {
+            return;
+        };
+        let g = Arc::new(GgufFile::open(&p).unwrap());
+        let mut e = XingExec::new(g, true, 2048, 0).unwrap();
+        let toks: Vec<u32> = (0..1100u32).map(|i| 1000 + (i * 7919) % 20000).collect();
+        let out = Out {
+            logits: true,
+            hidden: false,
+        };
+        let mut done = 0;
+        // Across 16 and 1024 keys, where the attention splits the context differently.
+        for (at, n) in [(3usize, 2usize), (12, 8), (300, 4), (1019, 8)] {
+            e.forward_batch(&toks[done..at], done, &[], out).unwrap();
+            let single: Vec<Vec<f32>> = (at..at + n)
+                .map(|i| {
+                    e.forward(toks[i], i, &[], out).unwrap();
+                    e.logits().to_vec()
+                })
+                .collect();
+            let (rows, _) = e.forward_verify_logits(&toks[at..at + n], at, &[]).unwrap().unwrap();
+            for (i, (a, b)) in single.iter().zip(&rows).enumerate() {
+                let d = a.iter().zip(b).fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+                assert!(a == b, "token {} of {n} at {at}: logits differ by up to {d}", i + 1);
+            }
+            done = at + n;
+        }
+        eprintln!("{p}: bit-identical");
+    }
 
     #[test]
     #[ignore]

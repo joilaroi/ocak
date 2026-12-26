@@ -908,6 +908,52 @@ fn vk_mla_attn_prefill_matches_split() {
     }
 }
 
+/// Checking drafts: every row of `mla_attn_rows` is the same bits as that token's own step, also where the split of the
+/// context changes from one row to the next (16, 1024 keys) and where the scratch has to be reused.
+#[test]
+fn vk_mla_attention_rows_match_single_bitwise() {
+    let c = ctx();
+    let mut rng = Lcg(91);
+    let (nh, key_dim, nope, n_rot, latent, rows) = (20usize, 256usize, 192usize, 64usize, 512usize, 8usize);
+    let n_keys = 3000usize;
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let ql: Vec<f32> = (0..rows * nh * latent).map(|_| rng.f() * 2.0).collect();
+    let qf: Vec<f32> = (0..rows * nh * key_dim).map(|_| rng.f() * 2.0).collect();
+    let kv: Vec<u32> = (0..n_keys * (latent + n_rot) / 2)
+        .map(|_| (f16::from_f32(rng.f()).to_bits() as u32) | ((f16::from_f32(rng.f()).to_bits() as u32) << 16))
+        .collect();
+    let bkv = c.create_device_buffer((kv.len() * 4) as u64).unwrap();
+    c.upload(&bkv, 0, bytemuck::cast_slice(&kv)).unwrap();
+    let (bql, bqf) = (up(&ql), up(&qf));
+    let shape = (nh as u32, key_dim as u32, nope as u32, n_rot as u32, latent as u32);
+    let (h, kd, np, rot, lat) = shape;
+    for pos in [0usize, 5, 13, 200, 1020, 2100, n_keys - rows] {
+        let bo = c.create_device_buffer((ql.len() * 4) as u64).unwrap();
+        let mut rec = c.begin();
+        rec.mla_attn_rows(&bql, &bqf, &bkv, &bo, h, kd, np, rot, lat, pos as u32, 0, 0.07, rows as u32);
+        rec.finish_and_wait().unwrap();
+        let mut all = vec![0f32; ql.len()];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut all)).unwrap();
+        for r in 0..rows {
+            let (q1, q2) = (
+                up(&ql[r * nh * latent..][..nh * latent]),
+                up(&qf[r * nh * key_dim..][..nh * key_dim]),
+            );
+            let mut rec = c.begin();
+            rec.mla_attn(&q1, &q2, &bkv, &bo, h, kd, np, rot, lat, (pos + r) as u32, 0, 0.07);
+            rec.finish_and_wait().unwrap();
+            let mut one = vec![0f32; nh * latent];
+            c.download(&bo, 0, bytemuck::cast_slice_mut(&mut one)).unwrap();
+            assert!(one.iter().any(|&v| v != 0.0));
+            assert!(one == all[r * nh * latent..][..nh * latent], "pos {pos}, row {r}");
+        }
+    }
+}
+
 /// Unabsorbed MLA prefill (decompressed per-head K nope / V + the cache's rope keys) against a CPU reference, in one
 /// key range and in several (state carried between ranges), with a query block crossing the 64-row boundary.
 #[test]

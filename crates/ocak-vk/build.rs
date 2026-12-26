@@ -644,6 +644,11 @@ fn main() {
     println!("cargo:rerun-if-changed=shaders/dequant8.glsl");
     println!("cargo:rerun-if-changed=shaders/qmv_multi.comp");
     println!("cargo:rerun-if-changed=shaders/qmv_id_multi.comp");
+    jobs.push((
+        "mla_attn_row".to_string(),
+        "shaders/mla_attn.comp".to_string(),
+        vec!["-DROW".to_string()],
+    ));
     // The int8 matmuls on RDNA4's matrix units (src/coopmat.rs), dense and grouped.
     let cm = "shaders/qmm_q8_cm.comp";
     println!("cargo:rerun-if-changed={cm}");

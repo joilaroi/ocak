@@ -236,6 +236,7 @@ experiments are not repeated. Keep it up to date when you try something new: add
 | Parakeet: strided convolutions on Vulkan instead of the CPU (`conv2d_s2.comp`, Dec 25 2026) | 20 minutes of audio 14.0 -> 5.3 s |
 | Whisper decoder attention (`attention_one.comp`): 256 threads per head and vec4 reads instead of 64 scalar ones | cross attention over 1500 rows, 20 heads: 380 -> 65 us per call on average with self attention |
 | MTP heads also draft in JSON mode and with a reasoning limit (Dec 26 2026): the grammar and the limit apply to every drafted token, so replies are identical. With only a limit, greedy replies choose their tokens on the GPU again | Server requests, 320-450 tokens: Bonsai 27B 26 -> 52-55 tok/s, RVN 35 -> 61-66, Qwen4 74 -> 104-111, Ornith 35B 64 -> 77-79; a story at temperature 0.8: 26 -> 36, 35 -> 43, 77 -> 83, 88 -> 90 |
+| GLM-4.7-Flash, Xing 4.0, DeepSeek2: prompt lookup also with experts in host memory (Dec 26 2026). A verify now runs the kernels of a single step, through the expert cache, with attention split per row (`mla_attn_rows`): its logits are bit-identical to single steps. Before, drafts could change the text on GPUs that hold all experts, and smaller ones did not draft | 12 GB, copying 300 tokens: GLM 50 -> 68 tok/s, Xing 50 -> 71; stories and questions within 2% |
 
 Decode matvec bandwidth at Qwen3.8's FFN shape (5120 x 17408, batch 1, from VRAM): IQ2_XXS 321,
 IQ2_S 324, IQ2_XS 330, IQ3_XXS 349, IQ3_S 351, IQ1_S 308, Q2_K 351, Q3_K 347, Q4_K 336, Q6_K 368,
