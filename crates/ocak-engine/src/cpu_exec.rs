@@ -1540,41 +1540,26 @@ impl CpuExec {
                         n,
                         &mut [(wqkv, &mut qkv_raw), (wgate, &mut z), (walpha, &mut alpha), (wbeta, &mut beta)],
                     );
-                    let mut qkv_conv = vec![0f32; conv_ch];
-                    let mut dn_out = vec![0f32; v_dim];
                     let mut dn_norm = vec![0f32; n * v_dim];
-                    for t in 0..n {
-                        ops::ssm_conv_silu(
-                            &qkv_raw[t * conv_ch..(t + 1) * conv_ch],
-                            conv_w,
-                            conv_state,
-                            &mut qkv_conv,
-                            conv_ch,
-                            *k_conv,
-                        );
-                        ops::deltanet_step(
-                            &qkv_conv,
-                            &alpha[t * nv..(t + 1) * nv],
-                            &beta[t * nv..(t + 1) * nv],
-                            dt_bias,
-                            ssm_a,
-                            ssm_state,
-                            &mut dn_out,
-                            *n_k_heads,
-                            nv,
-                            *state_dim,
-                            c.eps,
-                        );
-                        ops::gated_rms_norm_heads(
-                            &dn_out,
-                            ssm_norm,
-                            &z[t * v_dim..(t + 1) * v_dim],
-                            &mut dn_norm[t * v_dim..(t + 1) * v_dim],
-                            nv,
-                            *state_dim,
-                            c.eps,
-                        );
-                    }
+                    ops::deltanet_batch(
+                        &qkv_raw,
+                        &z,
+                        &alpha,
+                        &beta,
+                        conv_w,
+                        dt_bias,
+                        ssm_a,
+                        ssm_norm,
+                        conv_state,
+                        ssm_state,
+                        &mut dn_norm,
+                        n,
+                        *n_k_heads,
+                        nv,
+                        *state_dim,
+                        *k_conv,
+                        c.eps,
+                    );
                     if self
                         .cfg
                         .hadamard
