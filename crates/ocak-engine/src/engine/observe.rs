@@ -112,3 +112,46 @@ fn pe_observer() {
     observer.publish(emit(4));
     assert_eq!(observer.dropped(), 2);
 }
+
+/// One layer, one cache generation, no eviction within the observation.
+/// Derived from the pre-dispatch resident set. A miss is not evidence of upload completion.
+#[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct CacheDemand {
+    pub prior_hits: u64,
+    pub distinct_misses: u64,
+    pub repeated_misses: u64,
+    pub requested_fill_bytes: u64,
+}
+
+pub fn cache_demand(resident: &[u32], ids: &[u32], sizes: &[u64]) -> Option<CacheDemand> {
+    use std::collections::HashSet;
+    let before: HashSet<_> = resident.iter().copied().collect();
+    if before.len() != resident.len() || before.iter().any(|&i| i as usize >= sizes.len()) { return None; }
+    let mut pending = HashSet::new();
+    let mut demand = CacheDemand::default();
+    for &id in ids {
+        let bytes = *sizes.get(id as usize)?;
+        if bytes == 0 { return None; }
+        if before.contains(&id) { demand.prior_hits += 1; }
+        else if pending.insert(id) {
+            demand.distinct_misses += 1;
+            demand.requested_fill_bytes = demand.requested_fill_bytes.checked_add(bytes)?;
+        } else { demand.repeated_misses += 1; }
+    }
+    Some(demand)
+}
+
+#[test]
+fn pe_cache_events() {
+    let ids = [5,7,5,7];
+    let mut sizes = [4;8];
+    sizes[7] = 9;
+    assert_eq!(cache_demand(&[],&ids,&sizes),Some(CacheDemand {
+        prior_hits:0, distinct_misses:2, repeated_misses:2, requested_fill_bytes:13,
+    }));
+    assert_eq!(cache_demand(&[7],&ids,&sizes).unwrap().prior_hits,2);
+    assert!(cache_demand(&[7,7],&ids,&sizes).is_none());
+    assert!(cache_demand(&[],&[8],&sizes).is_none());
+    sizes[7] = u64::MAX;
+    assert!(cache_demand(&[],&ids,&sizes).is_none());
+}

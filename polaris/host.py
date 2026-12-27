@@ -38,7 +38,7 @@ def run(root, work, profile, suite, q8=0):
     target = work/(h.hexdigest()+("-pe" if profile else "-stock"))
     env = dict(os.environ, AUD_IN=str(src), AUD_OUT=str(out), OCAK_CPU_Q8=str(q8),
                CARGO_TARGET_DIR=str(target), CARGO_INCREMENTAL="0")
-    crate = "ocak-vk" if suite in ("aud_carregamento","pe_precision_policy","pe_group") else "ocak-engine"
+    crate = "ocak-vk" if suite in ("aud_carregamento","pe_precision_policy","pe_interface_limits","pe_group") else "ocak-engine"
     crate = {"pe_layout":"ocak-gguf","pe_existing_digest":"ocak-cli"}.get(suite,crate)
     target_args = ["--bin","ocak"] if crate=="ocak-cli" else ["--lib"]
     flags = ["--features","polaris-fp32"] if profile and crate!="ocak-gguf" else []
@@ -61,6 +61,6 @@ if __name__=="__main__":
         sys.exit("Cargo unavailable")
     with tempfile.TemporaryDirectory() as work:
         for profile in [False,True]:
-            for suite in ["pe_snapshot","pe_cpu_branch","pe_observer","pe_advertise","pe_group","pe_gpu_layout","pe_heap_contract","pe_layout","pe_layers","pe_existing_digest","pe_route_receipt","pe_router_order","route_contract","pe_recovery_classes","profile_admission","pe_cpu_rebuild","aud_carregamento","pe_precision_policy","aud_strides"]:
+            for suite in ["pe_interface_limits","pe_cache_events","pe_snapshot","pe_cpu_branch","pe_observer","pe_advertise","pe_group","pe_gpu_layout","pe_heap_contract","pe_layout","pe_layers","pe_existing_digest","pe_route_receipt","pe_router_order","route_contract","pe_recovery_classes","profile_admission","pe_cpu_rebuild","aud_carregamento","pe_precision_policy","aud_strides"]:
                 run(".",work,profile,suite)
             run(".",work,profile,"aud_strides",1)
