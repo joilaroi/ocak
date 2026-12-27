@@ -521,7 +521,7 @@ impl NativeEngine {
     }
 
     pub(super) fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
-        self.exec.check_ready()?;
+        self.check_session()?;
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
             self.swap_in_parked(tokens)?;

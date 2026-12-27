@@ -118,6 +118,7 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
+        self.check_session()?;
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
         let res = self.generate_impl(req, None, on_chunk, None).map(|g| self.finished(g));
@@ -138,6 +139,7 @@ impl NativeEngine {
         if !self.can_hand_over() || !req.images.is_empty() {
             return self.generate(req, on_chunk).map(Generated::Done);
         }
+        self.check_session()?;
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
         self.generate_impl(req, None, on_chunk, Some(yield_now))
@@ -193,7 +195,7 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         require_slots()?;
-        self.exec.check_ready()?;
+        self.check_session()?;
         let _ = self.exec.set_rope_delta(0);
         if let Some(id) = slot.rec_slot.take() {
             let r = self.exec.slot_state_load(id);
@@ -201,7 +203,8 @@ impl NativeEngine {
             if let Err(e) = r {
                 self.pager.release(&slot.pages);
                 self.swa_end(slot.swa_lease.take(), None);
-                return Err(e);
+                self.retired = true;
+                return Err(e.partial());
             }
         }
         if let Some(l) = slot.swa_lease.take() {
@@ -247,10 +250,7 @@ impl NativeEngine {
         };
         let r = self.decode_solo(req, st, on_chunk, Some(yield_now));
         self.end_solo_lease();
-        match r {
-            Err(e) if e.requires_reload() => Err(e),
-            other => { self.exec.check_ready()?; other }
-        }
+        self.complete_solo(r, true)
     }
 
     /// A lease still held after a run belongs to one that did not finish normally: free it.
@@ -291,12 +291,24 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
-        self.exec.check_ready()?;
-        let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now);
+        self.check_session()?;
+        let mut touched = false;
+        let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now, &mut touched);
         self.end_solo_lease();
+        self.complete_solo(r, touched)
+    }
+
+    fn complete_solo(&mut self, r: Result<Generated, EngineError>, touched: bool) -> Result<Generated, EngineError> {
         match r {
-            Err(e) if e.requires_reload() => Err(e),
-            other => { self.exec.check_ready()?; other }
+            Err(e) if touched || e.requires_reload() => {
+                self.retired = true;
+                Err(e.partial())
+            }
+            Ok(Generated::Done(gr)) if gr.finish_reason == FinishReason::Cancelled => {
+                self.retired = true;
+                Ok(Generated::Done(gr))
+            }
+            other => { self.check_session()?; other }
         }
     }
 
@@ -306,6 +318,7 @@ impl NativeEngine {
         prompt_tokens: Option<&[u32]>,
         on_chunk: F,
         yield_now: Option<&dyn Fn() -> bool>,
+        touched: &mut bool,
     ) -> Result<Generated, EngineError>
     where
         F: FnMut(u32, &str) -> bool,
@@ -357,11 +370,14 @@ impl NativeEngine {
         } else {
             Vec::new()
         };
+        // From here even a later admission error can follow a prefix swap or a page write.
+        *touched = true;
         if let Some(path) = self.kv_cache_path.clone() {
             let keys = if has_images { &cache_keys } else { &tokens };
             match self.load_kv_cache(&path, keys) {
                 Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
                 Ok(_) => {}
+                Err(e) if e.requires_reload() => return Err(e),
                 Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
             }
         }

@@ -354,6 +354,7 @@ pub struct NativeEngine {
     model_len: u64,
     /// Which RoPE frequency-factor tensor the model runs with (its data offset; Phi-3 LongRoPE picks the short or the
     /// long set from the context size), so cached K rotated with one set is never restored under the other.
+    retired: bool,
     rope_factors: Option<u64>,
 }
 
@@ -784,6 +785,7 @@ impl NativeEngine {
             kv_cache_loaded: false,
             kv_file: None,
             model_len: g.file_len(),
+            retired: false,
             rope_factors: g.tensor("rope_freqs.weight").map(|t| t.offset),
             model_path,
         })
@@ -834,6 +836,11 @@ impl NativeEngine {
         return self.dflash.is_some();
         #[cfg(not(feature = "vulkan"))]
         false
+    }
+
+    pub fn check_session(&self) -> Result<(), EngineError> {
+        if self.retired { return Err(EngineError::Rebuild("retired session".into())); }
+        self.exec.check_ready()
     }
 
     pub fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.exec.admission() }
@@ -951,7 +958,7 @@ impl NativeEngine {
     /// (Qwen4, Xing, Inkling), the position-indexed KV, so the in-place and snapshot resume points are dropped; and it
     /// writes its sliding-window keys into a lease of its own instead of a retained one a continuation would adopt.
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
-        self.exec.check_ready()?;
+        self.check_session()?;
         self.linear_cached.clear();
         self.linear_snap = None;
         let lease = match &mut self.swa {

@@ -31,7 +31,7 @@ impl NativeEngine {
     }
 
     pub fn save_kv_cache(&self, path: &Path) -> Result<usize, EngineError> {
-        self.exec.check_ready()?;
+        self.check_session()?;
         if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
             return Ok(0);
         }
@@ -77,7 +77,7 @@ impl NativeEngine {
     /// inserted as one radix chain, so every page lands under the node for its own token range; restoring stops
     /// at the first missing depth. The file is read once and kept resident; returns the pages restored.
     pub fn load_kv_cache(&mut self, path: &Path, tokens: &[u32]) -> Result<usize, EngineError> {
-        self.exec.check_ready()?;
+        self.check_session()?;
         if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
             // Hybrid models never reuse KV prefixes (their recurrent state is not cached); mixed-geometry
             // models (Gemma 4) have no uniform page layout to restore into.
@@ -117,7 +117,8 @@ impl NativeEngine {
                     .exec
                     .import_kv_page(layer, pid, kv_dim, &page[layer * per_layer..(layer + 1) * per_layer])
                 {
-                    result = Err(e);
+                    self.retired = true;
+                    result = Err(e.partial());
                     break;
                 }
             }
@@ -128,7 +129,7 @@ impl NativeEngine {
             }
         }
         let restored = chain.len() - have;
-        if restored > 0 {
+        if restored > 0 && result.is_ok() {
             self.pager.insert_prefix(&tokens[..chain.len() * PAGE_TOKENS], &chain);
         }
         self.pager.release(&chain);

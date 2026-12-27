@@ -97,7 +97,7 @@ def check_profile(build):
         require(set(features["polaris-fp32"]) == edges, name)
     macro = flag(build)
     mutation("advertisement", lambda: slots(core.replace("SLOTS_ENABLED && plain", "plain"), api, gen))
-    mutation("begin_slot_chunked", lambda: slots(core, api.replace("require_slots()?;\n        self.exec.check_ready()?;\n        debug_assert!", "debug_assert!"), gen))
+    mutation("begin_slot_chunked", lambda: slots(core, api.replace("require_slots()?;\n        self.check_session()?;\n        debug_assert!", "debug_assert!"), gen))
     mutation("decode", lambda: slots(core, api, gen.replace("if SLOTS_ENABLED { yield_now } else { None }", "yield_now")))
     mutation("activation", lambda: flag(build.replace('defs.push("-DPOLARIS_FP32".into());', '')))
     mutation("compiler arguments", lambda: flag(build.replace(".args(defs)", "", 1)))
