@@ -68,6 +68,7 @@ impl NativeEngine {
     pub fn generate_with_routes<F: FnMut(u32, &str) -> bool>(
         &mut self, req: &GenRequest, capture: crate::residency::Capture, observer: &mut HostObserver, callback: F,
     ) -> (Result<GenResult, EngineError>, Option<crate::residency::Closure>) {
+        if let Err(e) = self.check_session() { return (Err(e), None); }
         let key = capture.key.clone();
         if let Err(e) = self.exec.begin_capture(capture) {
             return (Err(e), None);

@@ -1096,7 +1096,19 @@ impl Qwen4VkExec {
         let mut total = 0u64;
         for l in layers_w.iter() {
             let f = &l.ffn;
-            let parts = [f.gate_exps.info.n_bytes, f.up_exps.info.n_bytes, f.down_exps.info.n_bytes];
+            let mut parts = [0; 3];
+            for (dst, m) in parts.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                let layout = m.info.checked_layout().ok_or_else(|| EngineError::Admission("expert layout".into()))?;
+                if layout.dims[2] != n_exp_total as u64 || layout.dims[3] != 1 {
+                    return Err(EngineError::Admission("expert cardinality".into()));
+                }
+                *dst = layout.bytes;
+            }
+            let gate = f.gate_exps.info.ne;
+            let down = f.down_exps.info.ne;
+            if gate != f.up_exps.info.ne || gate[0] != down[1] || gate[1] != down[0] {
+                return Err(EngineError::Admission("expert matrix shapes".into()));
+            }
             if parts.iter().any(|&v| v == 0 || v % n_exp_total as u64 != 0) {
                 return Err(EngineError::Admission("invalid expert extent".into()));
             }
