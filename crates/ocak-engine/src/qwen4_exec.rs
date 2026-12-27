@@ -157,6 +157,8 @@ pub(crate) struct State {
 
 pub struct Qwen4Exec {
     invalid: bool,
+    #[cfg(test)]
+    fail_after_history: bool,
     prof: [f64; 6],
     g: Arc<GgufFile>,
     layers: Vec<Layer>,
@@ -427,6 +429,8 @@ impl Qwen4Exec {
         }
         Ok(Self {
             invalid: false,
+            #[cfg(test)]
+            fail_after_history: false,
             prof: [0.0; 6],
             g,
             layers,
@@ -1179,6 +1183,8 @@ impl Qwen4Exec {
         // A rewind is only valid for the KV cache (recurrent state cannot rewind): the engine resets first.
         self.st.toks.truncate(pos);
         self.st.toks.push(hist_tok);
+        #[cfg(test)]
+        if self.fail_after_history { return Err(EngineError::Backend("injected partial write".into())); }
         self.st.rope_pos.truncate(pos);
         self.st.rope_pos.push(rope);
         if pos >= self.max_ctx {
@@ -1826,3 +1832,7 @@ fn polaris_asymmetric_layouts() {
         assert!(check_finite(&[0., v], "router").is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "pe_strides.rs"]
+mod pe_strides;

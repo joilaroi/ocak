@@ -1747,3 +1747,7 @@ fn polaris_module_filter() {
         assert_eq!(polaris_module_allowed(&m), allowed);
     }
 }
+
+#[cfg(test)]
+#[path = "pe_pipelines.rs"]
+mod pe_pipelines;

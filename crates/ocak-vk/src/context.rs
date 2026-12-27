@@ -672,7 +672,7 @@ impl VkContext {
             }
             // VK_VALVE_shader_mixed_float_dot_product: fp16 x fp16 dot with fp32 accumulate
             // (v_dot2_f32_f16 on RDNA), used by the prefill attention kernels when present.
-            let has_mixed_dot = !cfg!(feature = "polaris-fp32") && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
+            let has_mixed_dot = allow_mixed_dot() && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
                     let mut q = MixedDotFeatures::default();
@@ -839,7 +839,7 @@ impl VkContext {
                 crate::pipelines::AttnQreg::pick(radv),
                 sg_policy,
                 use_tn16,
-                !cfg!(feature = "polaris-fp32") && vendor_id == 0x1002,
+                allow_pack16(vendor_id),
                 dn16,
                 dn16_pin,
                 attn16,
@@ -1603,4 +1603,18 @@ mod device_select_tests {
         assert!(select_device_index(&devs, Some("9")).is_err());
         assert!(select_device_index(&devs, Some("no-such-gpu")).is_err());
     }
+}
+
+fn allow_pack16(vendor: u32) -> bool {
+    !cfg!(feature = "polaris-fp32") && vendor == 0x1002
+}
+
+fn allow_mixed_dot() -> bool { !cfg!(feature = "polaris-fp32") }
+
+#[test]
+fn pe_precision_policy() {
+    let pe = cfg!(feature = "polaris-fp32");
+    assert_eq!(allow_pack16(0x1002), !pe, "PACK16");
+    assert!(!allow_pack16(0x10de));
+    assert_eq!(allow_mixed_dot(), !pe, "mixed dot");
 }
