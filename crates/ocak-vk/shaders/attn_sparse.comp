@@ -1,0 +1,232 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#ifdef POLARIS_FP32
+#define PE_f16vec2 vec2
+#define PE_f16vec4 vec4
+#else
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define PE_f16vec2 f16vec2
+#define PE_f16vec4 f16vec4
+#endif
+#ifdef FDOT2
+#extension GL_EXT_spirv_intrinsics : require
+// fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
+spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
+float fdot2mix(PE_f16vec2 a, PE_f16vec2 b, float c);
+#else
+float fdot2mix(PE_f16vec2 a, PE_f16vec2 b, float c) { return fma(float(a.y), float(b.y), fma(float(a.x), float(b.x), c)); }
+#endif
+// Qwen4 sparse attention over the Q8 paged KV cache (head_dim 256, 8 query heads per KV head). One workgroup per
+// (KV head, token): 8 waves walk the token's positions (the blocks listed in ids[t][..], `cnt[t]` of them, `kpool`
+// consecutive positions each, plus its own incomplete block) with an online softmax, each K/V row loaded once for all
+// 8 query heads; the waves' partial states are merged at the end.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) readonly buffer IDS { uint ids[]; };
+layout(set = 0, binding = 4) readonly buffer CNT { uint cnt[]; };
+layout(set = 0, binding = 5) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 6) writeonly buffer PART { float part[]; };
+layout(push_constant) uniform PC {
+    uint layer_kv_off;
+    uint n_heads;
+    uint n_kv;
+    uint head_dim;     // 256
+    uint pos0;
+    uint kpool;
+    uint top;          // ids stride
+    float scale;
+    uint n_splits;     // 1: write the normalized output; > 1: split-K, one partial state per (token, head, split)
+    uint scratch_off;  // float offset of the partials (merged afterwards by attention_merge)
+} pc;
+#define NG 8u
+#define G 8u
+// Keys a wave takes at once: the softmax state is rescaled once per tile, and V is summed two keys per fp16 dot.
+#ifndef BT
+#define BT 8u
+#endif
+shared float sm_m[NG][G];
+shared float sm_l[NG][G];
+shared vec4 sm_acc[NG][64];
+
+// 8 quads per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec4 q2_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint sub = w & 7u;
+    uint b = (kv[base + blk * 3u + (sub >> 2u)] >> (8u * (sub & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    return vec4(float(b & 3u) - 1.5, float((b >> 2u) & 3u) - 1.5, float((b >> 4u) & 3u) - 1.5, float(b >> 6u) - 1.5) * d;
+}
+vec4 q4_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
+    float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
+    return vec4(float(int(h & 15u) - 8), float(int((h >> 4u) & 15u) - 8), float(int((h >> 8u) & 15u) - 8), float(int(h >> 12u) - 8)) * d;
+}
+vec4 q8_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
+    return qv * d;
+}
+#ifdef KV_K4
+#define KV_KW 5u
+#define DEC_K q4_quad
+#else
+#define KV_KW 9u
+#define DEC_K q8_quad
+#endif
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V q2_quad
+#elif defined(KV_V4)
+#define KV_VW 5u
+#define DEC_V q4_quad
+#else
+#define KV_VW 9u
+#define DEC_V q8_quad
+#endif
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint t = gl_WorkGroupID.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint wave = tid >> 5u;
+    uint lane = tid & 31u;
+    uint r = pc.pos0 + t;
+    uint nb = cnt[t];
+    uint nsel_tok = nb * pc.kpool;
+    uint n_tail = (r + 1u) % pc.kpool;
+    uint ntok = nsel_tok + n_tail;
+    uint hd = pc.head_dim;
+    uint nbk = (hd / 2u + 15u) / 16u;
+    uint hwk = nbk * KV_KW;
+    uint hwv = nbk * KV_VW;
+    uint rowk = pc.n_kv * hwk;
+    uint rowv = pc.n_kv * hwv;
+
+    PE_f16vec2 qreg[G][4];
+    vec4 acc[G][2];
+    float m[G];
+    float l[G];
+    for (uint g = 0u; g < G; g++) {
+        uint h = kvh * G + g;
+        for (uint j = 0u; j < 2u; j++) {
+            uint w = lane + j * 32u;
+            uint qb = (t * pc.n_heads + h) * hd + 4u * w;
+            PE_f16vec4 q4 = PE_f16vec4(vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * pc.scale);
+            qreg[g][2u * j] = q4.xy;
+            qreg[g][2u * j + 1u] = q4.zw;
+            acc[g][j] = vec4(0.0);
+        }
+        m[g] = -3.402823466e38;
+        l[g] = 0.0;
+    }
+    uint per = (ntok + pc.n_splits - 1u) / pc.n_splits;
+    uint lo = gl_WorkGroupID.z * per;
+    uint hi = min(ntok, lo + per);
+    for (uint i0 = lo + wave; i0 < hi; i0 += NG * BT) {
+        float sc[BT][G];
+        PE_f16vec4 v0[BT / 2u][2];  // value pairs of two keys: (first.x, second.x, first.y, second.y) ...
+        PE_f16vec4 v1[BT / 2u][2];  // ... and the same for .z and .w
+        for (uint kk = 0u; kk < BT; kk++) {
+            uint i = i0 + kk * NG;
+            bool ok = i < hi;
+            uint ic = ok ? i : i0;  // past the end: read the tile's first key again, with weight 0
+            // Every lane of a wave takes the same key. Saying so lets the lookups below run once instead of per lane; it
+            // only holds for 32-lane subgroups (the pipeline asks for them where the driver allows it).
+            if (gl_SubgroupSize == 32u) ic = subgroupBroadcastFirst(ic);
+            uint p = (ic < nsel_tok) ? ids[t * pc.top + ic / pc.kpool] * pc.kpool + (ic % pc.kpool) : r + 1u - n_tail + (ic - nsel_tok);
+            uint page = pt[p >> 4u];
+            uint slot = p & 15u;
+            uint kb = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
+            uint vb = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
+            float part[G];
+            for (uint g = 0u; g < G; g++) part[g] = 0.0;
+            for (uint j = 0u; j < 2u; j++) {
+                uint w = lane + j * 32u;
+                PE_f16vec4 k4 = PE_f16vec4(DEC_K(kb, w));
+                for (uint g = 0u; g < G; g++) {
+                    part[g] = fdot2mix(qreg[g][2u * j], k4.xy, part[g]);
+                    part[g] = fdot2mix(qreg[g][2u * j + 1u], k4.zw, part[g]);
+                }
+                PE_f16vec4 v4 = PE_f16vec4(DEC_V(vb, w));
+                if ((kk & 1u) == 0u) {
+                    v0[kk >> 1u][j].xz = v4.xy;
+                    v1[kk >> 1u][j].xz = v4.zw;
+                } else {
+                    v0[kk >> 1u][j].yw = v4.xy;
+                    v1[kk >> 1u][j].yw = v4.zw;
+                }
+            }
+            for (uint g = 0u; g < G; g++) sc[kk][g] = ok ? subgroupClusteredAdd(part[g], 32u) : -3.402823466e38;
+        }
+        for (uint g = 0u; g < G; g++) {
+            float m_new = m[g];
+            for (uint kk = 0u; kk < BT; kk++) m_new = max(m_new, sc[kk][g]);
+            float alpha = exp(m[g] - m_new);
+            m[g] = m_new;
+            l[g] *= alpha;
+            for (uint j = 0u; j < 2u; j++) acc[g][j] *= alpha;
+            for (uint kp = 0u; kp < BT / 2u; kp++) {
+                float p0 = exp(sc[2u * kp][g] - m_new);
+                float p1 = exp(sc[2u * kp + 1u][g] - m_new);
+                l[g] += p0 + p1;
+                PE_f16vec2 pe = PE_f16vec2(p0, p1);
+                for (uint j = 0u; j < 2u; j++) {
+                    acc[g][j].x = fdot2mix(pe, v0[kp][j].xy, acc[g][j].x);
+                    acc[g][j].y = fdot2mix(pe, v0[kp][j].zw, acc[g][j].y);
+                    acc[g][j].z = fdot2mix(pe, v1[kp][j].xy, acc[g][j].z);
+                    acc[g][j].w = fdot2mix(pe, v1[kp][j].zw, acc[g][j].w);
+                }
+            }
+        }
+    }
+    if (lane == 0u) {
+        for (uint g = 0u; g < G; g++) {
+            sm_m[wave][g] = m[g];
+            sm_l[wave][g] = l[g];
+        }
+    }
+    for (uint g = 0u; g < G; g++) {
+        for (uint j = 0u; j < 2u; j++) sm_acc[wave][lane + j * 32u] = acc[g][j];
+        barrier();
+        float gm = -3.402823466e38;
+        for (uint k = 0u; k < NG; k++) if (sm_l[k][g] > 0.0) gm = max(gm, sm_m[k][g]);
+        float wk[NG];
+        float L = 0.0;
+        for (uint k = 0u; k < NG; k++) {
+            wk[k] = (sm_l[k][g] > 0.0) ? exp(sm_m[k][g] - gm) : 0.0;
+            L += sm_l[k][g] * wk[k];
+        }
+        uint h = kvh * G + g;
+        if (pc.n_splits > 1u) {
+            // Unnormalized partial: [m, l, acc[head_dim]] for attention_merge (l == 0 marks an empty split).
+            uint pb = pc.scratch_off + ((t * pc.n_heads + h) * pc.n_splits + gl_WorkGroupID.z) * (hd + 2u);
+            if (tid == 0u) {
+                part[pb] = gm;
+                part[pb + 1u] = L;
+            }
+            if (tid < 64u) {
+                vec4 rr = vec4(0.0);
+                for (uint k = 0u; k < NG; k++) rr += sm_acc[k][tid] * wk[k];
+                part[pb + 2u + 4u * tid] = rr.x;
+                part[pb + 3u + 4u * tid] = rr.y;
+                part[pb + 4u + 4u * tid] = rr.z;
+                part[pb + 5u + 4u * tid] = rr.w;
+            }
+        } else if (tid < 64u) {
+            vec4 rr = vec4(0.0);
+            for (uint k = 0u; k < NG; k++) rr += sm_acc[k][tid] * wk[k];
+            rr /= L;
+            uint ob = (t * pc.n_heads + h) * hd + 4u * tid;
+            o[ob] = rr.x;
+            o[ob + 1u] = rr.y;
+            o[ob + 2u] = rr.z;
+            o[ob + 3u] = rr.w;
+        }
+        barrier();
+    }
+}

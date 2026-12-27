@@ -1,0 +1,159 @@
+#version 460
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer K { float k[]; };
+layout(set = 0, binding = 1) readonly buffer V { float v[]; };
+layout(set = 0, binding = 2) writeonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 3) readonly buffer PT { uint pt[]; };
+layout(push_constant) uniform PC {
+    uint k_off;
+    uint v_off;
+    uint layer_kv_off;
+    uint pt_off;
+    uint pos;
+    uint kv_dim;
+    uint head_dim;
+} pc;
+
+// KV layouts (OCAK_KV_QUANT): q8 (default): 9-word blocks for K and V. KV_K4 / KV_V4 switch that plane to 4-bit blocks:
+// 4 data words of 8 nibbles (value i of the block in bits 4*(i%8) of word i/8, stored as q + 8 with q in [-8, 7]) plus
+// the f32 scale word (may be negative), 5 words per block. `q4` = both planes, `k8v4` = V only. Blocks never span heads
+// (each head's tail block is padded: Q8 zero bytes, Q4 nibbles of 8). A page holds 16 K rows then 16 V rows; the two
+// rows differ in width when only V is 4-bit.
+#ifdef KV_K4
+#define KV_KW 5u
+#else
+#define KV_KW 9u
+#endif
+#ifdef KV_V2
+#define KV_VW 3u
+#elif defined(KV_V4)
+#define KV_VW 5u
+#else
+#define KV_VW 9u
+#endif
+
+// Quantize one block of `nvals` (<= 32) values of K (isv = false) or V (isv = true) into `dst`.
+void write_block(bool isv, uint src, uint nvals, uint dst) {
+#ifdef KV_V2
+    if (isv) {
+        // 2-bit mid-riser symmetric Gaussian quantizer (levels {-1.5, -0.5, +0.5, +1.5} * d):
+        // RMS-calibrated scale d = rms * 0.9957 matches Lloyd-Max optimal 2-bit Gaussian (~9.30 dB SQNR).
+        float ss = 0.0;
+        for (uint j = 0u; j < nvals; j++) {
+            float x = v[src + j];
+            ss += x * x;
+        }
+        float rms = sqrt(ss / max(float(nvals), 1.0));
+        float d = max(rms * 0.9957, 1e-20);
+        kv[dst + 2u] = floatBitsToUint(d);
+        for (uint w = 0u; w < 2u; w++) {
+            uint word = 0u;
+            for (uint j = 0u; j < 16u; j++) {
+                uint i = w * 16u + j;
+                uint q = 2u;
+                if (i < nvals) {
+                    q = uint(clamp(floor(v[src + i] / d + 2.0), 0.0, 3.0));
+                }
+                word |= (q & 3u) << (2u * j);
+            }
+            kv[dst + w] = word;
+        }
+        return;
+    }
+#endif
+#ifdef KV_K4
+    bool four = true;
+#else
+    bool four = false;
+#endif
+#ifdef KV_V4
+    if (isv) four = true;
+#endif
+    float a = 0.0;
+    for (uint j = 0u; j < nvals; j++) {
+        a = max(a, abs(isv ? v[src + j] : k[src + j]));
+    }
+    if (four) {
+        // The block's largest value sits at -7 or at -8 (all 16 levels in use), whichever leaves the smaller error with its
+        // least-squares scale. Against absmax / 7 this halves the KL of a 4-bit K cache.
+        float x[32];
+        float m = 0.0;
+        for (uint j = 0u; j < nvals; j++) {
+            x[j] = isv ? v[src + j] : k[src + j];
+            if (abs(x[j]) == a) m = x[j];
+        }
+        float best = 0.0, id = 0.0, d = 1e-20;
+        if (a > 1e-18) {
+            for (uint c = 0u; c < 2u; c++) {
+                float ic = -(7.0 + float(c)) / m;
+                float xq = 0.0, qq = 0.0;
+                for (uint j = 0u; j < nvals; j++) {
+                    float q = clamp(round(x[j] * ic), -8.0, 7.0);
+                    xq += x[j] * q;
+                    qq += q * q;
+                }
+                if (qq > 0.0 && xq * xq > best * qq) {
+                    best = xq * xq / qq;
+                    id = ic;
+                    d = xq / qq;
+                }
+            }
+        }
+        kv[dst + 4u] = floatBitsToUint(d);
+        for (uint w = 0u; w < 4u; w++) {
+            uint word = 0u;
+            for (uint j = 0u; j < 8u; j++) {
+                uint i = w * 8u + j;
+                uint n = 8u;
+                if (i < nvals) n = uint(int(clamp(round(x[i] * id), -8.0, 7.0)) + 8) & 15u;
+                word |= n << (4u * j);
+            }
+            kv[dst + w] = word;
+        }
+    } else {
+        float d = max(a / 127.0, 1e-20);
+        kv[dst + 8u] = floatBitsToUint(d);
+        for (uint w = 0u; w < 8u; w++) {
+            uvec4 q = uvec4(0u);
+            for (uint j = 0u; j < 4u; j++) {
+                uint i = w * 4u + j;
+                if (i < nvals) {
+                    float x = isv ? v[src + i] : k[src + i];
+                    q[j] = uint(int(clamp(round(x / d), -127.0, 127.0))) & 0xFFu;
+                }
+            }
+            kv[dst + w] = q.x | (q.y << 8u) | (q.z << 16u) | (q.w << 24u);
+        }
+    }
+}
+
+// One invocation per 32-value block (K and V both). `bph` blocks per head, `nvals` valid values in this block.
+void write_blocks(uint blk, uint bph, uint head, uint e0, uint nvals, uint nblk) {
+    uint tok = gl_WorkGroupID.y;  // batched: token index
+    uint pos = pc.pos + tok;
+    uint koff = pc.k_off + tok * pc.kv_dim + head * pc.head_dim + e0;
+    uint voff = pc.v_off + tok * pc.kv_dim + head * pc.head_dim + e0;
+    uint page = pt[pc.pt_off + (pos >> 4)];
+    uint slot = pos & 15u;
+    uint rowk = nblk * KV_KW;
+    uint rowv = nblk * KV_VW;
+    uint pb = pc.layer_kv_off + page * 16u * (rowk + rowv);
+    write_block(false, koff, nvals, pb + slot * rowk + blk * KV_KW);
+    write_block(true, voff, nvals, pb + 16u * rowk + slot * rowv + blk * KV_VW);
+}
+
+void main() {
+    uint blk = gl_GlobalInvocationID.x;
+    if ((pc.head_dim & 31u) == 0u) {
+        uint nblk = pc.kv_dim >> 5;
+        if (blk >= nblk) return;
+        write_blocks(blk, 0u, 0u, blk * 32u, 32u, nblk);
+    } else {
+        uint bph = (pc.head_dim + 31u) >> 5;  // blocks per head
+        uint nblk = (pc.kv_dim / pc.head_dim) * bph;
+        if (blk >= nblk) return;
+        uint head = blk / bph;
+        uint e0 = (blk - head * bph) * 32u;   // first element of this block within the head
+        write_blocks(blk, bph, head, e0, min(32u, pc.head_dim - e0), nblk);
+    }
+}

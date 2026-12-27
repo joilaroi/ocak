@@ -1,0 +1,21 @@
+#version 460
+// vec4 form of add_scaled_id.comp (pc offsets are in float units and must be multiples of 4).
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer A { vec4 a[]; };
+layout(set = 0, binding = 1) readonly buffer B { vec4 b[]; };
+layout(set = 0, binding = 2) readonly buffer W { float w[]; };
+layout(push_constant) uniform PC { uint a_off; uint b_off; uint n; uint slot; uint count; uint overwrite; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint nv = pc.n >> 2u;
+    if (i >= nv) return;
+    uint t = gl_WorkGroupID.y;
+    uint a4 = (pc.a_off >> 2u) + t * nv;
+    uint b4 = (pc.b_off >> 2u) + t * pc.count * nv;
+    uint slot = pc.slot + t * pc.count;
+    vec4 acc = (pc.overwrite != 0u) ? vec4(0.0) : a[a4 + i];
+    for (uint k = 0u; k < pc.count; k++) {
+        acc += w[slot + k] * b[b4 + k * nv + i];
+    }
+    a[a4 + i] = acc;
+}

@@ -1,0 +1,93 @@
+#version 460
+// Bidirectional flash attention over fused qkv rows [t][q | k | v] (head_dim a multiple of 8, built per width): a workgroup handles 16 queries
+// of one head and streams the keys / values in tiles of 64 through shared memory with an online softmax.
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+// Row s of q / k / v starts at s * rs (+ k_off / v_off): fused [t][q | k | v] rows have rs = 3d, k_off = d,
+// v_off = 2d; planar [3][n][d] blocks have rs = d, k_off = n * d, v_off = 2 * n * d. `base`: the n tokens are rows
+// base..base+n of the buffers (queries, keys, values and outputs; window attention runs one window per dispatch).
+layout(push_constant) uniform PC { uint n; uint n_heads; uint head_dim; uint d; float scale; uint rs; uint k_off; uint v_off; uint base; } pc;
+// HD (head width, a multiple of 8) is a compile-time constant: the per-thread accumulators stay in registers.
+#ifndef HD
+#define HD 64
+#endif
+const uint HDM = HD;
+// NO_QS (devices with 32 KB of shared memory, HD 96): the score phase reads the queries from the buffer.
+#ifndef NO_QS
+shared float Qs[16][HDM];
+#endif
+shared float KV[64][HDM + 1u];
+shared float S[16][65];
+void main() {
+    uint head = gl_WorkGroupID.x;
+    uint q0 = gl_WorkGroupID.y * 16u;
+    uint t = gl_LocalInvocationID.x;
+    uint stride = pc.rs;
+    const uint hd = HD;
+#ifndef NO_QS
+    for (uint idx = t; idx < 16u * hd; idx += 128u) {
+        uint qi = idx / hd;
+        uint di = idx % hd;
+        Qs[qi][di] = (q0 + qi < pc.n) ? qkv[(pc.base + q0 + qi) * stride + head * hd + di] * pc.scale : 0.0;
+    }
+#endif
+    uint row = t >> 3;      // query row of the softmax / value phase (8 threads per row)
+    uint c = t & 7u;        // hd / 8 output channels per thread
+    const uint cw = HD / 8u;
+    uint kc = t & 63u;      // key column of the score phase
+    uint qg = t >> 6;       // 8 query rows per thread of the score phase
+    float acc[HD / 8];
+    for (uint e = 0u; e < cw; ++e) acc[e] = 0.0;
+    float m = -1.0e30;
+    float l = 0.0;
+    uint n_tiles = (pc.n + 63u) >> 6;
+    for (uint kt = 0u; kt < n_tiles; ++kt) {
+        barrier();
+        for (uint idx = t; idx < 64u * hd; idx += 128u) {
+            uint kj = idx / hd;
+            uint di = idx % hd;
+            uint s = kt * 64u + kj;
+            KV[kj][di] = s < pc.n ? qkv[(pc.base + s) * stride + pc.k_off + head * hd + di] : 0.0;
+        }
+        barrier();
+        float sc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+        for (uint di = 0u; di < hd; ++di) {
+            float kv = KV[kc][di];
+#ifdef NO_QS
+            for (uint b = 0u; b < 8u; ++b) {
+                uint qi = q0 + qg * 8u + b;
+                sc[b] += (qi < pc.n ? qkv[(pc.base + qi) * stride + head * hd + di] * pc.scale : 0.0) * kv;
+            }
+#else
+            for (uint b = 0u; b < 8u; ++b) sc[b] += Qs[qg * 8u + b][di] * kv;
+#endif
+        }
+        bool valid = kt * 64u + kc < pc.n;
+        for (uint b = 0u; b < 8u; ++b) S[qg * 8u + b][kc] = valid ? sc[b] : -1.0e30;
+        barrier();
+        float rowmax = -1.0e30;
+        for (uint j = 0u; j < 64u; ++j) rowmax = max(rowmax, S[row][j]);
+        float m_new = max(m, rowmax);
+        float rescale = exp(m - m_new);
+        for (uint e = 0u; e < cw; ++e) acc[e] *= rescale;
+        l *= rescale;
+        m = m_new;
+        for (uint idx = t; idx < 64u * hd; idx += 128u) {
+            uint kj = idx / hd;
+            uint di = idx % hd;
+            uint s = kt * 64u + kj;
+            KV[kj][di] = s < pc.n ? qkv[(pc.base + s) * stride + pc.v_off + head * hd + di] : 0.0;
+        }
+        barrier();
+        for (uint j = 0u; j < 64u; ++j) {
+            float p = exp(S[row][j] - m);
+            l += p;
+            for (uint e = 0u; e < cw; ++e) acc[e] += p * KV[j][c * cw + e];
+        }
+    }
+    if (q0 + row < pc.n) {
+        float inv = 1.0 / l;
+        for (uint e = 0u; e < cw; ++e) o[(pc.base + q0 + row) * pc.d + head * hd + c * cw + e] = acc[e] * inv;
+    }
+}

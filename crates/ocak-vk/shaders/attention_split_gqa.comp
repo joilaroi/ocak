@@ -1,0 +1,223 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// GQA split-K ("flash-decoding") pass 1. Grid = (n_kv_heads * nsub, n_splits) with
+// nsub = ceil(group / GMAX). Workgroup (kvh * nsub + sub, s) attends query heads
+// [sub*GMAX, sub*GMAX + GMAX) of KV head `kvh`'s group over context chunk s: each K/V row is
+// loaded and dequantized once and reused by up to GMAX query heads (attention_split.comp
+// re-reads it once per query head). Writes the same UNNORMALIZED partial softmax state per (query head, split)
+// as attention_split.comp, [m, l, acc[head_dim]], so attention_merge.comp combines it unchanged.
+// Requires head_dim <= 32 * 4 * NJ (256 with the default NJ = 2; the _wide build uses NJ = 4 for 512).
+#ifndef GMAX
+#define GMAX 8u
+#endif
+// PAIR: the first half of the GMAX rows belongs to the query token at `pos`, the second half to the one at `pos + 1`.
+// Each token's rows skip the keys after it, so its partial states are those of its own single-token pass.
+#ifdef PAIR
+#define HPW (GMAX / 2u)
+#define TOK(g) ((g) / HPW)
+#define SEES(g, t) ((t) <= pc.pos + TOK(g))
+#define LAST_POS (pc.pos + 1u)
+#else
+#define HPW GMAX
+#define TOK(g) 0u
+#define SEES(g, t) true
+#define LAST_POS pc.pos
+#endif
+#ifndef NG
+#define NG 4u
+#endif
+// Data words of a head row handled per lane: NJ * 32 words * 4 elements >= head_dim (NJ = 2 covers 256).
+#ifndef NJ
+#define NJ 2u
+#endif
+layout(local_size_x = NG * 32u) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) writeonly buffer S { float scratch[]; };
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint layer_kv_off;
+    uint pt_off;
+    uint scratch_off;   // in floats
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos;
+    uint t_start;
+    uint chunk;         // tokens per split
+    float softcap;
+} pc;
+
+shared float sm_m[NG][GMAX];
+shared float sm_l[NG][GMAX];
+shared vec4 sm_acc[NG][NJ * 32u];
+
+// 8 quads per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec4 q2_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint sub = w & 7u;
+    uint b = (kv[base + blk * 3u + (sub >> 2u)] >> (8u * (sub & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    return vec4(float(b & 3u) - 1.5, float((b >> 2u) & 3u) - 1.5, float((b >> 4u) & 3u) - 1.5, float(b >> 6u) - 1.5) * d;
+}
+vec4 q4_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    uint h = (kv[base + blk * 5u + ((w & 7u) >> 1u)] >> (16u * (w & 1u))) & 0xFFFFu;
+    float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
+    return vec4(float(int(h & 15u) - 8), float(int((h >> 4u) & 15u) - 8), float(int((h >> 8u) & 15u) - 8), float(int(h >> 12u) - 8)) * d;
+}
+vec4 q8_quad(uint base, uint w) {
+    uint blk = w >> 3u;
+    vec4 qv = unpackSnorm4x8(kv[base + blk * 9u + (w & 7u)]);
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]) * 127.0;
+    return qv * d;
+}
+#ifdef KV_K4
+#define KV_KW 5u
+#define DEC_K q4_quad
+#else
+#define KV_KW 9u
+#define DEC_K q8_quad
+#endif
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V q2_quad
+#elif defined(KV_V4)
+#define KV_VW 5u
+#define DEC_V q4_quad
+#else
+#define KV_VW 9u
+#define DEC_V q8_quad
+#endif
+
+void main() {
+    uint group_full = pc.n_heads / pc.n_kv_heads;
+    uint nsub = (group_full + HPW - 1u) / HPW;
+    uint kvh = gl_WorkGroupID.x / nsub;
+    uint sub = gl_WorkGroupID.x - kvh * nsub;
+    uint h0 = kvh * group_full + sub * HPW;                // first query head of this workgroup
+    uint s = gl_WorkGroupID.y;
+    uint n_splits = gl_NumWorkGroups.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint g_wave = tid >> 5;
+    uint lane = tid & 31u;
+    uint group = min(HPW, group_full - sub * HPW);        // query heads handled here
+    uint half_hd = pc.head_dim >> 1;
+    uint nbk = (half_hd + 15u) / 16u;
+    uint hwk = nbk * KV_KW;
+    uint hwv = nbk * KV_VW;
+    uint rowk = pc.n_kv_heads * hwk;
+    uint rowv = pc.n_kv_heads * hwv;
+    float scale = inversesqrt(float(pc.head_dim));
+
+    uint quads = pc.head_dim >> 2;
+    vec4 qreg[GMAX][NJ];
+    vec4 acc[GMAX][NJ];
+    float m[GMAX];
+    float l[GMAX];
+    for (uint g = 0u; g < GMAX; g++) {
+        uint h = h0 + min(g % HPW, group - 1u) + TOK(g) * pc.n_heads;
+        for (uint j = 0u; j < NJ; j++) {
+            uint w = lane + j * 32u;
+            if (w < quads) {
+                uint qb = pc.q_off + h * pc.head_dim + 4u * w;
+                qreg[g][j] = vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]);
+            } else {
+                qreg[g][j] = vec4(0.0);
+            }
+            acc[g][j] = vec4(0.0);
+        }
+        m[g] = -3.402823466e38;
+        l[g] = 0.0;
+    }
+
+    uint c0 = pc.t_start + s * pc.chunk;
+    uint c1 = min(c0 + pc.chunk, LAST_POS + 1u);
+    // Two tokens per iteration: both K/V rows are loaded before either is processed, so two memory
+    // round trips overlap (this wave walks its tokens serially). The online-softmax updates still run
+    // in token order, so the result is bit-identical to a one-token loop.
+    for (uint t = c0 + g_wave; t < c1; t += 2u * NG) {
+        uint t2 = t + NG;
+        bool has2 = t2 < c1;
+        uint page = pt[pc.pt_off + (t >> 4)];
+        uint slot = t & 15u;
+        uint ko = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
+        uint vo = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
+        uint page2 = pt[pc.pt_off + (min(t2, c1 - 1u) >> 4)];
+        uint slot2 = min(t2, c1 - 1u) & 15u;
+        uint ko2 = pc.layer_kv_off + page2 * 16u * (rowk + rowv) + slot2 * rowk + kvh * hwk;
+        uint vo2 = pc.layer_kv_off + page2 * 16u * (rowk + rowv) + 16u * rowk + slot2 * rowv + kvh * hwv;
+        vec4 kp[NJ];
+        vec4 vp[NJ];
+        vec4 kp2[NJ];
+        vec4 vp2[NJ];
+        for (uint j = 0u; j < NJ; j++) {
+            uint w = lane + j * 32u;
+            kp[j] = (w < quads) ? DEC_K(ko, w) : vec4(0.0);
+            vp[j] = (w < quads) ? DEC_V(vo, w) : vec4(0.0);
+            kp2[j] = (w < quads) ? DEC_K(ko2, w) : vec4(0.0);
+            vp2[j] = (w < quads) ? DEC_V(vo2, w) : vec4(0.0);
+        }
+        for (uint u = 0u; u < 2u; u++) {
+            if (u == 1u && !has2) break;
+            float part[GMAX];
+            for (uint g = 0u; g < GMAX; g++) {
+                float sc = 0.0;
+                for (uint j = 0u; j < NJ; j++) sc += dot(qreg[g][j], (u == 0u) ? kp[j] : kp2[j]);
+                part[g] = sc;
+            }
+            for (uint g = 0u; g < GMAX; g++) {
+                if (g % HPW < group && SEES(g, t + u * NG)) {
+                    float score = subgroupClusteredAdd(part[g], 32u) * scale;
+                    if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
+                    float m_new = max(m[g], score);
+                    float alpha = exp(m[g] - m_new);
+                    float p = exp(score - m_new);
+                    l[g] = l[g] * alpha + p;
+                    for (uint j = 0u; j < NJ; j++) acc[g][j] = acc[g][j] * alpha + p * ((u == 0u) ? vp[j] : vp2[j]);
+                    m[g] = m_new;
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        for (uint g = 0u; g < GMAX; g++) {
+            sm_m[g_wave][g] = m[g];
+            sm_l[g_wave][g] = l[g];
+        }
+    }
+    // Combine the NG waves' partial states one query head at a time (sm_acc is reused).
+    for (uint g = 0u; g < GMAX; g++) {
+        if (g % HPW >= group) continue;
+        for (uint j = 0u; j < NJ; j++) {
+            uint w = lane + j * 32u;
+            if (w < quads) sm_acc[g_wave][w] = acc[g][j];
+        }
+        barrier();
+        float gm = -3.402823466e38;
+        for (uint k = 0u; k < NG; k++) if (sm_l[k][g] > 0.0) gm = max(gm, sm_m[k][g]);
+        float wk[NG];
+        float L = 0.0;
+        for (uint k = 0u; k < NG; k++) {
+            wk[k] = (sm_l[k][g] > 0.0) ? exp(sm_m[k][g] - gm) : 0.0;
+            L += sm_l[k][g] * wk[k];
+        }
+        uint h = h0 + g % HPW + TOK(g) * pc.n_heads;
+        uint base = pc.scratch_off + (h * n_splits + s) * (pc.head_dim + 2u);
+        if (tid == 0u) {
+            scratch[base] = gm;
+            scratch[base + 1u] = L;   // L == 0 marks an empty split
+        }
+        for (uint w = tid; w < quads; w += NG * 32u) {
+            vec4 r = vec4(0.0);
+            for (uint k = 0u; k < NG; k++) r += sm_acc[k][w] * wk[k];
+            scratch[base + 2u + 4u * w] = r.x;
+            scratch[base + 3u + 4u * w] = r.y;
+            scratch[base + 4u + 4u * w] = r.z;
+            scratch[base + 5u + 4u * w] = r.w;
+        }
+        barrier();
+    }
+}

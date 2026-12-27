@@ -1,0 +1,191 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Chunkwise-parallel gated DeltaNet recurrence over batch tokens (head_dim 128, prefill only).
+// Same workgroup/cluster layout and staging as deltanet_step.comp, but the recurrence inside a
+// chunk of CH tokens is solved directly instead of stepped token by token:
+//   sk(t) = Gamma_t (S0.kn_t) + sum_{u<t} (Gamma_t/Gamma_u)(kn_u.kn_t) d(u),
+//   d(t) = beta_t (v_t - sk(t))   =>   (I + L) d = beta (v - Gamma * P0),  L[t][u] = beta_t (Gamma_t/Gamma_u)(kn_u.kn_t),
+//   out(t) = qn_t . S_post(t) = qs_t [ Gamma_t (S0.q_t) + sum_{u<=t} B[t][u] d(u) ],  B[t][u] = (Gamma_t/Gamma_u)(kn_u.q_t),
+//   S_end = Gamma_last S0 + sum_u (Gamma_last/Gamma_u) d(u) kn_u^raw ks_u.
+// Gram/norm dots reuse the per-lane i-slices and summation order of the sequential kernel; the
+// chunk solve reassociates the recurrence (prefill-gated at dispatch: snap.is_none(), batch>=256).
+#define RPW 32u
+#define CL 8u
+#define MAXR 16u
+#define CH 16u
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer QKV { float qkv[]; };
+layout(set = 0, binding = 1) readonly buffer AB { float alpha[]; };
+layout(set = 0, binding = 2) readonly buffer BT { float beta[]; };
+layout(set = 0, binding = 3) readonly buffer DT { float dt_bias[]; };
+layout(set = 0, binding = 4) readonly buffer SA { float ssm_a[]; };
+layout(set = 0, binding = 5) buffer ST { float st[]; };
+layout(set = 0, binding = 6) writeonly buffer O { float o[]; };
+layout(push_constant) uniform PC {
+    uint n_k_heads;
+    uint n_v_heads;
+    uint head_dim;
+    float eps;
+    uint batch;
+} pc;
+
+shared float sq[CH * 128u];
+shared float sk[CH * 128u];
+shared float sv[CH * RPW];
+shared vec2 sgb[CH];    // (log g, beta)
+shared float sgl[CH];   // log Gamma_t: Gamma_t itself can underflow to 0, no divisor
+shared float sgm[CH];   // Gamma_t = prod_{s<=t} g_s
+shared float sqn_[CH];  // raw q.q per token
+shared float sks[CH];   // k scales 1/sqrt(k.k+eps)
+shared float sqs[CH];   // q scales 1/sqrt(q.q+eps)/sqrt(hd)
+shared float gKK[CH * CH];  // raw k-gram, then L (in sT)
+shared float gKQ[CH * CH];  // raw k.q gram, overwritten by B
+shared float sT[CH * CH];   // L, inverted in place to T = (I+L)^-1
+shared float sP0[CH * RPW]; // raw S0.k per (t, row)
+shared float sQ0[CH * RPW]; // raw S0.q per (t, row)
+shared float sU[CH * RPW];  // deltas d(t, row)
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 7u;
+    uint c = tid >> 3;
+    uint hd = pc.head_dim;
+    uint row0 = gl_WorkGroupID.x * RPW;
+    uint h = row0 / hd;
+    if (h >= pc.n_v_heads) return;
+    uint j0 = row0 % hd;
+    uint j = j0 + c;
+    uint kh = h % pc.n_k_heads;
+    uint k_total = pc.n_k_heads * hd;
+    uint v_total = pc.n_v_heads * hd;
+    uint conv_ch = 2u * k_total + v_total;
+
+    uint s_base = (h * hd + j) * hd;
+    float s[MAXR];
+    for (uint r = 0u; r < MAXR; r++) s[r] = st[s_base + lane + CL * r];
+    float dt_b = dt_bias[h];
+    float sa_h = ssm_a[h];
+    float inv_sqrt_hd = inversesqrt(float(hd));
+
+    for (uint t0 = 0u; t0 < pc.batch; t0 += CH) {
+        uint nt = min(CH, pc.batch - t0);
+        for (uint idx = tid; idx < nt * 128u; idx += 256u) {
+            uint tt = idx >> 7;
+            uint i = idx & 127u;
+            uint qo = (t0 + tt) * conv_ch + kh * hd + i;
+            sq[tt * 128u + i] = qkv[qo];
+            sk[tt * 128u + i] = qkv[qo + k_total];
+        }
+        for (uint idx = tid; idx < nt * RPW; idx += 256u) {
+            uint tt = idx >> 5;
+            sv[idx] = qkv[(t0 + tt) * conv_ch + 2u * k_total + h * hd + j0 + (idx & 31u)];
+        }
+        if (tid < nt) {
+            uint t = t0 + tid;
+            float ab = alpha[t * pc.n_v_heads + h] + dt_b;
+            float sp = (ab > 20.0) ? ab : log(1.0 + exp(ab));
+            sgb[tid] = vec2(sp * sa_h, 1.0 / (1.0 + exp(-beta[t * pc.n_v_heads + h])));
+        }
+        barrier();
+        if (tid == 0u) {
+            float ga = 0.0;
+            for (uint tt = 0u; tt < nt; tt++) { ga += sgb[tt].x; sgl[tt] = ga; sgm[tt] = exp(ga); }
+        }
+        // q norms: cluster c handles token c (same lane order as the sequential norm pass).
+        if (c < nt) {
+            float qq = 0.0;
+            for (uint r = 0u; r < MAXR; r++) {
+                float qv = sq[c * 128u + lane + CL * r];
+                qq += qv * qv;
+            }
+            qq = subgroupClusteredAdd(qq, CL);
+            if (lane == 0u) sqn_[c] = qq;
+        }
+        // Raw Grams over triangular pairs (t,u), u<=t: pair p = t(t+1)/2 + u.
+        uint npairs = nt * (nt + 1u) / 2u;
+        for (uint p = c; p < npairs; p += RPW) {
+            uint t = uint((sqrt(float(8u * p + 1u)) - 1.0) * 0.5);
+            while ((t + 1u) * (t + 2u) / 2u <= p) t++;
+            while (t * (t + 1u) / 2u > p) t--;
+            uint u = p - t * (t + 1u) / 2u;
+            float kk = 0.0, kq = 0.0;
+            for (uint r = 0u; r < MAXR; r++) {
+                uint i = lane + CL * r;
+                float kvu = sk[u * 128u + i];
+                kk += kvu * sk[t * 128u + i];
+                kq += kvu * sq[t * 128u + i];
+            }
+            kk = subgroupClusteredAdd(kk, CL);
+            kq = subgroupClusteredAdd(kq, CL);
+            if (lane == 0u) { gKK[t * CH + u] = kk; gKQ[t * CH + u] = kq; }
+        }
+        barrier();
+        if (tid < nt) {
+            sks[tid] = inversesqrt(gKK[tid * CH + tid] + pc.eps);
+            sqs[tid] = inversesqrt(sqn_[tid] + pc.eps) * inv_sqrt_hd;
+        }
+        barrier();
+        // B in place over gKQ; L into sT.
+        if (tid < CH * CH) {
+            uint t = tid / CH;
+            uint u = tid % CH;
+            if (t < nt && u < nt) {
+                float ratio = exp(sgl[t] - sgl[u]);
+                if (u <= t) gKQ[t * CH + u] *= ratio * sks[u];
+                sT[t * CH + u] = (u < t) ? sgb[t].y * ratio * gKK[t * CH + u] * sks[t] * sks[u] : 0.0;
+            }
+        }
+        barrier();
+        // Invert (I+L) in place: row t by t, cluster c computes T[t][c].
+        for (uint t = 0u; t < nt; t++) {
+            if (c < nt && c <= t) {
+                float part = 0.0;
+                for (uint w = c + lane; w < t; w += CL) part += sT[t * CH + w] * sT[w * CH + c];
+                part = subgroupClusteredAdd(part, CL);
+                if (lane == 0u) sT[t * CH + c] = (c == t) ? 1.0 : -part;
+            }
+            barrier();
+        }
+        // P0 = S0.k (raw), S0Q = S0.q (raw) per (t, row).
+        for (uint t = 0u; t < nt; t++) {
+            float p0 = 0.0, q0 = 0.0;
+            for (uint r = 0u; r < MAXR; r++) {
+                uint i = lane + CL * r;
+                p0 += s[r] * sk[t * 128u + i];
+                q0 += s[r] * sq[t * 128u + i];
+            }
+            p0 = subgroupClusteredAdd(p0, CL);
+            q0 = subgroupClusteredAdd(q0, CL);
+            if (lane == 0u) { sP0[t * RPW + c] = p0; sQ0[t * RPW + c] = q0; }
+        }
+        barrier();
+        // deltas: U(t,c) = sum_{u<=t} T[t][u] * beta_u * (v(u,c) - Gamma_u * ks_u * P0(u,c)).
+        for (uint t = 0u; t < nt; t++) {
+            float acc = 0.0;
+            for (uint u = lane; u <= t; u += CL) {
+                float rhs = sgb[u].y * (sv[u * RPW + c] - sgm[u] * sks[u] * sP0[u * RPW + c]);
+                acc += sT[t * CH + u] * rhs;
+            }
+            acc = subgroupClusteredAdd(acc, CL);
+            if (lane == 0u) sU[t * RPW + c] = acc;
+        }
+        barrier();
+        // outputs: out(t,c) = qs_t * (Gamma_t * S0Q(t,c) + sum_{u<=t} B[t][u] * U(u,c)).
+        for (uint t = 0u; t < nt; t++) {
+            float acc = 0.0;
+            for (uint u = lane; u <= t; u += CL) acc += gKQ[t * CH + u] * sU[u * RPW + c];
+            acc = subgroupClusteredAdd(acc, CL);
+            if (lane == 0u) o[(t0 + t) * v_total + h * hd + j] = sqs[t] * (sgm[t] * sQ0[t * RPW + c] + acc);
+        }
+        // state: S = Gamma_last * S0 + sum_u (Gamma_last/Gamma_u) * U(u,c) * ks_u * k_u.
+        float gl = sgm[nt - 1u];
+        for (uint r = 0u; r < MAXR; r++) {
+            uint i = lane + CL * r;
+            float acc = gl * s[r];
+            for (uint u = 0u; u < nt; u++) acc += exp(sgl[nt - 1u] - sgl[u]) * sU[u * RPW + c] * sks[u] * sk[u * 128u + i];
+            s[r] = acc;
+        }
+        barrier();
+    }
+    for (uint r = 0u; r < MAXR; r++) st[s_base + lane + CL * r] = s[r];
+}

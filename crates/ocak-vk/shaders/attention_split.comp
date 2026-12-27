@@ -1,0 +1,158 @@
+#version 460
+#extension GL_KHR_shader_subgroup_clustered : require
+// Split-K ("flash-decoding") pass 1 for long contexts.
+// Grid = (n_heads, n_splits). Workgroup (h, s) attends query head h over context chunk s and
+// writes an UNNORMALIZED partial softmax state to scratch: [m, l, acc[head_dim]].
+// attention_merge.comp combines the n_splits partials per head.
+#define NG 8u
+#ifndef NJ
+#define NJ 4   // head_dim / 64 register slots per lane (4 -> head_dim <= 256, 8 -> <= 512)
+#endif
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) writeonly buffer S { float scratch[]; };
+layout(push_constant) uniform PC {
+    uint q_off;
+    uint layer_kv_off;
+    uint pt_off;
+    uint scratch_off;   // in floats
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    uint pos;
+    uint t_start;
+    uint chunk;         // tokens per split
+    float softcap;
+} pc;
+
+shared float sm_m[NG];
+shared float sm_l[NG];
+shared vec2 sm_acc[NG][NJ * 32];
+
+// 16 pairs per block. Q8: 8 int8 data words + f32 scale; Q4: 4 nibble words (stored q + 8) + f32 scale.
+vec2 q2_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    uint sub = pair & 15u;
+    uint b = (kv[base + blk * 3u + (sub >> 3u)] >> (4u * (sub & 7u))) & 15u;
+    float d = uintBitsToFloat(kv[base + blk * 3u + 2u]);
+    return vec2(float(b & 3u) - 1.5, float(b >> 2u) - 1.5) * d;
+}
+vec2 q4_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    uint b = (kv[base + blk * 5u + ((pair & 15u) >> 2u)] >> (8u * (pair & 3u))) & 0xFFu;
+    float d = uintBitsToFloat(kv[base + blk * 5u + 4u]);
+    return vec2(float(int(b & 15u) - 8), float(int(b >> 4u) - 8)) * d;
+}
+vec2 q8_pair(uint base, uint pair) {
+    uint blk = pair >> 4u;
+    vec4 q = unpackSnorm4x8(kv[base + blk * 9u + ((pair & 15u) >> 1u)]) * 127.0;
+    float d = uintBitsToFloat(kv[base + blk * 9u + 8u]);
+    return ((pair & 1u) == 0u) ? q.xy * d : q.zw * d;
+}
+#ifdef KV_K4
+#define KV_KW 5u
+#define DEC_K q4_pair
+#else
+#define KV_KW 9u
+#define DEC_K q8_pair
+#endif
+#ifdef KV_V2
+#define KV_VW 3u
+#define DEC_V q2_pair
+#elif defined(KV_V4)
+#define KV_VW 5u
+#define DEC_V q4_pair
+#else
+#define KV_VW 9u
+#define DEC_V q8_pair
+#endif
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint s = gl_WorkGroupID.y;
+    uint n_splits = gl_NumWorkGroups.y;
+    uint tid = gl_LocalInvocationID.x;
+    uint g = tid >> 5;
+    uint lane = tid & 31u;
+    uint group = pc.n_heads / pc.n_kv_heads;
+    uint kvh = h / group;
+    uint half_hd = pc.head_dim >> 1;
+    uint nbk = (half_hd + 15u) / 16u;
+    uint hwk = nbk * KV_KW;
+    uint hwv = nbk * KV_VW;
+    uint rowk = pc.n_kv_heads * hwk;
+    uint rowv = pc.n_kv_heads * hwv;
+    float scale = inversesqrt(float(pc.head_dim));
+
+    vec2 qreg[NJ];
+    vec2 acc[NJ];
+    for (uint j = 0u; j < NJ; j++) {
+        uint d2 = lane + j * 32u;
+        if (d2 < half_hd) {
+            uint qb = pc.q_off + h * pc.head_dim + 2u * d2;
+            qreg[j] = vec2(q[qb], q[qb + 1u]);
+        } else {
+            qreg[j] = vec2(0.0);
+        }
+        acc[j] = vec2(0.0);
+    }
+
+    float m = -3.402823466e38;
+    float l = 0.0;
+    uint c0 = pc.t_start + s * pc.chunk;
+    uint c1 = min(c0 + pc.chunk, pc.pos + 1u);
+    for (uint t = c0 + g; t < c1; t += NG) {
+        uint page = pt[pc.pt_off + (t >> 4)];
+        uint slot = t & 15u;
+        uint ko = pc.layer_kv_off + page * 16u * (rowk + rowv) + slot * rowk + kvh * hwk;
+        uint vo = pc.layer_kv_off + page * 16u * (rowk + rowv) + 16u * rowk + slot * rowv + kvh * hwv;
+        float part = 0.0;
+        for (uint j = 0u; j < NJ; j++) {
+            uint d2 = lane + j * 32u;
+            if (d2 < half_hd) part += dot(qreg[j], DEC_K(ko, d2));
+        }
+        float score = subgroupClusteredAdd(part, 32u) * scale;
+        if (pc.softcap > 0.0) score = pc.softcap * tanh(score / pc.softcap);
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        l = l * alpha + p;
+        for (uint j = 0u; j < NJ; j++) {
+            uint d2 = lane + j * 32u;
+            if (d2 < half_hd) acc[j] = acc[j] * alpha + p * DEC_V(vo, d2);
+        }
+        m = m_new;
+    }
+
+    if (lane == 0u) {
+        sm_m[g] = m;
+        sm_l[g] = l;
+    }
+    for (uint j = 0u; j < NJ; j++) {
+        uint d2 = lane + j * 32u;
+        if (d2 < half_hd) sm_acc[g][d2] = acc[j];
+    }
+    barrier();
+
+    float gm = -3.402823466e38;
+    for (uint k = 0u; k < NG; k++) if (sm_l[k] > 0.0) gm = max(gm, sm_m[k]);
+    float wk[NG];
+    float L = 0.0;
+    for (uint k = 0u; k < NG; k++) {
+        wk[k] = (sm_l[k] > 0.0) ? exp(sm_m[k] - gm) : 0.0;
+        L += sm_l[k] * wk[k];
+    }
+    uint base = pc.scratch_off + (h * n_splits + s) * (pc.head_dim + 2u);
+    if (tid == 0u) {
+        scratch[base] = gm;
+        scratch[base + 1u] = L;   // L == 0 marks an empty split
+    }
+    for (uint d2 = tid; d2 < half_hd; d2 += 256u) {
+        vec2 r = vec2(0.0);
+        for (uint k = 0u; k < NG; k++) r += sm_acc[k][d2] * wk[k];
+        scratch[base + 2u + 2u * d2] = r.x;
+        scratch[base + 3u + 2u * d2] = r.y;
+    }
+}

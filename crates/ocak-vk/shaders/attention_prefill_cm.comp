@@ -1,0 +1,176 @@
+#version 460
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_clustered : require
+// attention_prefill.comp on RDNA4's matrix units: same bindings, push constants and result, for head_dim 128, the 8-bit
+// KV layout, no sliding window and no sinks (`coopmat_attn`; every other case keeps attention_prefill.comp).
+// Workgroup (kvh, tile) owns R query rows, each subgroup 16 of them. Per tile of BK keys, staged in shared memory once:
+// S = Q x K^T and O += P x V as 16x16x16 fp16 products with fp32 accumulation (so only Q, K, V and P must fit fp16: Q is
+// scaled by 1 / sqrt(head_dim) before the product), softmax with a running maximum in between.
+#define HD 128u
+#define MD 16u
+#define R 64u
+#define BK 32u
+#ifndef SGS
+#define SGS 32u                 // the pipeline is pinned to it and needs full subgroups
+#endif
+#define NT (R / MD * SGS)
+#define HW (HD / 2u)            // fp16 pairs per row
+#define NQ (HD / MD)            // matrices per row of Q, K, V
+#define NB (BK / MD)            // key blocks per tile
+#define LPR (SGS / MD)          // lanes per query row in the softmax
+#define KPL (BK / LPR)          // keys per lane in the softmax
+#define DW (HD / 4u)            // Q8 data words per head row
+#define LPT (BK * DW / NT)      // Q8 data words per lane and tile
+#define HKV (HD / 32u * 9u)     // KV words per head row: blocks of 8 data words and a scale
+layout(local_size_x = NT) in;
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) readonly buffer KV { uint kv[]; };
+layout(set = 0, binding = 2) readonly buffer PT { uint pt[]; };
+layout(set = 0, binding = 3) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 4) readonly buffer Sinks { float sinks[]; };
+layout(push_constant) uniform PC {
+    uint q_off; uint layer_kv_off; uint pt_off; uint out_off; uint n_heads; uint n_kv_heads; uint head_dim; uint pos0;
+    uint sliding_window; uint n_tok; uint vis_end; float softcap; uint has_sinks;
+} pc;
+
+#define MA coopmat<float16_t, gl_ScopeSubgroup, MD, MD, gl_MatrixUseA>
+#define MB coopmat<float16_t, gl_ScopeSubgroup, MD, MD, gl_MatrixUseB>
+#define MC coopmat<float, gl_ScopeSubgroup, MD, MD, gl_MatrixUseAccumulator>
+#define VS (BK * HW)            // start of V in st
+shared uint st[R * HW];         // the query rows first, then K and V of the current tile (2 * BK == R)
+shared float ss[R * BK];        // scores
+shared uint ps[R * BK / 2u];    // softmax weights, fp16 pairs
+shared float rowv[R];           // per row: rescale of the sums so far, at the end 1 / sum of weights
+shared float iota[MD];
+
+uvec2 dec8(uint base, uint w) {
+    vec4 v = unpackSnorm4x8(kv[base + (w >> 3) * 9u + (w & 7u)]) * 127.0 * uintBitsToFloat(kv[base + (w >> 3) * 9u + 8u]);
+    return uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
+}
+
+void main() {
+    uint kvh = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint group = pc.n_heads / pc.n_kv_heads;
+    uint bq = R / group;
+    uint rows = bq * group;
+    uint q0 = gl_WorkGroupID.y * bq;
+    float scale = inversesqrt(float(HD));
+
+    for (uint i = tid; i < R * HW; i += NT) {
+        uint r = i / HW, tok = q0 + r / group;
+        vec2 v = vec2(0.0);
+        if (r < rows && tok < pc.n_tok) {
+            uint b = pc.q_off + (tok * pc.n_heads + kvh * group + r % group) * HD + 2u * (i % HW);
+            v = vec2(q[b], q[b + 1u]) * scale;
+        }
+        st[i] = packHalf2x16(v);
+    }
+    if (tid < MD) iota[tid] = float(tid);
+    barrier();
+    uint r0 = gl_SubgroupID * MD;
+    MA qm[NQ];
+    MC acc[NQ];
+    for (uint d = 0u; d < NQ; d++) {
+        coopMatLoad(qm[d], st, r0 * HW + d * MD / 2u, HW, gl_CooperativeMatrixLayoutRowMajor);
+        acc[d] = MC(0.0);
+    }
+    // Stride 0 repeats one vector: the row and the column of every element this lane holds.
+    MC ri, ci;
+    coopMatLoad(ri, iota, 0u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(ci, iota, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    // Softmax: LPR lanes per query row.
+    uint sub = gl_SubgroupInvocationID % LPR;
+    uint row = r0 + gl_SubgroupInvocationID / LPR;
+    uint tok_r = q0 + row / group;
+    bool valid = row < rows && tok_r < pc.n_tok;
+    uint qpos = pc.pos0 + tok_r;
+    float m = -1e30, l = 0.0;
+
+    uint max_qpos = pc.pos0 + min(q0 + bq, pc.n_tok) - 1u;
+    uint max_kv = max(max_qpos, pc.vis_end > 0u ? pc.vis_end - 1u : 0u);
+    uint rowkv = pc.n_kv_heads * HKV;
+    uvec2 pk[LPT];
+    uvec2 pv[LPT];
+    #define LOAD_KV(T0) for (uint u = 0u; u < LPT; u++) { \
+        uint i_ = tid + NT * u, t_ = (T0) + i_ / DW; \
+        pk[u] = uvec2(0u); pv[u] = uvec2(0u); \
+        if (t_ <= max_kv) { \
+            uint b_ = pc.layer_kv_off + pt[pc.pt_off + (t_ >> 4)] * 32u * rowkv + (t_ & 15u) * rowkv + kvh * HKV; \
+            pk[u] = dec8(b_, i_ % DW); \
+            pv[u] = dec8(b_ + 16u * rowkv, i_ % DW); \
+        } }
+    LOAD_KV(0u)
+    for (uint t0 = 0u; t0 <= max_kv; t0 += BK) {
+        for (uint u = 0u; u < LPT; u++) {
+            uint i = 2u * (tid + NT * u);
+            st[i] = pk[u].x; st[i + 1u] = pk[u].y;
+            st[VS + i] = pv[u].x; st[VS + i + 1u] = pv[u].y;
+        }
+        barrier();
+        // The next tile loads while this one is computed.
+        if (t0 + BK <= max_kv) LOAD_KV(t0 + BK)
+
+        for (uint b = 0u; b < NB; b++) {
+            MC s = MC(0.0);
+            for (uint d = 0u; d < NQ; d++) {
+                MB km;   // K^T: dims down, keys across
+                coopMatLoad(km, st, b * MD * HW + d * MD / 2u, HW, gl_CooperativeMatrixLayoutColumnMajor);
+                s = coopMatMulAdd(qm[d], km, s);
+            }
+            coopMatStore(s, ss, r0 * BK + b * MD, BK, gl_CooperativeMatrixLayoutRowMajor);
+        }
+        barrier();
+
+        float s[KPL];
+        float tm = -1e30;
+        for (uint j = 0u; j < KPL; j++) {
+            uint k = sub * KPL + j, t = t0 + k;
+            float x = ss[row * BK + k];
+            if (pc.softcap > 0.0) x = pc.softcap * tanh(x / pc.softcap);
+            s[j] = valid && (t <= qpos || t < pc.vis_end) ? x : -3.0e38;
+            tm = max(tm, s[j]);
+        }
+        float mn = max(m, subgroupClusteredMax(tm, LPR));
+        float al = exp(m - mn);
+        float sum = 0.0;
+        for (uint j = 0u; j < KPL; j++) {
+            s[j] = s[j] > -1.0e38 ? exp(s[j] - mn) : 0.0;
+            sum += s[j];
+        }
+        for (uint j = 0u; j < KPL; j += 2u) ps[(row * BK + sub * KPL + j) / 2u] = packHalf2x16(vec2(s[j], s[j + 1u]));
+        l = l * al + subgroupClusteredAdd(sum, LPR);
+        m = mn;
+        if (sub == 0u) rowv[row] = al;
+        barrier();
+
+        MC am;
+        coopMatLoad(am, rowv, r0, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+        MA pm[NB];
+        for (uint b = 0u; b < NB; b++)
+            coopMatLoad(pm[b], ps, (r0 * BK + b * MD) / 2u, BK / 2u, gl_CooperativeMatrixLayoutRowMajor);
+        for (uint d = 0u; d < NQ; d++) {
+            for (int i = 0; i < am.length(); i++) acc[d][i] *= am[i];
+            for (uint b = 0u; b < NB; b++) {
+                MB vm;   // keys down, dims across
+                coopMatLoad(vm, st, VS + b * MD * HW + d * MD / 2u, HW, gl_CooperativeMatrixLayoutRowMajor);
+                acc[d] = coopMatMulAdd(pm[b], vm, acc[d]);
+            }
+        }
+        barrier();
+    }
+
+    if (sub == 0u) rowv[row] = valid ? 1.0 / l : 0.0;
+    barrier();
+    for (int i = 0; i < ri.length(); i++) {
+        uint r = r0 + uint(ri[i]), tok = q0 + r / group;
+        if (r >= rows || tok >= pc.n_tok) continue;
+        uint ob = pc.out_off + (tok * pc.n_heads + kvh * group + r % group) * HD + uint(ci[i]);
+        for (uint d = 0u; d < NQ; d++) o[ob + d * MD] = acc[d][i] * rowv[r];
+    }
+}

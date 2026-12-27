@@ -1,0 +1,17 @@
+[package]
+name = "ocak-tok"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ocak-gguf.workspace = true
+rustc-hash.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+unicode-general-category = "1.1"
+unicode-normalization = "0.1"
+minijinja = { version = "2", features = ["json", "loop_controls", "builtins", "multi_template", "serde", "fuel"] }
+minijinja-contrib = { version = "2", features = ["pycompat"] }
+serde_json = { workspace = true, features = ["preserve_order"] }

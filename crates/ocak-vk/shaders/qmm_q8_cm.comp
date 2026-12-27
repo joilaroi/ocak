@@ -1,0 +1,267 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_integer_dot_product : require
+#extension GL_GOOGLE_include_directive : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+// qmm_q8.comp with VK_KHR_cooperative_matrix: same bindings, push constants, loaders and result, but the inner product runs
+// on the matrix units. Only used when `coopmat::pick` allows it (RDNA4 with RADV, opt-in by OCAK_QMM_COOPMAT).
+// int8 x int8 -> int32 matrices; scales and mins are applied outside, in the same order as in qmm_q8.comp.
+#define MD 16u                  // matrix size (M = N = K)
+#define SGS 32u                 // subgroup size the pipeline is pinned to; full subgroups, each owns NB matrix blocks
+#define NK (32u / MD)           // matrices per K block of 32
+#if defined(Q6_K) || defined(Q3_K) || defined(IQ2_XS) || defined(IQ2_S) || defined(IQ1_M) || defined(NVFP4)
+#define SCALE16
+#endif
+// Formats with a per-block min (weights d * q - m); the others skip the min fix-up.
+#if defined(Q4_K) || defined(Q5_K) || defined(Q2_K) || defined(Q5_1)
+#define HAS_MIN
+#endif
+// Q2_K: one weight scale per 32 (sub-scales folded into the integers) but a min per 16.
+#if defined(Q2_K)
+#define MIN16
+#endif
+#define BM 64u
+#ifdef GROUPED
+#define BN 64u
+#else
+#define BN 256u
+#endif
+#define WPT (BN / 32u)          // activation words loaded per thread per K block
+#define TPC (8u / WPT)          // loader threads per activation column
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
+layout(set = 0, binding = 1) readonly buffer XQ { uint xq[]; };
+layout(set = 0, binding = 2) readonly buffer XS { vec4 xsc[]; };
+layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 4) readonly buffer T { uint tbl[]; };
+#ifdef GROUPED
+layout(set = 0, binding = 5) readonly buffer L { uint glist[]; };
+layout(push_constant) uniform PC {
+    uint w_off; uint q_off4; uint s_off; uint y_off; uint k; uint m; uint row_bytes;
+    uint x_div; uint slice_bytes; uint n_groups; uint count; uint use_list; uint cap;
+} pc;
+#else
+layout(push_constant) uniform PC { uint w_off; uint q_off4; uint s_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; uint kbchunk; uint split_stride; } pc;
+#endif
+
+#define CMF coopmat<float, gl_ScopeSubgroup, MD, MD, gl_MatrixUseAccumulator>
+#define CMI coopmat<int, gl_ScopeSubgroup, MD, MD, gl_MatrixUseAccumulator>
+#define EPW 4u                  // matrix elements per word
+#define WPR (32u / EPW)         // words per row / column of a K block
+shared uint wm8[WPR * BM];      // [row][k word]
+shared uint xm8[WPR * BN];      // [column][k word]
+shared float xsd[BN];           // activation scale per column
+#ifdef SCALE16
+shared float wsd[2u * BM];      // weight scale per row, for the two 16-column halves
+#else
+shared float wsd[BM];           // weight scale per row
+#endif
+#ifdef HAS_MIN
+#ifdef MIN16
+shared float wsm[2u * BM];      // weight min per row and half
+shared float xsm[2u * BN];      // activation scale * sum per column and half
+#else
+shared float wsm[BM];           // weight min per row
+shared float xsm[BN];           // activation scale * sum per column
+#endif
+#endif
+shared int iota[MD];
+
+#include "dequant_i8.glsl"
+#if defined(HAS_DQI32) && !defined(GROUPED)
+#define ROW_LOADER              // one thread loads a whole row of 32 weights
+#endif
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * BM;
+#ifdef GROUPED
+    uint grp = gl_WorkGroupID.y;
+    uint tok0 = gl_WorkGroupID.z * BN;
+    uint ncols = (pc.use_list != 0u) ? glist[grp] : pc.count;
+    if (tok0 >= ncols) return;
+    uint wbase = pc.w_off + grp * pc.slice_bytes;
+#else
+    uint tok0 = gl_WorkGroupID.y * BN;
+    uint ncols = pc.batch;
+    uint wbase = pc.w_off;
+#endif
+
+    // Weight loader: row lid / 4, 8 columns (2 words) per thread.
+    uint ld_row = lid >> 2;
+    uint ld_part = lid & 3u;
+    uint rb = wbase + min(row0 + ld_row, pc.m - 1u) * pc.row_bytes;
+    // Activation loader: column lid / TPC, WPT words per thread.
+    uint x_col = lid / TPC;
+    uint x_part = lid % TPC;
+    uint col = min(tok0 + x_col, ncols - 1u);
+    uint kblocks = pc.k >> 5;
+#ifdef GROUPED
+    uint xentry = (pc.use_list != 0u) ? glist[pc.n_groups + grp * pc.cap + col] : col * pc.n_groups + grp;
+    uint xblk0 = (xentry / pc.x_div) * kblocks;
+    uint kb_beg = 0u, kb_end = kblocks, ybase = pc.y_off;
+#else
+    uint xblk0 = col * kblocks;
+    uint kb_beg = gl_WorkGroupID.z * pc.kbchunk;
+    uint kb_end = min(kblocks, kb_beg + pc.kbchunk);
+    uint ybase = pc.y_off + gl_WorkGroupID.z * pc.split_stride;
+#endif
+
+    // This subgroup's blocks: NB neighbours in block row rblk, from block column cblk0.
+    const uint NB = (BM / MD) * (BN / MD) * SGS / 256u;
+    const uint BC = BN / MD;
+    uint rblk = (gl_SubgroupID * NB) / BC, cblk0 = (gl_SubgroupID * NB) % BC;
+    CMF acc[NB];
+    for (uint j = 0u; j < NB; j++) acc[j] = CMF(0.0);
+    if (lid < MD) iota[lid] = int(lid);
+    bool live = tok0 + cblk0 * MD < ncols;
+
+    // Register prefetch: the next K block is loaded from global memory while the current one is computed.
+#ifdef ROW_LOADER
+    uint pq32[8];
+    vec4 pdm32;
+    if (lid < BM) dqi32(wbase + min(row0 + lid, pc.m - 1u) * pc.row_bytes, kb_beg, pq32, pdm32);
+#else
+    uint pq0, pq1;
+    float pd, pm;
+    dqi8(rb, (kb_beg << 5) + ld_part * 8u, pq0, pq1, pd, pm);
+#endif
+    uint pxv[WPT];
+    for (uint c = 0u; c < WPT; c++) pxv[c] = xq[pc.q_off4 * 4u + (xblk0 + kb_beg) * 8u + x_part * WPT + c];
+    vec4 pxs = xsc[pc.s_off + xblk0 + kb_beg];
+
+    for (uint kb = kb_beg; kb < kb_end; kb++) {
+#ifdef ROW_LOADER
+        if (lid < BM) {
+            for (uint c = 0u; c < 8u; c++) wm8[lid * 8u + c] = pq32[c];
+            wsd[lid] = pdm32.x;
+#ifdef SCALE16
+            wsd[BM + lid] = pdm32.y;
+#endif
+#ifdef HAS_MIN
+            wsm[lid] = pdm32.z;
+#ifdef MIN16
+            wsm[BM + lid] = pdm32.w;
+#endif
+#endif
+        }
+#else
+        wm8[ld_row * 8u + ld_part * 2u] = pq0;
+        wm8[ld_row * 8u + ld_part * 2u + 1u] = pq1;
+#ifdef SCALE16
+        if ((ld_part & 1u) == 0u) wsd[(ld_part >> 1) * BM + ld_row] = pd;
+#else
+        if (ld_part == 0u) wsd[ld_row] = pd;
+#endif
+#ifdef MIN16
+        if ((ld_part & 1u) == 0u) wsm[(ld_part >> 1) * BM + ld_row] = pm;
+#elif defined(HAS_MIN)
+        if (ld_part == 0u) wsm[ld_row] = pm;
+#endif
+#endif
+        for (uint c = 0u; c < WPT; c++) xm8[x_col * 8u + x_part * WPT + c] = pxv[c];
+        if (x_part == 0u) {
+            xsd[x_col] = pxs.x;
+#ifdef MIN16
+            xsm[x_col] = pxs.y;
+            xsm[BN + x_col] = pxs.z;
+#elif defined(HAS_MIN)
+            xsm[x_col] = pxs.y + pxs.z;
+#endif
+        }
+        barrier();
+        if (kb + 1u < kb_end) {
+#ifdef ROW_LOADER
+            if (lid < BM) dqi32(wbase + min(row0 + lid, pc.m - 1u) * pc.row_bytes, kb + 1u, pq32, pdm32);
+#else
+            dqi8(rb, ((kb + 1u) << 5) + ld_part * 8u, pq0, pq1, pd, pm);
+#endif
+            for (uint c = 0u; c < WPT; c++) pxv[c] = xq[pc.q_off4 * 4u + (xblk0 + kb + 1u) * 8u + x_part * WPT + c];
+            pxs = xsc[pc.s_off + xblk0 + kb + 1u];
+        }
+        // Subgroups whose columns are all past the tile's last entry only load and hit the barriers.
+        if (live) {
+            coopmat<int8_t, gl_ScopeSubgroup, MD, MD, gl_MatrixUseA> am[NK];
+            for (uint q = 0u; q < NK; q++)
+                coopMatLoad(am[q], wm8, rblk * MD * WPR + q * (MD / EPW), WPR, gl_CooperativeMatrixLayoutRowMajor);
+            // Stride 0 repeats one vector of scales over the whole matrix.
+            CMF sw; coopMatLoad(sw, wsd, rblk * MD, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef SCALE16
+            CMF sw1; coopMatLoad(sw1, wsd, BM + rblk * MD, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+#ifdef HAS_MIN
+            CMF mw; coopMatLoad(mw, wsm, rblk * MD, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+#ifdef MIN16
+            CMF mw1; coopMatLoad(mw1, wsm, BM + rblk * MD, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+#endif
+#endif
+            for (uint j = 0u; j < NB; j++) {
+                uint cb = (cblk0 + j) * MD;
+                coopmat<int8_t, gl_ScopeSubgroup, MD, MD, gl_MatrixUseB> bm[NK];
+                for (uint q = 0u; q < NK; q++)
+                    coopMatLoad(bm[q], xm8, cb * WPR + q * (MD / EPW), WPR, gl_CooperativeMatrixLayoutColumnMajor);
+                CMF sx; coopMatLoad(sx, xsd, cb, 0u, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef SCALE16
+                CMI i0 = CMI(0), i1 = CMI(0);
+                for (uint q = 0u; q < NK / 2u; q++) {
+                    i0 = coopMatMulAdd(am[q], bm[q], i0);
+                    i1 = coopMatMulAdd(am[q + NK / 2u], bm[q + NK / 2u], i1);
+                }
+                CMF f0 = CMF(i0), f1 = CMF(i1);
+                for (int i = 0; i < sx.length(); i++) {
+                    acc[j][i] += f0[i] * (sw[i] * sx[i]);
+                    acc[j][i] += f1[i] * (sw1[i] * sx[i]);
+                }
+#else
+                CMI i0 = CMI(0);
+                for (uint q = 0u; q < NK; q++) i0 = coopMatMulAdd(am[q], bm[q], i0);
+                CMF f = CMF(i0);
+#ifdef HAS_MIN
+                CMF mx; coopMatLoad(mx, xsm, cb, 0u, gl_CooperativeMatrixLayoutRowMajor);
+#ifdef MIN16
+                CMF mx1; coopMatLoad(mx1, xsm, BN + cb, 0u, gl_CooperativeMatrixLayoutRowMajor);
+                for (int i = 0; i < sx.length(); i++) acc[j][i] += f[i] * (sw[i] * sx[i]) - (mw[i] * mx[i] + mw1[i] * mx1[i]);
+#else
+                for (int i = 0; i < sx.length(); i++) acc[j][i] += f[i] * (sw[i] * sx[i]) - mw[i] * mx[i];
+#endif
+#else
+                for (int i = 0; i < sx.length(); i++) acc[j][i] += f[i] * (sw[i] * sx[i]);
+#endif
+#endif
+            }
+        }
+        barrier();
+    }
+
+    // Full blocks are stored whole where Vulkan allows it (offset and stride multiples of 16 bytes). Otherwise, at the tile's
+    // edge, and for grouped columns (not contiguous in Y), every lane stores its own elements: iota loaded with stride 0
+    // tells their row and column, whatever element order the driver uses.
+    CMI ri, ci;
+    coopMatLoad(ri, iota, 0u, 0u, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatLoad(ci, iota, 0u, 0u, gl_CooperativeMatrixLayoutRowMajor);
+    uint r0 = row0 + rblk * MD;
+    for (uint j = 0u; j < NB; j++) {
+        uint c0 = tok0 + (cblk0 + j) * MD;
+#ifndef GROUPED
+        if (((ybase | pc.m) & 3u) == 0u && r0 + MD <= pc.m && c0 + MD <= ncols) {
+            coopMatStore(acc[j], y, ybase + c0 * pc.m + r0, pc.m, gl_CooperativeMatrixLayoutColumnMajor);
+            continue;
+        }
+#endif
+        for (int i = 0; i < ri.length(); i++) {
+            uint row = r0 + uint(ri[i]), c = c0 + uint(ci[i]);
+            if (row < pc.m && c < ncols) {
+#ifdef GROUPED
+                uint yentry = (pc.use_list != 0u) ? glist[pc.n_groups + grp * pc.cap + c] : c * pc.n_groups + grp;
+#else
+                uint yentry = c;
+#endif
+                y[ybase + yentry * pc.m + row] = acc[j][i];
+            }
+        }
+    }
+}

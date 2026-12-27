@@ -1,0 +1,18 @@
+#version 460
+// vec4 form of hc_combine.comp: res[t][s][d] += block[t][d] * 2 * sigmoid(inject[t][s]).
+// One thread per float4; the sigmoid factor is computed once per 4 elements. Elementwise identical.
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer R { vec4 res[]; };
+layout(set = 0, binding = 1) readonly buffer B { vec4 blk[]; };
+layout(set = 0, binding = 2) readonly buffer INJ { float inj[]; };
+layout(push_constant) uniform PC { uint n; uint hc; } pc;
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint t = gl_GlobalInvocationID.y;
+    uint nv = pc.n >> 2u;
+    if (i >= nv * pc.hc) return;
+    uint s = i / nv;
+    uint d4 = i - s * nv;
+    float f = 2.0 / (1.0 + exp(-inj[t * pc.hc + s]));
+    res[t * pc.hc * nv + i] += blk[t * nv + d4] * vec4(f);
+}

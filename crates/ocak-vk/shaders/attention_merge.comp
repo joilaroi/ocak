@@ -1,0 +1,79 @@
+#version 460
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_basic : require
+// Split-K ("flash-decoding") pass 2: merge n_splits partial softmax states per head.
+// Grid = (n_heads, ceil(head_dim / 128)). Scratch layout per (head, split):
+// [m, l, acc[head_dim]] (acc unnormalized; l == 0 marks an empty split).
+// Per-split weights exp(m_s - M) are computed once into shared memory, then each thread
+// reduces one output dimension across splits.
+#define MAX_SPLITS 1024u
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) readonly buffer S { float scratch[]; };
+layout(set = 0, binding = 1) writeonly buffer O { float o[]; };
+layout(set = 0, binding = 2) readonly buffer Sinks { float sinks[]; };
+layout(push_constant) uniform PC {
+    uint scratch_off;
+    uint out_off;
+    uint head_dim;
+    uint n_splits;
+    uint has_sinks;
+} pc;
+
+shared float sw[MAX_SPLITS];
+shared float sred[4];
+
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint stride = pc.head_dim + 2u;
+    uint hbase = pc.scratch_off + h * pc.n_splits * stride;
+    uint nsg = min(gl_NumSubgroups, 4u);
+
+    // Global max over non-empty splits (subgroup reduce, then across the <= 4 subgroups).
+    float lm = -3.402823466e38;
+    for (uint s = tid; s < pc.n_splits; s += 128u) {
+        uint b = hbase + s * stride;
+        if (scratch[b + 1u] > 0.0) lm = max(lm, scratch[b]);
+    }
+    lm = subgroupMax(lm);
+    if (subgroupElect() && gl_SubgroupID < 4u) sred[gl_SubgroupID] = lm;
+    barrier();
+    float gm = sred[0];
+    for (uint k = 1u; k < nsg; k++) gm = max(gm, sred[k]);
+    float sk = (pc.has_sinks != 0u) ? sinks[h] : -3.402823466e38;
+    gm = max(gm, sk);
+    barrier();
+
+    // Per-split weights and total normalizer.
+    float ll = 0.0;
+    for (uint s = tid; s < pc.n_splits; s += 128u) {
+        uint b = hbase + s * stride;
+        float ls = scratch[b + 1u];
+        float w = (ls > 0.0) ? exp(scratch[b] - gm) : 0.0;
+        sw[s] = w;
+        ll += ls * w;
+    }
+    ll = subgroupAdd(ll);
+    if (subgroupElect() && gl_SubgroupID < 4u) sred[gl_SubgroupID] = ll;
+    barrier();
+    float L = 0.0;
+    for (uint k = 0u; k < nsg; k++) L += sred[k];
+    if (pc.has_sinks != 0u) L += exp(sk - gm);
+    float inv_L = 1.0 / L;
+
+    uint d = gl_WorkGroupID.y * 128u + tid;
+    if (d < pc.head_dim) {
+        // Four independent accumulators keep several split loads in flight.
+        vec4 acc = vec4(0.0);
+        uint s = 0u;
+        uint base = hbase + 2u + d;
+        for (; s + 4u <= pc.n_splits; s += 4u) {
+            acc.x += scratch[base + s * stride] * sw[s];
+            acc.y += scratch[base + (s + 1u) * stride] * sw[s + 1u];
+            acc.z += scratch[base + (s + 2u) * stride] * sw[s + 2u];
+            acc.w += scratch[base + (s + 3u) * stride] * sw[s + 3u];
+        }
+        for (; s < pc.n_splits; s++) acc.x += scratch[base + s * stride] * sw[s];
+        o[pc.out_off + h * pc.head_dim + d] = ((acc.x + acc.y) + (acc.z + acc.w)) * inv_L;
+    }
+}

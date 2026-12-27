@@ -1,0 +1,2651 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<meta name="color-scheme" content="dark light"/>
+<title>Ocak</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='1' x2='0' y2='0'%3E%3Cstop offset='0' stop-color='%23ff5f2e'/%3E%3Cstop offset='1' stop-color='%23ffc04d'/%3E%3C/linearGradient%3E%3C/defs%3E%3Cpath fill='url(%23g)' d='M16 2c1 5 7 8 7 15a7 7 0 0 1-14 0c0-3 1.5-5 3-6.5.3 2.2 1.4 3.5 2.8 4C13 10 14.5 6 16 2z'/%3E%3C/svg%3E"/>
+<style>
+  :root {
+    --bg:#0f0e0d; --panel:#151311; --card:#1b1815; --elev:#211d19; --hover:#26211c;
+    --border:#2b2621; --border2:#3a332c; --fg:#f2ede7; --mut:#a59c92; --faint:#766d64;
+    --acc:#ff8a3d; --acc2:#ffbf4d; --acc-ink:#1c0f04; --acc-soft:rgba(255,138,61,.13);
+    --grad:linear-gradient(135deg,#ff5f2e 0%,#ff8a3d 45%,#ffbf4d 100%);
+    --user:#2a2019; --code:#110f0d; --ok:#4ade80; --warn:#fbbf24; --err:#f87171;
+    --shadow:0 10px 30px rgba(0,0,0,.35), 0 2px 6px rgba(0,0,0,.25);
+    --mono:ui-monospace,"JetBrains Mono","SF Mono",SFMono-Regular,Menlo,Consolas,monospace;
+    --sans:"Inter",system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",sans-serif;
+    --r:12px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg:#faf8f5; --panel:#f4f0ea; --card:#ffffff; --elev:#ffffff; --hover:#efe9e1;
+      --border:#e7e0d6; --border2:#d8cfc3; --fg:#1f1a15; --mut:#6e655b; --faint:#9a9086;
+      --acc:#e8590c; --acc2:#f59f00; --acc-ink:#ffffff; --acc-soft:rgba(232,89,12,.09);
+      --grad:linear-gradient(135deg,#e8490c 0%,#f2700f 45%,#f5a300 100%);
+      --user:#fbeadf; --code:#f7f3ee; --ok:#16a34a; --warn:#d97706; --err:#dc2626;
+      --shadow:0 10px 30px rgba(60,40,20,.10), 0 2px 6px rgba(60,40,20,.06); }
+  }
+  * { box-sizing:border-box; }
+  html, body { height:100%; }
+  body { margin:0; font-family:var(--sans); font-size:14px; background:var(--bg); color:var(--fg); display:flex; flex-direction:column; -webkit-font-smoothing:antialiased; }
+  ::selection { background:var(--acc-soft); }
+  * { scrollbar-width:thin; scrollbar-color:var(--border2) transparent; }
+  svg { display:block; flex:none; }
+
+  button { background:var(--card); color:var(--fg); border:1px solid var(--border); padding:7px 12px; border-radius:9px; cursor:pointer; font:inherit; font-size:13px; transition:border-color .15s, color .15s, background .15s, transform .1s; }
+  button:hover:not(:disabled) { border-color:var(--border2); background:var(--hover); }
+  button:active:not(:disabled) { transform:translateY(1px); }
+  button:disabled { opacity:.45; cursor:default; }
+  button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible, summary:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }
+  .icon-btn { display:inline-flex; align-items:center; justify-content:center; gap:5px; width:34px; height:34px; padding:0; border-radius:9px; background:transparent; border-color:transparent; color:var(--mut); }
+  .icon-btn:hover:not(:disabled) { color:var(--fg); background:var(--hover); border-color:transparent; }
+  .icon-btn.sm { width:28px; height:28px; border-radius:7px; }
+  textarea, input, select { background:var(--bg); color:var(--fg); border:1px solid var(--border); border-radius:9px; padding:8px 10px; font:inherit; font-size:13px; width:100%; transition:border-color .15s; }
+  textarea:focus, input:focus, select:focus { outline:none; border-color:var(--acc); }
+  select { appearance:none; padding-right:30px; background-image:linear-gradient(45deg,transparent 50%,var(--mut) 50%),linear-gradient(135deg,var(--mut) 50%,transparent 50%); background-position:calc(100% - 15px) 52%,calc(100% - 10px) 52%; background-size:5px 5px; background-repeat:no-repeat; cursor:pointer; }
+  input[type=range] { padding:0; border:0; background:transparent; accent-color:var(--acc); }
+  .field-label { font-size:11px; font-weight:600; color:var(--faint); text-transform:uppercase; letter-spacing:.07em; display:block; margin:14px 0 6px; }
+
+  /* ---- header ---- */
+  header { display:flex; align-items:center; gap:16px; height:56px; padding:0 16px; border-bottom:1px solid var(--border); background:var(--panel); flex:none; }
+  .brand { display:flex; align-items:center; gap:9px; font-weight:700; font-size:16px; letter-spacing:.01em; }
+  .brand svg { filter:drop-shadow(0 0 8px rgba(255,120,50,.35)); }
+  .tabs { display:flex; gap:2px; padding:3px; background:var(--bg); border:1px solid var(--border); border-radius:10px; }
+  .tabs button { border:0; background:transparent; color:var(--mut); padding:5px 13px; border-radius:7px; font-weight:500; display:inline-flex; align-items:center; gap:6px; }
+  .tabs button:hover:not(:disabled) { background:transparent; color:var(--fg); }
+  .tabs button.on { color:var(--fg); background:var(--card); box-shadow:0 1px 3px rgba(0,0,0,.18); }
+  header .right { margin-left:auto; display:flex; gap:10px; align-items:center; font-size:12px; color:var(--mut); }
+  .gpu-pill { display:flex; align-items:center; gap:8px; padding:5px 11px; border:1px solid var(--border); border-radius:99px; background:var(--card); font-family:var(--mono); font-size:11.5px; white-space:nowrap; }
+  .gpu-pill:empty { display:none; }
+  .gpu-pill .dot { width:7px; height:7px; border-radius:50%; background:var(--ok); box-shadow:0 0 0 3px rgba(74,222,128,.15); }
+  .gpu-pill .mini { width:42px; height:5px; border-radius:3px; background:var(--border); overflow:hidden; }
+  .gpu-pill .mini i { display:block; height:100%; background:var(--grad); }
+  .model-wrap { position:relative; }
+  .model-btn { display:flex; align-items:center; gap:7px; max-width:300px; padding:6px 10px 6px 12px; border-radius:10px; background:transparent; border-color:transparent; font-weight:600; font-size:13.5px; }
+  .model-btn:hover:not(:disabled), .model-btn[aria-expanded=true] { background:var(--hover); border-color:var(--border); }
+  .model-btn .nm { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-family:var(--mono); font-size:12.5px; }
+  .model-btn .dot, .mi .dot { width:7px; height:7px; border-radius:50%; background:var(--faint); flex:none; }
+  .dot.active_gpu { background:var(--ok); box-shadow:0 0 0 3px rgba(74,222,128,.15); }
+  .dot.warm_sleep { background:var(--warn); }
+  .menu { position:absolute; top:calc(100% + 6px); left:0; z-index:20; width:360px; max-height:min(70vh,520px); overflow-y:auto; background:var(--elev); border:1px solid var(--border2); border-radius:14px; box-shadow:var(--shadow); padding:6px; animation:pop .14s ease-out; }
+  .menu[hidden] { display:none; }
+  @keyframes pop { from { opacity:0; transform:translateY(-4px) scale(.98); } to { opacity:1; transform:none; } }
+  .menu .mh { font-size:11px; font-weight:600; color:var(--faint); text-transform:uppercase; letter-spacing:.07em; padding:8px 10px 6px; }
+  .mi { display:grid; grid-template-columns:12px 1fr auto; column-gap:10px; row-gap:5px; align-items:center; width:100%; text-align:left; padding:9px 10px; border:0; border-radius:10px; background:transparent; }
+  .mi:hover:not(:disabled), .mi:focus-visible { background:var(--hover); outline:none; }
+  .mi.on { background:var(--acc-soft); }
+  .mi .nm { font-family:var(--mono); font-size:12.5px; font-weight:600; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--fg); }
+  .mi .sz { font-size:11.5px; color:var(--faint); font-family:var(--mono); display:flex; align-items:center; gap:6px; }
+  .mi .sz svg { color:var(--acc); }
+  .mi .caps { grid-column:2 / span 2; display:flex; flex-wrap:wrap; gap:5px; align-items:center; }
+  .cap { font-size:10.5px; font-weight:600; padding:2px 7px; border-radius:99px; background:var(--card); border:1px solid var(--border); color:var(--mut); }
+  .cap.image { color:#60a5fa; border-color:rgba(96,165,250,.35); }
+  .cap.audio { color:var(--acc); border-color:rgba(255,138,61,.35); }
+  .mi .st { font-size:11px; color:var(--faint); margin-left:2px; }
+  .menu .mf { border-top:1px solid var(--border); margin-top:6px; padding:6px 4px 2px; display:flex; justify-content:space-between; align-items:center; gap:8px; font-size:11.5px; color:var(--faint); }
+  .menu .mf button { padding:4px 9px; font-size:12px; white-space:nowrap; flex:none; }
+  .menu .none { padding:14px 10px; color:var(--faint); font-size:13px; }
+  .msearch { position:sticky; top:-6px; z-index:1; background:var(--elev); padding:4px 4px 6px; margin:-6px -6px 0; }
+  .msearch input { padding:7px 10px; font-size:13px; background:var(--bg); }
+  .menu .mg { font-size:11px; font-weight:600; color:var(--faint); padding:10px 10px 4px; letter-spacing:.03em; }
+  .menu .mf .btns { display:flex; gap:6px; }
+
+  /* ---- settings drawer ---- */
+  .drawer { position:fixed; top:0; right:0; bottom:0; width:380px; max-width:100vw; z-index:30; background:var(--panel); border-left:1px solid var(--border); box-shadow:var(--shadow); display:flex; flex-direction:column; transform:translateX(105%); transition:transform .22s ease; }
+  .drawer.open { transform:none; }
+  #drawerScrim { display:none; }
+  .drawer.open + #drawerScrim { display:block; position:fixed; inset:0; z-index:29; background:rgba(0,0,0,.35); }
+  .drawer .dh { display:flex; align-items:center; justify-content:space-between; height:56px; padding:0 10px 0 18px; border-bottom:1px solid var(--border); font-weight:650; font-size:15px; flex:none; }
+  .drawer .db { flex:1; overflow-y:auto; padding:6px 18px 24px; }
+  .drawer section { padding:14px 0 18px; border-bottom:1px solid var(--border); }
+  .drawer section:last-child { border-bottom:0; }
+  .drawer h3 { margin:0 0 4px; font-size:13px; font-weight:650; display:flex; align-items:baseline; gap:8px; }
+  .drawer h3 .for { font-family:var(--mono); font-weight:500; font-size:11.5px; color:var(--acc); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .drawer .note2 { font-size:12px; color:var(--faint); margin:2px 0 6px; line-height:1.45; }
+  .fields { display:grid; grid-template-columns:1fr 1fr; gap:4px 12px; }
+  .fld .field-label { margin:12px 0 5px; display:flex; justify-content:space-between; }
+  .fld .field-label .set { color:var(--acc); text-transform:none; letter-spacing:0; font-weight:600; }
+  .fld input::placeholder { color:var(--faint); }
+  .fld .hint3 { font-size:11px; color:var(--faint); margin-top:4px; line-height:1.35; }
+  .drawer .actions { display:flex; justify-content:flex-end; margin-top:14px; }
+  #menuBtn { display:none; }
+
+  main { flex:1; min-height:0; display:flex; }
+  .view { flex:1; min-height:0; display:none; }
+  .view.on { display:flex; }
+
+  /* ---- sidebar ---- */
+  #sidebar { width:280px; flex:none; border-right:1px solid var(--border); background:var(--panel); display:flex; flex-direction:column; min-height:0; }
+  .side-top { padding:14px 12px 8px; display:flex; flex-direction:column; gap:8px; }
+  .side-search { padding:7px 10px; font-size:12.5px; }
+  .btn-new { width:100%; display:flex; align-items:center; justify-content:center; gap:7px; padding:9px 12px; border:0; border-radius:10px; background:var(--grad); color:#1c0f04; font-weight:650; box-shadow:0 4px 14px rgba(255,110,50,.22); }
+  .btn-new:hover:not(:disabled) { background:var(--grad); filter:brightness(1.06); }
+  #chatList { flex:1; overflow-y:auto; padding:4px 8px 10px; min-height:60px; }
+  .group { font-size:11px; font-weight:600; color:var(--faint); padding:14px 10px 6px; letter-spacing:.03em; }
+  .chatItem { display:flex; align-items:center; gap:4px; padding:8px 6px 8px 10px; border-radius:9px; cursor:pointer; font-size:13.5px; color:var(--mut); position:relative; }
+  .chatItem:hover { background:var(--hover); color:var(--fg); }
+  .chatItem.on { background:var(--card); color:var(--fg); box-shadow:inset 0 0 0 1px var(--border); }
+  .chatItem.on::before { content:""; position:absolute; left:0; top:9px; bottom:9px; width:3px; border-radius:3px; background:var(--grad); }
+  .chatItem .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .chatItem .rename-in { flex:1; min-width:0; padding:3px 6px; font-size:13px; border-radius:6px; }
+  .chatItem .acts-side { display:flex; align-items:center; gap:1px; flex:none; }
+  .chatItem .icon-btn { opacity:0; }
+  .chatItem:hover .icon-btn, .chatItem.on .icon-btn { opacity:1; }
+  .side-empty { color:var(--faint); font-size:13px; padding:16px 10px; line-height:1.5; }
+  .row { display:flex; gap:10px; }
+  .row > div { flex:1; min-width:0; }
+  .toggle { display:flex; align-items:center; justify-content:space-between; gap:10px; font-size:13px; margin-top:14px; color:var(--fg); cursor:pointer; }
+  .switch { appearance:none; width:34px; height:20px; padding:0; border-radius:99px; background:var(--border2); border:0; position:relative; cursor:pointer; flex:none; transition:background .2s; }
+  .switch::after { content:""; position:absolute; top:3px; left:3px; width:14px; height:14px; border-radius:50%; background:#fff; transition:transform .2s; box-shadow:0 1px 2px rgba(0,0,0,.3); }
+  .switch:checked { background:var(--acc); }
+  .switch:checked::after { transform:translateX(14px); }
+
+  /* ---- thread ---- */
+  #chatMain { flex:1; min-width:0; display:flex; flex-direction:column; position:relative; }
+  #messages { flex:1; overflow-y:auto; padding:28px 18px 12px; }
+  .thread { max-width:800px; margin:0 auto; display:flex; flex-direction:column; gap:26px; }
+  .msg { display:flex; flex-direction:column; gap:7px; }
+  .msg.appear { animation:rise .22s ease-out; }
+  @keyframes rise { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+  .msg.user { align-items:flex-end; }
+  .msg.assistant { display:grid; grid-template-columns:30px 1fr; column-gap:14px; row-gap:7px; }
+  .msg.assistant > * { grid-column:2; min-width:0; }
+  .msg.assistant > .avatar { grid-column:1; grid-row:1 / span 3; }
+  .avatar { width:30px; height:30px; border-radius:9px; display:flex; align-items:center; justify-content:center; background:var(--card); border:1px solid var(--border); }
+  .bubble { line-height:1.68; font-size:15px; overflow-wrap:anywhere; }
+  .msg.user .bubble { background:var(--user); padding:10px 15px; border-radius:18px 18px 5px 18px; max-width:82%; white-space:pre-wrap; }
+  .msg.error .bubble { color:var(--err); background:rgba(248,113,113,.07); border:1px solid rgba(248,113,113,.25); border-radius:10px; padding:10px 13px; font-size:14px; }
+  .bubble p { margin:0 0 .8em; }
+  .bubble > :last-child { margin-bottom:0; }
+  .bubble h1, .bubble h2, .bubble h3, .bubble h4 { margin:1.1em 0 .5em; line-height:1.3; font-weight:650; }
+  .bubble h1 { font-size:1.35em; } .bubble h2 { font-size:1.2em; } .bubble h3, .bubble h4 { font-size:1.05em; }
+  .bubble ul, .bubble ol { margin:0 0 .8em; padding-left:1.5em; }
+  .bubble li { margin:.2em 0; }
+  .bubble li::marker { color:var(--acc); }
+  .bubble strong { font-weight:650; }
+  .bubble hr { border:0; border-top:1px solid var(--border); margin:1.2em 0; }
+  .bubble blockquote { margin:0 0 .8em; padding:2px 0 2px 14px; border-left:3px solid var(--acc); color:var(--mut); }
+  .bubble code { font-family:var(--mono); font-size:.86em; background:var(--acc-soft); color:var(--fg); padding:2px 6px; border-radius:6px; }
+  .bubble a { color:var(--acc); text-underline-offset:2px; }
+  .math-display { margin:.85em 0; padding:6px 4px; overflow-x:auto; text-align:center; }
+  .math-display math { font-size:1.12em; }
+  .bubble math { font-family:"Cambria Math","STIX Two Math","Latin Modern Math","DejaVu Math TeX Gyre",serif; }
+  .tok-presets { display:flex; flex-wrap:wrap; gap:5px; margin-top:6px; }
+  .tok-presets button { padding:3px 8px; font-size:11.5px; font-family:var(--mono); }
+  .tok-presets button.on { border-color:var(--acc); color:var(--acc); background:var(--acc-soft); }
+  .ctx-meter { display:none; align-items:center; gap:7px; margin-left:6px; padding:3px 9px; border:1px solid var(--border); border-radius:99px; background:var(--card); font-family:var(--mono); font-size:11px; color:var(--mut); white-space:nowrap; }
+  .ctx-meter.on { display:inline-flex; }
+  .ctx-meter .cm-bar { width:44px; height:4px; border-radius:3px; background:var(--border); overflow:hidden; }
+  .ctx-meter .cm-bar i { display:block; height:100%; background:var(--grad); transition:width .25s; }
+  .ctx-meter.warn { border-color:rgba(251,191,36,.45); color:var(--warn); }
+  .ctx-meter.warn .cm-bar i { background:var(--warn); }
+  .ctx-meter.hot { border-color:rgba(248,113,113,.5); color:var(--err); }
+  .ctx-meter.hot .cm-bar i { background:var(--err); }
+  .md-table { margin:0 0 .9em; overflow-x:auto; border:1px solid var(--border); border-radius:var(--r); background:var(--card); }
+  .md-table table { width:100%; border-collapse:collapse; font-size:13.5px; }
+  .md-table th, .md-table td { padding:8px 12px; border-bottom:1px solid var(--border); white-space:normal; text-align:left; vertical-align:top; }
+  .md-table th { background:var(--panel); color:var(--fg); font-size:12.5px; text-transform:none; letter-spacing:0; font-weight:650; }
+  .md-table tr:last-child td { border-bottom:0; }
+  .msg.user .u-acts { display:flex; gap:2px; opacity:0; transition:opacity .15s; }
+  .msg.user:hover .u-acts, .msg.user:focus-within .u-acts { opacity:1; }
+  .edit-box { width:min(100%, 600px); display:flex; flex-direction:column; gap:8px; background:var(--card); border:1px solid var(--acc); border-radius:14px; padding:10px; }
+  .edit-box textarea { min-height:70px; max-height:260px; resize:vertical; font-size:14px; line-height:1.5; }
+  .edit-box .eb-acts { display:flex; justify-content:flex-end; gap:6px; }
+  .edit-box .eb-acts .primary { background:var(--grad); color:#1c0f04; border:0; font-weight:650; }
+  #toast { position:fixed; bottom:18px; right:18px; z-index:40; max-width:420px; padding:10px 14px; border-radius:10px; background:var(--elev); border:1px solid var(--border2); box-shadow:var(--shadow); color:var(--fg); font-size:13px; display:none; }
+  #toast.on { display:block; }
+  #toast.err { border-color:rgba(248,113,113,.5); color:var(--err); }
+  .codeblock { margin:0 0 .9em; border:1px solid var(--border); border-radius:var(--r); overflow:hidden; background:var(--code); }
+  .codeblock .bar { display:flex; justify-content:space-between; align-items:center; padding:5px 6px 5px 14px; font-size:11.5px; color:var(--mut); background:var(--card); border-bottom:1px solid var(--border); font-family:var(--mono); }
+  .codeblock .bar button { display:inline-flex; align-items:center; gap:5px; padding:4px 8px; font-size:11.5px; background:transparent; border-color:transparent; color:var(--mut); }
+  .codeblock .bar button:hover { color:var(--fg); background:var(--hover); }
+  .codeblock pre { margin:0; padding:14px 16px; overflow-x:auto; }
+  .codeblock pre code { background:none; padding:0; font-size:13px; line-height:1.6; }
+  details.think { border:1px solid var(--border); border-radius:var(--r); background:var(--card); font-size:13px; }
+  details.think summary { list-style:none; cursor:pointer; padding:8px 12px; color:var(--mut); user-select:none; display:flex; align-items:center; gap:8px; }
+  details.think summary::-webkit-details-marker { display:none; }
+  details.think summary .chev { margin-left:auto; transition:transform .2s; }
+  details.think[open] summary .chev { transform:rotate(180deg); }
+  details.think .body { padding:2px 14px 12px 34px; color:var(--mut); white-space:pre-wrap; line-height:1.6; max-height:340px; overflow-y:auto; }
+  .shimmer { background:linear-gradient(90deg,var(--mut) 0%,var(--fg) 50%,var(--mut) 100%); background-size:200% 100%; -webkit-background-clip:text; background-clip:text; color:transparent; animation:shim 1.6s linear infinite; }
+  @keyframes shim { to { background-position:-200% 0; } }
+  .meta { display:flex; flex-wrap:wrap; align-items:center; gap:4px; font-size:12px; color:var(--faint); margin-left:-6px; }
+  .meta .stat { font-family:var(--mono); font-size:11.5px; margin-left:4px; }
+  .msg.assistant .meta .icon-btn { opacity:.0; transition:opacity .15s; }
+  .msg.assistant:hover .meta .icon-btn, .msg.assistant.last .meta .icon-btn { opacity:1; }
+  .note { font-size:12px; color:var(--warn); margin-left:4px; }
+  .cursor::after { content:""; display:inline-block; width:8px; height:1.05em; vertical-align:text-bottom; margin-left:2px; border-radius:2px; background:var(--grad); animation:blink 1s steps(2) infinite; }
+  @keyframes blink { 50% { opacity:0; } }
+  .typing { display:flex; gap:5px; padding:10px 0; }
+  .typing i { width:7px; height:7px; border-radius:50%; background:var(--acc); opacity:.4; animation:bounce 1.2s infinite ease-in-out; }
+  .typing i:nth-child(2) { animation-delay:.15s; } .typing i:nth-child(3) { animation-delay:.3s; }
+  @keyframes bounce { 0%,80%,100% { transform:translateY(0); opacity:.35; } 40% { transform:translateY(-5px); opacity:1; } }
+  .clip { display:flex; flex-direction:column; align-items:flex-end; gap:3px; max-width:82%; }
+  .pics { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:6px; max-width:82%; }
+  .pics img { max-width:240px; max-height:200px; border-radius:12px; border:1px solid var(--border); object-fit:cover; display:block; }
+  .chip.img { padding-left:4px; }
+  .chip.img img { width:28px; height:28px; border-radius:6px; object-fit:cover; display:block; }
+  .clip audio { height:36px; max-width:100%; border-radius:99px; }
+  .clip span, .clip-note { font-size:11.5px; color:var(--faint); font-family:var(--mono); }
+
+  /* ---- empty state ---- */
+  .empty { margin:9vh auto 0; text-align:center; max-width:640px; width:100%; }
+  .empty .logo { width:64px; height:64px; margin:0 auto 18px; border-radius:18px; display:flex; align-items:center; justify-content:center; background:var(--card); border:1px solid var(--border); box-shadow:0 0 50px rgba(255,120,50,.18); }
+  .empty h1 { margin:0 0 8px; font-size:28px; font-weight:700; letter-spacing:-.01em; }
+  .empty .sub { color:var(--mut); font-size:14px; margin-bottom:28px; }
+  .empty .sub b { color:var(--fg); font-weight:600; font-family:var(--mono); font-size:13px; }
+  .suggest { display:grid; grid-template-columns:1fr 1fr; gap:10px; text-align:left; }
+  .suggest button { display:flex; gap:12px; align-items:flex-start; padding:13px 14px; border-radius:var(--r); background:var(--card); border:1px solid var(--border); text-align:left; }
+  .suggest button:hover:not(:disabled) { border-color:var(--acc); background:var(--card); box-shadow:0 0 0 3px var(--acc-soft); }
+  .suggest .ic { width:30px; height:30px; border-radius:8px; display:flex; align-items:center; justify-content:center; background:var(--acc-soft); color:var(--acc); flex:none; }
+  .suggest .tt { font-weight:600; font-size:13.5px; margin-bottom:2px; color:var(--fg); }
+  .suggest .ds { font-size:12.5px; color:var(--mut); line-height:1.4; }
+
+  /* ---- composer ---- */
+  #composer { padding:6px 18px 14px; flex:none; background:linear-gradient(to bottom,transparent,var(--bg) 30%); }
+  .composer-card { max-width:800px; margin:0 auto; border:1px solid var(--border); border-radius:18px; background:var(--elev); padding:8px 8px 8px 10px; box-shadow:var(--shadow); transition:border-color .15s, box-shadow .15s; }
+  .composer-card:focus-within { border-color:var(--border2); box-shadow:var(--shadow), 0 0 0 3px var(--acc-soft); }
+  #input { border:0; background:transparent; resize:none; max-height:220px; font-size:15px; line-height:1.55; padding:6px 6px 4px; }
+  #input:focus { outline:none; }
+  .composer-bar { display:flex; align-items:center; gap:2px; }
+  .send-btn { width:36px; height:36px; padding:0; border-radius:50%; border:0; display:inline-flex; align-items:center; justify-content:center; background:var(--grad); color:#1c0f04; box-shadow:0 3px 10px rgba(255,110,50,.3); }
+  .send-btn:hover:not(:disabled) { background:var(--grad); filter:brightness(1.07); }
+  .send-btn.stop { background:var(--fg); color:var(--bg); box-shadow:none; }
+  .send-btn.stop:hover:not(:disabled) { background:var(--fg); }
+  #micBtn.rec { width:auto; padding:0 10px; color:var(--err); background:rgba(248,113,113,.1); font-family:var(--mono); font-size:12px; }
+  #micBtn.rec::before { content:""; width:8px; height:8px; border-radius:50%; background:var(--err); animation:pulse 1.2s infinite; }
+  @keyframes pulse { 0% { box-shadow:0 0 0 0 rgba(248,113,113,.6); } 100% { box-shadow:0 0 0 8px rgba(248,113,113,0); } }
+  #attachRow { display:flex; flex-wrap:wrap; gap:6px; padding:2px 0 6px; }
+  #attachRow:empty { display:none; }
+  .chip { display:inline-flex; align-items:center; gap:6px; padding:4px 4px 4px 10px; border:1px solid var(--border); border-radius:10px; font-size:12.5px; background:var(--card); color:var(--fg); }
+  .chip .ic { color:var(--acc); }
+  .chip.warn { border-color:var(--warn); }
+  .chip.warn .len { color:var(--warn); }
+  .chip .len { color:var(--faint); font-family:var(--mono); font-size:11.5px; }
+  .msg.user .chip { padding-right:10px; max-width:82%; }
+  .msg.user .chip > span:nth-child(2) { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .acts button.del.armed { color:var(--err); border-color:var(--err); }
+  .hint { max-width:800px; margin:7px auto 0; font-size:11.5px; color:var(--faint); display:flex; justify-content:space-between; gap:8px; padding:0 6px; }
+  #status { color:var(--mut); }
+
+  /* ---- download page ---- */
+  #dlView { overflow-y:auto; padding:24px; display:none; }
+  #dlView.on { display:block; }
+  .starter { display:grid; grid-template-columns:repeat(auto-fit, minmax(230px, 1fr)); gap:12px; text-align:left; }
+  .empty.first { max-width:880px; }
+  .pick { display:flex; flex-direction:column; gap:7px; padding:15px 16px; border-radius:14px; background:var(--card); border:1px solid var(--border); }
+  .pick.best { border-color:var(--acc); box-shadow:0 0 0 3px var(--acc-soft); }
+  .pick .role { font-size:11px; font-weight:650; text-transform:uppercase; letter-spacing:.06em; color:var(--mut); }
+  .pick.best .role { color:var(--acc); }
+  .pick .nm { font-size:16px; font-weight:700; }
+  .pick .ds { font-size:13px; color:var(--mut); line-height:1.45; flex:1; }
+  .pick .bs { display:flex; flex-wrap:wrap; gap:6px; }
+  .pick button { margin-top:4px; padding:8px 12px; }
+  .pick button.primary { background:var(--grad); color:#1c0f04; border:0; font-weight:650; }
+  .pick .pg { font-size:12px; color:var(--mut); font-family:var(--mono); display:flex; flex-direction:column; gap:6px; margin-top:4px; }
+  .pick .pg button { font-family:var(--sans); }
+  .starter-note { font-size:12.5px; color:var(--faint); margin-top:14px; line-height:1.5; }
+  .starter-note .err { color:var(--err); }
+  .starter-note button { font-size:12.5px; padding:3px 10px; margin-left:4px; }
+  #dlStarter:not(:empty) { margin-bottom:20px; }
+  #dlStarter h3 { font-size:13px; font-weight:650; margin:0 0 9px; }
+  .dl { max-width:1200px; margin:0 auto; }
+  .dl h2 { font-size:20px; margin:0 0 4px; font-weight:700; }
+  .dl .lead { color:var(--mut); margin:0 0 18px; font-size:13.5px; }
+  .dl .lead code { font-family:var(--mono); font-size:12px; color:var(--fg); background:var(--card); border:1px solid var(--border); padding:1px 6px; border-radius:6px; overflow-wrap:anywhere; }
+  .dl-search { display:flex; gap:8px; margin-bottom:14px; }
+  .dl-search input { flex:1; font-size:14px; padding:9px 12px; }
+  .dl-search select { width:auto; min-width:160px; }
+  .dl-search button { padding:8px 16px; }
+  .dl-grid { display:grid; grid-template-columns:minmax(260px, 380px) 1fr; gap:14px; align-items:start; }
+  .dl-results { display:flex; flex-direction:column; gap:6px; max-height:calc(100vh - 260px); overflow-y:auto; padding-right:2px; }
+  .rc { display:block; width:100%; text-align:left; padding:10px 12px; border-radius:11px; background:var(--card); border:1px solid var(--border); }
+  .rc:hover:not(:disabled) { border-color:var(--border2); background:var(--card); }
+  .rc.on { border-color:var(--acc); box-shadow:0 0 0 3px var(--acc-soft); }
+  .rc .own { font-size:11.5px; color:var(--faint); font-family:var(--mono); }
+  .rc .nm { font-weight:650; font-size:13.5px; overflow-wrap:anywhere; margin:1px 0 6px; }
+  .rc .meta2 { display:flex; flex-wrap:wrap; gap:8px; align-items:center; font-size:11.5px; color:var(--mut); }
+  .badge { font-size:10.5px; font-weight:600; padding:1px 7px; border-radius:99px; border:1px solid var(--border); color:var(--mut); }
+  .badge.vision { color:#60a5fa; border-color:rgba(96,165,250,.35); }
+  .badge.audio { color:var(--acc); border-color:rgba(255,138,61,.35); }
+  .badge.gated { color:var(--warn); border-color:rgba(251,191,36,.35); }
+  .badge.ok { color:var(--ok); border-color:rgba(74,222,128,.35); }
+  .badge.rec { color:var(--acc); border-color:rgba(255,138,61,.35); background:var(--acc-soft); }
+  .dl-repo { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; min-height:200px; }
+  .dl-repo .rh { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:10px; }
+  .dl-repo .rh .t { font-weight:700; font-size:15px; overflow-wrap:anywhere; }
+  .dl-repo .rh a { font-size:12px; color:var(--acc); white-space:nowrap; text-decoration:none; }
+  .dl-repo .proj { display:flex; gap:8px; align-items:center; font-size:12.5px; color:var(--mut); margin:4px 0 12px; padding:9px 11px; border:1px dashed var(--border2); border-radius:10px; }
+  .dl-repo .proj[hidden] { display:none; }
+  .dl-repo .proj input { width:auto; }
+  .dl-repo td .acts button { padding:4px 11px; }
+  .dl-repo .hint4, .dl-empty { color:var(--faint); font-size:13px; padding:18px 4px; line-height:1.5; }
+  .jobs { display:flex; flex-direction:column; gap:8px; margin-bottom:18px; }
+  .jobs:empty { display:none; }
+  .jobs .jh { display:flex; justify-content:space-between; align-items:center; font-size:12px; color:var(--faint); font-weight:600; text-transform:uppercase; letter-spacing:.06em; }
+  .jobs .jh button { padding:3px 9px; font-size:11.5px; text-transform:none; letter-spacing:0; font-weight:500; }
+  .job { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:11px 13px; display:grid; grid-template-columns:1fr auto; gap:6px 12px; align-items:center; }
+  .job .jn { font-weight:600; font-size:13px; overflow-wrap:anywhere; }
+  .job .jn span { color:var(--faint); font-weight:400; font-family:var(--mono); font-size:11.5px; }
+  .job .jb { display:flex; gap:6px; grid-row:1 / span 2; grid-column:2; }
+  .job .jb button { padding:4px 11px; font-size:12px; }
+  .job .jp { grid-column:1; font-size:11.5px; color:var(--mut); font-family:var(--mono); display:flex; flex-direction:column; gap:5px; }
+  .job .jp .err { color:var(--err); font-family:var(--sans); }
+  .job.done .barline .fill { background:var(--ok); }
+
+  /* ---- dashboard ---- */
+  #dashView { overflow-y:auto; padding:24px; display:none; }
+  #dashView.on { display:block; }
+  .dash { max-width:1200px; margin:0 auto; }
+  .dash h2 { font-size:20px; margin:0 0 4px; font-weight:700; }
+  .dash .lead { color:var(--mut); margin:0 0 20px; font-size:13.5px; }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:14px; margin-bottom:18px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; }
+  .card .label { display:flex; align-items:center; gap:8px; font-size:12px; font-weight:600; color:var(--mut); }
+  .card .label .ic { width:26px; height:26px; border-radius:7px; display:flex; align-items:center; justify-content:center; background:var(--acc-soft); color:var(--acc); }
+  .card .val { font-size:21px; font-weight:700; margin:12px 0 10px; font-family:var(--mono); letter-spacing:-.02em; }
+  .card .sub { font-size:12px; color:var(--faint); overflow-wrap:anywhere; }
+  .barline { height:7px; background:var(--bg); border-radius:99px; overflow:hidden; }
+  .fill { height:100%; background:var(--grad); border-radius:99px; transition:width .4s; }
+  .card-head { display:flex; align-items:center; justify-content:space-between; margin-bottom:10px; }
+  .card-head .title { font-weight:650; font-size:14px; }
+  .card-head .count { font-size:12px; color:var(--faint); }
+  .tablewrap { overflow-x:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:10px 10px; border-bottom:1px solid var(--border); white-space:nowrap; }
+  tr:last-child td { border-bottom:0; }
+  tbody tr:hover td { background:var(--hover); }
+  th { color:var(--faint); font-weight:600; font-size:11px; text-transform:uppercase; letter-spacing:.06em; }
+  th button { all:unset; cursor:pointer; display:inline-flex; align-items:center; gap:4px; }
+  th button:hover, th button.on { color:var(--fg); }
+  th button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; border-radius:3px; }
+  th .ar { color:var(--acc); font-size:10px; }
+  .card-head .right2 { display:flex; align-items:center; gap:10px; }
+  .card-head .right2 button { padding:3px 9px; font-size:11.5px; }
+  td.name { font-family:var(--mono); font-size:12.5px; }
+  td.dim { color:var(--mut); }
+  tr.proj td { color:var(--faint); }
+  td .acts { display:flex; gap:6px; }
+  td .acts button { padding:4px 10px; font-size:12px; }
+  .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:99px; font-size:11.5px; background:var(--bg); color:var(--mut); border:1px solid var(--border); }
+  .pill::before { content:""; width:6px; height:6px; border-radius:50%; background:var(--faint); }
+  .pill.active_gpu { color:var(--ok); border-color:rgba(74,222,128,.35); }
+  .pill.active_gpu::before { background:var(--ok); }
+  .pill.warm_sleep { color:var(--warn); border-color:rgba(251,191,36,.35); }
+  .pill.warm_sleep::before { background:var(--warn); }
+  .tag { font-size:11px; color:var(--faint); border:1px dashed var(--border2); border-radius:6px; padding:2px 7px; }
+
+  #scrim { display:none; }
+  @media (max-width: 860px) {
+    #menuBtn { display:inline-flex; }
+    .gpu-pill { display:none; }
+    .drawer { width:100vw; }
+    #sidebar { position:fixed; top:56px; bottom:0; left:0; z-index:6; transform:translateX(-100%); transition:transform .22s ease; box-shadow:var(--shadow); }
+    #sidebar.open { transform:none; }
+    #sidebar.open ~ #scrim { display:block; position:fixed; inset:56px 0 0 0; background:rgba(0,0,0,.45); z-index:5; }
+    .suggest { grid-template-columns:1fr; }
+    .brand { display:none; }
+    header { gap:6px; padding:0 10px; }
+    .model-wrap { min-width:0; }
+    .model-btn { max-width:118px; padding:6px 7px; gap:5px; }
+    .tabs button { padding:5px 9px; }
+    .tabs button .lbl { display:none; }
+    .dl-grid { grid-template-columns:1fr; }
+    .dl-results { max-height:none; }
+    .dl-search { flex-wrap:wrap; }
+    .dl-search input { flex-basis:100%; }
+    .dl-search select { flex:1; }
+    #dlView { padding:16px 12px; }
+    header .right { gap:4px; }
+    .menu { position:fixed; top:62px; left:10px; right:10px; width:auto; }
+    .meta .stat.model { display:none; }
+    .hint span:first-child { display:none; }
+    #messages { padding:20px 12px 10px; }
+    #composer { padding:6px 10px 10px; }
+    .empty { margin-top:5vh; }
+    .empty h1 { font-size:23px; }
+  }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation:none !important; transition:none !important; } }
+</style>
+</head>
+<body>
+<header>
+  <button id="menuBtn" class="icon-btn" title="Chats and settings" data-icon="menu"></button>
+  <div class="brand"><span data-icon="flame24"></span><span>Ocak</span></div>
+  <div class="model-wrap" id="modelWrap">
+    <button id="modelBtn" class="model-btn" aria-haspopup="listbox" aria-expanded="false" title="Choose the model"><span class="dot" id="modelDot"></span><span class="nm" id="modelName">Choose a model</span><span data-icon="chev"></span></button>
+    <div id="modelMenu" class="menu" role="listbox" hidden></div>
+  </div>
+  <nav class="tabs">
+    <button id="tabChat" class="on" title="Chat" data-icon="chat"><span class="lbl">Chat</span></button>
+    <button id="tabDash" title="Dashboard" data-icon="gauge"><span class="lbl">Dashboard</span></button>
+    <button id="tabDl" title="Download models" data-icon="download"><span class="lbl">Download</span></button>
+  </nav>
+  <div class="right">
+    <span id="gpuLine" class="gpu-pill"></span>
+    <button id="settingsBtn" class="icon-btn" title="Settings" aria-label="Settings" data-icon="sliders"></button>
+  </div>
+</header>
+<main>
+  <section id="chatView" class="view on">
+    <aside id="sidebar">
+      <div class="side-top">
+        <button id="newChatBtn" class="btn-new" title="New chat (Ctrl+Shift+O)"><span data-icon="plus"></span>New chat</button>
+        <input id="chatSearch" class="side-search" type="search" placeholder="Search chats…"/>
+      </div>
+      <div id="chatList"></div>
+    </aside>
+    <div id="scrim"></div>
+    <div id="chatMain">
+      <div id="messages"><div class="thread" id="thread"></div></div>
+      <div id="composer">
+        <div class="composer-card">
+          <div id="attachRow"></div>
+          <textarea id="input" rows="1" placeholder="Message Ocak…"></textarea>
+          <div class="composer-bar">
+            <button id="attachBtn" class="icon-btn" title="Attach images, documents (PDF, Word, Excel, PowerPoint, OpenDocument, EPUB, RTF, HTML, text, code) or audio" data-icon="clip"></button>
+            <button id="micBtn" class="icon-btn" title="Record from the microphone (click again to stop)" data-icon="mic"></button>
+            <input id="fileInput" type="file" accept="image/*,audio/*,.pdf,.docx,.xlsx,.pptx,.odt,.ods,.odp,.rtf,.epub,.doc,.xls,.ppt,.xhtml,.txt,.md,.markdown,.rst,.csv,.tsv,.json,.jsonl,.xml,.yaml,.yml,.toml,.ini,.cfg,.log,.html,.htm,.css,.js,.mjs,.ts,.tsx,.jsx,.py,.rs,.go,.c,.h,.cc,.cpp,.hpp,.java,.kt,.cs,.rb,.php,.sh,.bash,.zsh,.ps1,.sql,.lua,.swift,.tex,.srt,.vtt,text/*,application/pdf" multiple hidden/>
+            <span id="ctxMeter" class="ctx-meter" title="Estimated conversation context usage"></span>
+            <span style="margin-left:auto"></span>
+            <button id="sendBtn" class="send-btn" title="Send" data-icon="send"></button>
+          </div>
+        </div>
+        <div class="hint"><span>Enter to send · Shift+Enter for a new line · 📎 images (vision models), documents (PDF, Office, EPUB, text) · audio: Gemma 4 E2B / E4B / 12B</span><span id="status"></span></div>
+      </div>
+    </div>
+  </section>
+  <section id="dlView" class="view">
+    <div class="dl">
+      <h2>Download models</h2>
+      <p class="lead" id="dlLead">GGUF models from Hugging Face.</p>
+      <div class="jobs" id="dlJobs"></div>
+      <div id="dlStarter"></div>
+      <div class="dl-search">
+        <input id="dlQuery" type="search" placeholder="Search Hugging Face (e.g. gemma 3, qwen3 vl, llama 3.2)"/>
+        <select id="dlSort"><option value="downloads">Most downloaded</option><option value="trendingScore">Trending</option><option value="likes">Most liked</option><option value="lastModified">Recently updated</option></select>
+        <button id="dlGo" class="primary">Search</button>
+      </div>
+      <div class="dl-grid">
+        <div class="dl-results" id="dlResults"></div>
+        <div class="dl-repo" id="dlRepo"><div class="dl-empty">Pick a repository to see its files. Each quantization is one download; Q4_K_M is a good default.</div></div>
+      </div>
+    </div>
+  </section>
+  <section id="dashView" class="view">
+    <div class="dash">
+      <h2>Dashboard</h2>
+      <p class="lead">Live GPU state and the local model catalog.</p>
+      <div class="grid">
+        <div class="card"><div class="label"><span class="ic" data-icon="chip"></span>GPU VRAM</div><div class="val" id="vram">--</div><div class="barline"><div class="fill" id="vramBar" style="width:0%"></div></div><div class="sub" id="gpuName"></div></div>
+        <div class="card"><div class="label"><span class="ic" data-icon="layers"></span>GPU GTT</div><div class="val" id="gtt">--</div><div class="barline"><div class="fill" id="gttBar" style="width:0%"></div></div></div>
+        <div class="card"><div class="label"><span class="ic" data-icon="bolt"></span>Power · Temp · Busy</div><div class="val" id="pwr">--</div><div class="sub" id="hip">--</div></div>
+        <div class="card"><div class="label"><span class="ic" data-icon="pulse"></span>Inference</div><div class="val" id="stats">--</div><div class="sub" id="kv">--</div></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><span class="title">Models</span><span class="right2"><span class="count" id="modelCount"></span><button id="sortReset" hidden>Default order</button></span></div>
+        <div class="tablewrap"><table><thead><tr id="modelHead"><th data-k="id">Model</th><th data-k="arch">Arch</th><th data-k="size">Size</th><th data-k="engine">Engine</th><th data-k="state">State</th><th></th></tr></thead><tbody id="models"></tbody></table></div>
+      </div>
+    </div>
+  </section>
+</main>
+<aside id="drawer" class="drawer" aria-label="Settings">
+  <div class="dh"><span>Settings</span><button id="drawerClose" class="icon-btn" title="Close" aria-label="Close" data-icon="x"></button></div>
+  <div class="db">
+    <section>
+      <h3>Chat</h3>
+      <label class="field-label" for="sysPrompt">System prompt</label>
+      <textarea id="sysPrompt" rows="4" placeholder="Optional instructions for the assistant"></textarea>
+      <div class="row">
+        <div>
+          <label class="field-label" for="maxTok">Max reply tokens</label>
+          <input id="maxTok" type="number" min="0" max="65536" step="1" placeholder="auto (no limit)"/>
+          <div class="tok-presets" id="tokPresets"></div>
+        </div>
+      </div>
+      <label class="toggle" for="think"><span>Thinking <span style="color:var(--faint)">(reasoning models)</span></span><input id="think" class="switch" type="checkbox"/></label>
+    </section>
+    <section>
+      <h3>Sampling <span class="for" id="sampFor"></span></h3>
+      <p class="note2">Saved per model. Blank fields use the model's defaults (its server preset when it has one).</p>
+      <div class="fields" id="sampFields"></div>
+      <div class="actions"><button id="sampReset">Reset to model defaults</button></div>
+    </section>
+    <section>
+      <h3>Server</h3>
+      <label class="field-label" for="idleSleepIn">Idle GPU unload (seconds)</label>
+      <p class="note2">Unloads the model to free VRAM after inactivity. 0 = never unload automatically.</p>
+      <div class="row"><div><input id="idleSleepIn" type="number" min="0" max="86400" step="30" placeholder="120"/></div><button id="saveIdleBtn">Apply</button></div>
+      <div class="tok-presets" id="idlePresets"></div>
+      <div id="gpuRow" style="margin-top:14px" hidden>
+        <label class="field-label" for="gpuSelect">GPU device</label>
+        <p class="note2">Choose which GPU to run models on. Switching unloads any currently loaded model.</p>
+        <select id="gpuSelect" style="width:100%"></select>
+      </div>
+    </section>
+    <section>
+      <h3>API key</h3>
+      <p class="note2">Only needed when the server runs with an API key. Kept in this browser.</p>
+      <div class="row"><div><input id="apiKey" type="password" placeholder="optional"/></div><button id="saveKeyBtn">Save</button></div>
+    </section>
+  </div>
+</aside>
+<div id="drawerScrim"></div>
+<div id="toast" role="status" aria-live="polite"></div>
+<script>
+'use strict';
+// Everything model- or user-provided is inserted as text (DOM nodes / textContent), never as HTML. The only markup
+// parsed is the constant icon set below.
+const $ = id => document.getElementById(id);
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+const gi = b => (b / (1024 ** 3)).toFixed(2) + ' GiB';
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+};
+
+// ---------------- icons (constant markup) ----------------
+const P = (d, s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
+const FLAME = s => `<svg width="${s}" height="${s}" viewBox="0 0 32 32"><defs><linearGradient id="fg${s}" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ff5f2e"/><stop offset=".55" stop-color="#ff8a3d"/><stop offset="1" stop-color="#ffc04d"/></linearGradient></defs><path fill="url(#fg${s})" d="M16 2c1 5 7 8 7 15a7 7 0 0 1-14 0c0-3 1.5-5 3-6.5.3 2.2 1.4 3.5 2.8 4C13 10 14.5 6 16 2z"/><path fill="#fff" fill-opacity=".85" d="M16 19c.6 1.6 2.5 2.4 2.5 4.6a2.5 2.5 0 0 1-5 0c0-1.3.9-2.2 1.6-2.8 0 .8.4 1.3.9 1.5-.4-1.3-.4-2.2 0-3.3z"/></svg>`;
+const ICONS = {
+  flame24: FLAME(24), flame18: FLAME(18), flame40: FLAME(40),
+  menu: P('<path d="M4 6h16M4 12h16M4 18h16"/>', 20),
+  plus: P('<path d="M12 5v14M5 12h14"/>', 16),
+  sliders: P('<path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2"/><circle cx="10" cy="17" r="2"/>', 16),
+  chev: P('<path d="m6 9 6 6 6-6"/>', 16),
+  clip: P('<path d="m21 11-8.6 8.6a5.5 5.5 0 0 1-7.8-7.8l8.6-8.6a3.7 3.7 0 0 1 5.2 5.2l-8.6 8.6a1.8 1.8 0 0 1-2.6-2.6L15 6.6"/>', 19),
+  mic: P('<rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/>', 19),
+  send: P('<path d="M12 19V5M5 12l7-7 7 7"/>', 18),
+  stop: '<svg width="14" height="14" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3" fill="currentColor"/></svg>',
+  copy: P('<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>', 15),
+  check: P('<path d="m5 12 5 5L20 7"/>', 15),
+  redo: P('<path d="M3 12a9 9 0 0 1 15.5-6.2L21 8M21 3v5h-5M21 12a9 9 0 0 1-15.5 6.2L3 16M3 21v-5h5"/>', 15),
+  trash: P('<path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/>', 15),
+  x: P('<path d="M6 6l12 12M18 6 6 18"/>', 14),
+  wave: P('<path d="M3 12h2M7 8v8M11 5v14M15 9v6M19 7v10M21 12h0"/>', 15),
+  brain: P('<path d="M9 4a3 3 0 0 0-3 3 3 3 0 0 0-2 5 3 3 0 0 0 2 5 3 3 0 0 0 6 1V5a3 3 0 0 0-3-1zM15 4a3 3 0 0 1 3 3 3 3 0 0 1 2 5 3 3 0 0 1-2 5 3 3 0 0 1-6 1"/>', 15),
+  bulb: P('<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-4 10.5c.7.7 1 1.5 1 2.5h6c0-1 .3-1.8 1-2.5A6 6 0 0 0 12 3z"/>', 17),
+  code: P('<path d="m8 8-4 4 4 4M16 8l4 4-4 4M14 4l-4 16"/>', 17),
+  doc: P('<path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><path d="M14 3v6h6M8 13h8M8 17h5"/>', 17),
+  chip: P('<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>', 15),
+  layers: P('<path d="m12 3 9 5-9 5-9-5z"/><path d="m3 13 9 5 9-5"/>', 15),
+  bolt: P('<path d="M13 2 4 14h7l-1 8 9-12h-7z"/>', 15),
+  pulse: P('<path d="M3 12h4l3-8 4 16 3-8h4"/>', 15),
+  chat: P('<path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/>', 16),
+  gauge: P('<path d="M12 14l4-4"/><path d="M3.3 17a9 9 0 1 1 17.4 0"/>', 16),
+  download: P('<path d="M12 4v11M7 10l5 5 5-5M5 20h14"/>', 16),
+  heart: P('<path d="M12 20s-7-4.4-7-10a4 4 0 0 1 7-2.6A4 4 0 0 1 19 10c0 5.6-7 10-7 10z"/>', 12),
+  ext: P('<path d="M14 4h6v6M20 4l-9 9M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/>', 13),
+  edit: P('<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>', 14),
+  play: '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><polygon points="6,4 20,12 6,20"/></svg>',
+  pause: '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>',
+  export: P('<path d="M12 3v12M7 10l5 5 5-5"/><path d="M5 21h14"/>', 14),
+};
+function icon(name) { const t = document.createElement('template'); t.innerHTML = ICONS[name]; return t.content.firstChild; }
+function iconButton(name, title, cls = 'icon-btn sm') { const b = el('button', cls); b.title = title; b.setAttribute('aria-label', title); b.append(icon(name)); return b; }
+for (const n of document.querySelectorAll('[data-icon]')) n.prepend(icon(n.dataset.icon));
+
+// ---------------- auth ----------------
+function apiKey() { try { return localStorage.getItem('ocak_api_key') || ''; } catch { return ''; } }
+function authHeaders(extra = {}) { const k = apiKey(); return k ? { ...extra, 'Authorization': 'Bearer ' + k } : extra; }
+$('apiKey').value = apiKey();
+function saveKey(k) {
+  k = k.trim();
+  try { if (k) localStorage.setItem('ocak_api_key', k); else localStorage.removeItem('ocak_api_key'); } catch {}
+  $('apiKey').value = k;
+  connectEvents();
+}
+$('saveKeyBtn').onclick = () => saveKey($('apiKey').value);
+
+// ---------------- tabs / layout ----------------
+// `t`: 'chat', 'dash' or 'dl' (true / false: chat / dashboard).
+function showTab(t) {
+  if (t === true) t = 'chat'; else if (t === false) t = 'dash';
+  for (const [k, tab, view] of [['chat', 'tabChat', 'chatView'], ['dash', 'tabDash', 'dashView'], ['dl', 'tabDl', 'dlView']]) {
+    $(tab).classList.toggle('on', k === t); $(view).classList.toggle('on', k === t);
+  }
+  const chat = t === 'chat';
+  $('menuBtn').style.visibility = chat ? '' : 'hidden';
+  $('modelWrap').style.visibility = chat ? '' : 'hidden';
+  closeModelMenu();
+  if (t === 'dl') openDownloads();
+}
+$('tabChat').onclick = () => showTab('chat');
+$('tabDash').onclick = () => showTab('dash');
+$('tabDl').onclick = () => showTab('dl');
+$('menuBtn').onclick = () => $('sidebar').classList.toggle('open');
+$('scrim').onclick = () => $('sidebar').classList.remove('open');
+
+// ---------------- dashboard (live status over SSE) ----------------
+let models = [];
+const RESIDENCY = { active_gpu: 'Loaded', warm_sleep: 'Unloaded', cold_catalog: 'On disk' };
+// Model families for sorting and the menu's groups (by architecture).
+const FAMILY = [[/^gemma4/, 'Gemma 4'], [/^gemma3/, 'Gemma 3'], [/^gemma2/, 'Gemma 2'], [/^gemma/, 'Gemma'], [/^qwen4/, 'Qwen4'],
+  [/^qwen3vl/, 'Qwen3-VL'], [/^qwen3moe/, 'Qwen3 MoE'], [/^qwen35|^qwen3next/, 'Qwen3.5'], [/^qwen/, 'Qwen'], [/^llama/, 'Llama'],
+  [/^lfm/, 'LFM'], [/^phi/, 'Phi'], [/^olmo/, 'OLMo'], [/^minicpm/, 'MiniCPM'], [/^nanbeige/, 'Nanbeige'], [/^inkling/, 'Inkling'], [/^xing/, 'Xing'],
+  [/^mistral/, 'Mistral'], [/^deepseek/, 'DeepSeek'], [/^clip/, 'Projectors']];
+function family(m) {
+  const a = String(m.arch || '').toLowerCase();
+  for (const [re, n] of FAMILY) if (re.test(a)) return n;
+  return a ? a[0].toUpperCase() + a.slice(1) : 'Other';
+}
+// Family A-Z, then smallest first.
+const sortModels = list => [...list].sort((a, b) => family(a).localeCompare(family(b)) || a.size_bytes - b.size_bytes || a.id.localeCompare(b.id));
+let lastGpu = null, lastActive = null, serverIdleSecs = null;
+const IDLE_PRESETS = [[120, '2m'], [300, '5m'], [600, '10m'], [1800, '30m'], [0, 'Never']];
+function renderIdlePresets() {
+  if (serverIdleSecs != null && document.activeElement !== $('idleSleepIn')) {
+    $('idleSleepIn').value = String(serverIdleSecs);
+  }
+  $('idlePresets').replaceChildren(...IDLE_PRESETS.map(([v, lbl]) => {
+    const b = el('button', serverIdleSecs === v ? 'on' : null, lbl);
+    b.type = 'button';
+    b.onclick = () => setIdleSleep(v);
+    return b;
+  }));
+}
+async function setIdleSleep(secs) {
+  secs = Math.max(0, Math.min(86400, Math.round(Number(secs) || 0)));
+  try {
+    const r = await fetch('/v1/ocak/settings', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ sleep_idle_seconds: secs }),
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const j = await r.json();
+    serverIdleSecs = j.sleep_idle_seconds;
+    $('idleSleepIn').value = String(serverIdleSecs);
+    renderIdlePresets();
+    toast(serverIdleSecs === 0 ? 'Auto idle unload disabled' : 'Idle unload set to ' + serverIdleSecs + ' s');
+  } catch (e) {
+    toast('Could not update server setting: ' + e.message, true);
+  }
+}
+$('saveIdleBtn').onclick = () => setIdleSleep($('idleSleepIn').value);
+let lastGpuDevSig = '';
+function renderGpuDevices(devs, selectedOverride) {
+  const row = $('gpuRow');
+  const sel = $('gpuSelect');
+  const nameEl = $('gpuName');
+  const activeDev = devs.find(d => d.selected) || devs[0] || null;
+  if (nameEl) {
+    nameEl.textContent = activeDev ? ('[' + activeDev.index + '] ' + activeDev.name) : '';
+  }
+  if (!row || !sel) return;
+  if (!devs.length) {
+    row.hidden = true;
+    return;
+  }
+  row.hidden = false;
+  const curVal = selectedOverride == null ? 'auto' : String(activeDev ? activeDev.index : selectedOverride);
+  const sig = curVal + '|' + devs.map(d => d.index + ':' + d.name + ':' + d.vram_bytes + ':' + (d.selected ? 1 : 0)).join('|');
+  if (sig === lastGpuDevSig) return;
+  lastGpuDevSig = sig;
+  const opts = [(() => {
+    const o = document.createElement('option');
+    o.value = 'auto';
+    o.textContent = 'Auto (best available)';
+    return o;
+  })()];
+  for (const d of devs) {
+    const o = document.createElement('option');
+    o.value = String(d.index);
+    const kind = d.discrete ? '' : ' · integrated';
+    o.textContent = '[' + d.index + '] ' + d.name + ' (' + gi(d.vram_bytes) + kind + ')';
+    opts.push(o);
+  }
+  sel.replaceChildren(...opts);
+  sel.value = curVal;
+}
+async function setGpuDevice(val) {
+  const sel = $('gpuSelect');
+  if (sel) sel.disabled = true;
+  try {
+    const r = await fetch('/v1/ocak/settings', {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ gpu: val }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || ('HTTP ' + r.status));
+    renderGpuDevices(j.gpu_devices || [], j.selected_gpu ?? null);
+    const picked = (j.gpu_devices || []).find(d => d.selected);
+    const label = val === 'auto'
+      ? ('Auto' + (picked ? ' ([' + picked.index + '] ' + picked.name + ')' : ''))
+      : (picked ? ('[' + picked.index + '] ' + picked.name) : val);
+    toast('GPU set to ' + label + (j.unloaded ? ' (active model unloaded)' : ''));
+  } catch (e) {
+    toast('Could not switch GPU: ' + e.message, true);
+    lastGpuDevSig = '';
+  } finally {
+    if (sel) sel.disabled = false;
+  }
+}
+$('gpuSelect').onchange = e => setGpuDevice(e.target.value);
+function renderContextMeter() {
+  const m = $('ctxMeter');
+  if (!m) return;
+  const c = current();
+  let used = 0;
+  if (c && c.messages.length) {
+    for (let i = c.messages.length - 1; i >= 0; i--) {
+      const t = c.messages[i].timings;
+      if (t && (t.prompt_n != null || t.predicted_n != null)) {
+        used = (t.prompt_n || 0) + (t.predicted_n || 0);
+        break;
+      }
+    }
+    if (!used) {
+      const chars = c.messages.reduce((n, x) => n + (x.content || '').length + (x.reasoning || '').length, 0);
+      used = Math.ceil(chars / 4);
+    }
+  }
+  const b = docBudget();
+  if (b && b.tokens) used += b.tokens;
+  const activeMatches = lastActive && lastActive.id === settings.model;
+  const maxCtx = activeMatches ? lastActive.max_ctx : (b && b.context ? b.context : 0);
+  if (!used && !maxCtx) { m.className = 'ctx-meter'; m.replaceChildren(); return; }
+  const pct = maxCtx > 0 ? Math.min(100, (100 * used) / maxCtx) : 0;
+  m.className = 'ctx-meter on' + (pct >= 90 ? ' hot' : pct >= 75 ? ' warn' : '');
+  const txt = maxCtx > 0 ? (fmtTok(used) + ' / ' + fmtTok(maxCtx) + ' ctx') : (fmtTok(used) + ' tok');
+  const bar = el('span', 'cm-bar'); const fill = el('i'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
+  m.replaceChildren(el('span', null, txt), ...(maxCtx > 0 ? [bar] : []));
+  m.title = maxCtx > 0
+    ? ('Context: ' + used.toLocaleString() + ' / ' + maxCtx.toLocaleString() + ' tokens (' + pct.toFixed(1) + '%)')
+    : ('Estimated conversation tokens: ' + used.toLocaleString());
+}
+function renderStatus(s) {
+  if (s.gpu) lastGpu = s.gpu;
+  if (s.active !== undefined) lastActive = s.active;
+  if (typeof s.sleep_idle_seconds === 'number' && s.sleep_idle_seconds !== serverIdleSecs) {
+    serverIdleSecs = s.sleep_idle_seconds;
+    renderIdlePresets();
+  }
+  renderContextMeter();
+  const gpuDevs = s.gpu_devices || [];
+  renderGpuDevices(gpuDevs, s.selected_gpu ?? null);
+  if (s.gpu) {
+    const isApu = s.gpu.vram_total_bytes > 0 && s.gpu.vram_total_bytes <= 2 * 1024 * 1024 * 1024 && s.gpu.gtt_total_bytes > s.gpu.vram_total_bytes;
+    if (isApu) {
+      const uUsed = s.gpu.vram_used_bytes + s.gpu.gtt_used_bytes;
+      const uTotal = s.gpu.vram_total_bytes + s.gpu.gtt_total_bytes;
+      const up = uTotal ? 100 * uUsed / uTotal : 0;
+      const hm = s.host_memory;
+      const hTotal = hm && hm.total_bytes || 0;
+      const hAvail = hm && hm.available_bytes || 0;
+      const hUsed = hTotal > hAvail ? hTotal - hAvail : 0;
+      const hp = hTotal ? 100 * hUsed / hTotal : 0;
+      $('vram').textContent = 'APU ' + gi(uUsed) + ' / ' + gi(uTotal);
+      $('vramBar').style.width = up.toFixed(1) + '%';
+      $('gtt').textContent = hTotal ? ('RAM ' + gi(hAvail) + ' free / ' + gi(hTotal)) : (gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes));
+      $('gttBar').style.width = (hTotal ? hp : (s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0)).toFixed(1) + '%';
+      $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
+      const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = (hTotal ? hp : up).toFixed(0) + '%'; mini.append(fill);
+      const freeLabel = hTotal ? ('APU ' + gi(hAvail) + ' free') : ('APU ' + up.toFixed(0) + '%');
+      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, freeLabel), mini,
+        el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+    } else {
+      const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
+      const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
+      $('vram').textContent = gi(s.gpu.vram_used_bytes) + ' / ' + gi(s.gpu.vram_total_bytes);
+      $('vramBar').style.width = vp.toFixed(1) + '%';
+      $('gtt').textContent = gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes);
+      $('gttBar').style.width = gp.toFixed(1) + '%';
+      $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
+      const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = vp.toFixed(0) + '%'; mini.append(fill);
+      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, 'VRAM ' + vp.toFixed(0) + '%'), mini,
+        el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+    }
+  } else if (gpuDevs.length) {
+    const d = gpuDevs.find(x => x.selected) || gpuDevs[0];
+    $('vram').textContent = gi(d.vram_bytes) + ' total';
+    $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, '[' + d.index + '] ' + d.name));
+  }
+  $('hip').textContent = s.hip ? s.hip.detail : '';
+  $('stats').textContent = s.tokens_generated_total + ' tok · ' + s.requests_total + ' req';
+  $('kv').textContent = 'Radix KV prefix hits: ' + s.kv_radix_hits_total;
+  const raw = s.models || [];
+  lastModels = raw;
+  renderModelTable();
+  const seen = new Set();
+  const chatModels = sortModels(raw.filter(m => !m.is_mmproj && (m.modalities || ['text']).includes('text') && !seen.has(m.id) && seen.add(m.id)));
+  const sig = chatModels.map(m => m.id + ':' + m.residency + ':' + (m.modalities || []).join(',')).join('|');
+  if (sig !== models.sig) { models = chatModels; models.sig = sig; fillModelSelect(); if (!current() || !current().messages.length) renderThread(); }
+}
+// Dashboard table: click a column to sort by it (again to reverse); companion files (projectors, MTP heads) stay last.
+let lastModels = [], tableSig = '';
+const dashSort = { k: null, dir: 1 };
+const RES_RANK = { active_gpu: 0, warm_sleep: 1, cold_catalog: 2 };
+const SORT_KEYS = {
+  id: m => m.id.toLowerCase(), arch: m => family(m) + ' ' + m.arch, size: m => m.size_bytes, engine: m => m.engine,
+  state: m => (RES_RANK[m.residency] ?? 9),
+};
+function companion(m) { return m.arch === 'clip' ? 'projector' : m.arch === 'dflash' ? 'drafter' : 'MTP head'; }
+function renderModelTable() {
+  const by = (list, fallback) => {
+    if (!dashSort.k) return fallback(list);
+    const key = SORT_KEYS[dashSort.k];
+    return [...list].sort((a, b) => { const x = key(a), y = key(b); return (x < y ? -1 : x > y ? 1 : a.id.localeCompare(b.id)) * dashSort.dir; });
+  };
+  const raw = lastModels;
+  const list = [...by(raw.filter(m => !m.is_mmproj), sortModels), ...by(raw.filter(m => m.is_mmproj), l => [...l].sort((a, b) => a.id.localeCompare(b.id)))];
+  for (const th of document.querySelectorAll('#modelHead th[data-k]')) {
+    const k = th.dataset.k;
+    if (!th.firstChild || th.firstChild.nodeName !== 'BUTTON') {
+      const b = el('button', null, th.textContent); th.replaceChildren(b);
+      b.onclick = () => { if (dashSort.k === k) dashSort.dir = -dashSort.dir; else { dashSort.k = k; dashSort.dir = k === 'size' ? -1 : 1; } tableSig = ''; renderModelTable(); };
+    }
+    const b = th.firstChild;
+    b.classList.toggle('on', dashSort.k === k);
+    b.replaceChildren(b.firstChild.nodeType === 3 ? b.firstChild : document.createTextNode(b.textContent));
+    if (dashSort.k === k) b.append(el('span', 'ar', dashSort.dir > 0 ? '▲' : '▼'));
+  }
+  $('sortReset').hidden = !dashSort.k;
+  // Rebuild only when something changed (the status stream ticks every second; rebuilding would steal clicks).
+  const sig = (dashSort.k || '') + dashSort.dir + list.map(m => m.id + m.residency).join('|');
+  if (sig === tableSig) return;
+  tableSig = sig;
+  const td = (t, cls) => el('td', cls, t);
+  const btn = (label, id, op) => { const b = el('button', null, label); b.onclick = () => modelAction(id, op, b); return b; };
+  const nComp = list.filter(m => m.is_mmproj).length;
+  $('modelCount').textContent = (list.length - nComp) + ' models · ' + nComp + ' companion files';
+  $('models').replaceChildren(...list.map(m => {
+    const tr = el('tr', m.is_mmproj ? 'proj' : null);
+    tr.append(td(m.id, 'name'), td(m.arch, 'dim'), td(gi(m.size_bytes), 'dim'), td(m.engine, 'dim'));
+    const c1 = el('td');
+    if (m.is_mmproj) c1.append(el('span', 'tag', companion(m)));
+    else c1.append(el('span', 'pill ' + String(m.residency).replace(/[^A-Za-z0-9_-]/g, ''), RESIDENCY[m.residency] || m.residency));
+    const c2 = el('td');
+    const a = el('div', 'acts');
+    if (!m.is_mmproj) {
+      const ld = btn('Load', m.id, 'load'), ul = btn('Unload', m.id, 'sleep');
+      ld.disabled = m.residency === 'active_gpu'; ul.disabled = m.residency !== 'active_gpu';
+      a.append(ld, ul);
+    }
+    a.append(deleteButton(m));
+    c2.append(a);
+    tr.append(c1, c2);
+    return tr;
+  }));
+}
+$('sortReset').onclick = () => { dashSort.k = null; dashSort.dir = 1; tableSig = ''; renderModelTable(); };
+// Two clicks (the second within 4 s) delete the file from disk; a loaded model has to be unloaded first.
+function deleteButton(m) {
+  const b = el('button', 'del', 'Delete');
+  b.title = 'Delete ' + m.id + '.gguf (' + gi(m.size_bytes) + ') from disk';
+  b.disabled = m.residency === 'active_gpu';
+  if (b.disabled) b.title = 'Unload the model before deleting it';
+  let armed = null;
+  b.onclick = async () => {
+    if (!armed) {
+      b.textContent = 'Delete ' + gi(m.size_bytes) + '?'; b.classList.add('armed');
+      armed = setTimeout(() => { armed = null; b.textContent = 'Delete'; b.classList.remove('armed'); }, 4000);
+      return;
+    }
+    clearTimeout(armed); armed = null; b.disabled = true; b.textContent = 'Deleting…';
+    try {
+      const r = await fetch('/v1/ocak/models/' + encodeURIComponent(m.id), { method: 'DELETE', headers: authHeaders() });
+      if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error((j.error && j.error.message) || 'HTTP ' + r.status); }
+      $('status').textContent = m.id + ' deleted';
+      toast(m.id + ' deleted');
+    } catch (e) { $('status').textContent = 'Could not delete ' + m.id + ': ' + e.message; toast('Could not delete ' + m.id + ': ' + e.message, true); b.disabled = false; b.textContent = 'Delete'; b.classList.remove('armed'); }
+  };
+  return b;
+}
+let toastTimer = null;
+function toast(msg, isErr = false) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.className = 'on' + (isErr ? ' err' : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { t.className = ''; }, isErr ? 5500 : 2800);
+}
+async function modelAction(id, op, btn) {
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = op === 'load' ? 'Loading…' : 'Unloading…'; }
+  try {
+    const r = await fetch('/v1/ocak/models/' + encodeURIComponent(id) + '/' + op, { method: 'POST', headers: authHeaders() });
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+    }
+    toast(id + (op === 'load' ? ' loaded' : ' unloaded'));
+  } catch (e) {
+    toast((op === 'load' ? 'Load' : 'Unload') + ' failed for ' + id + ': ' + e.message, true);
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+let evAbort = null;
+// Status stream over fetch(): EventSource cannot send an Authorization header, and a key in the URL
+// would end up in browser history and server logs.
+async function connectEvents() {
+  if (evAbort) evAbort.abort();
+  const ac = new AbortController(); evAbort = ac;
+  while (!ac.signal.aborted) {
+    try {
+      const r = await fetch('/v1/ocak/events', { headers: authHeaders(), signal: ac.signal });
+      if (!r.ok || !r.body) throw new Error('status ' + r.status);
+      const rd = r.body.getReader(), dec = new TextDecoder();
+      let buf = '';
+      for (;;) {
+        const { done, value } = await rd.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        let at;
+        while ((at = buf.indexOf('\n\n')) >= 0) {
+          const ev = buf.slice(0, at); buf = buf.slice(at + 2);
+          const data = ev.split('\n').filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n');
+          if (data) { try { renderStatus(JSON.parse(data)); } catch {} }
+        }
+      }
+    } catch (e) { if (ac.signal.aborted) return; }
+    await new Promise(res => setTimeout(res, 2000));
+  }
+}
+
+// ---------------- settings ----------------
+const settings = Object.assign({ model: '', system: '', max_tokens: 0, thinking: false, sampling: {} }, store.get('ocak_chat_settings', {}));
+// The old single temperature (always sent, 0.7 by default) overrode every model's preset: dropped.
+delete settings.temperature;
+function saveSettings() { store.set('ocak_chat_settings', settings); }
+const TOK_PRESETS = [[0, 'Auto'], [2048, '2k'], [4096, '4k'], [8192, '8k'], [16384, '16k']];
+function renderTokPresets() {
+  $('maxTok').value = settings.max_tokens ? String(settings.max_tokens) : '';
+  $('tokPresets').replaceChildren(...TOK_PRESETS.map(([v, lbl]) => {
+    const b = el('button', (settings.max_tokens || 0) === v ? 'on' : null, lbl);
+    b.type = 'button';
+    b.onclick = () => { settings.max_tokens = v; saveSettings(); renderTokPresets(); };
+    return b;
+  }));
+}
+$('sysPrompt').value = settings.system;
+renderTokPresets();
+$('think').checked = settings.thinking;
+$('sysPrompt').oninput = () => { settings.system = $('sysPrompt').value; saveSettings(); };
+$('maxTok').onchange = () => {
+  const raw = $('maxTok').value.trim();
+  const n = raw === '' ? 0 : parseInt(raw, 10);
+  settings.max_tokens = (!n || n <= 0) ? 0 : Math.min(65536, n);
+  saveSettings(); renderTokPresets();
+};
+$('think').onchange = () => { settings.thinking = $('think').checked; saveSettings(); };
+// Per-model sampling overrides (OpenAI / llama.cpp request fields); absent = the server's default for the model.
+const SAMPLING = [
+  { k: 'temperature', label: 'Temperature', min: 0, max: 2, step: 0.05, hint: 'Randomness. 0 always takes the most likely token.' },
+  { k: 'top_p', label: 'Top P', min: 0, max: 1, step: 0.01, hint: 'Sample from the most likely tokens covering this much probability.' },
+  { k: 'top_k', label: 'Top K', min: 0, max: 1000, step: 1, int: true, hint: 'Sample from the K most likely tokens (0 = no limit).' },
+  { k: 'min_p', label: 'Min P', min: 0, max: 1, step: 0.01, hint: "Drop tokens below this share of the best token's probability." },
+  { k: 'repeat_penalty', label: 'Repeat penalty', min: 0.5, max: 2, step: 0.01, hint: 'Above 1 discourages repeating recent tokens.' },
+  { k: 'presence_penalty', label: 'Presence penalty', min: -2, max: 2, step: 0.05, hint: 'Penalizes tokens that already appeared.' },
+  { k: 'frequency_penalty', label: 'Frequency penalty', min: -2, max: 2, step: 0.05, hint: 'Penalizes tokens by how often they appeared.' },
+  { k: 'seed', label: 'Seed', min: 0, max: 2147483647, step: 1, int: true, hint: 'Same seed, same reply. Blank = random.' },
+];
+function sampling() { return settings.sampling[settings.model] || {}; }
+function renderSampling() {
+  $('sampFor').textContent = settings.model || '';
+  const cur = sampling();
+  $('sampFields').replaceChildren(...SAMPLING.map(f => {
+    const box = el('div', 'fld');
+    const lab = el('label', 'field-label'); lab.htmlFor = 'samp_' + f.k;
+    lab.append(el('span', null, f.label));
+    if (cur[f.k] != null) lab.append(el('span', 'set', 'set'));
+    const inp = el('input'); inp.type = 'number'; inp.id = 'samp_' + f.k; inp.min = f.min; inp.max = f.max; inp.step = f.step;
+    inp.placeholder = 'default'; inp.value = cur[f.k] != null ? cur[f.k] : '';
+    inp.onchange = () => {
+      const all = (settings.sampling[settings.model] ||= {});
+      let v = inp.value.trim() === '' ? null : Number(inp.value);
+      if (v != null && !Number.isFinite(v)) v = null;
+      if (v != null) { v = Math.min(f.max, Math.max(f.min, f.int ? Math.round(v) : v)); all[f.k] = v; inp.value = v; }
+      else delete all[f.k];
+      if (!Object.keys(all).length) delete settings.sampling[settings.model];
+      saveSettings(); renderSampling();
+    };
+    box.append(lab, inp, el('div', 'hint3', f.hint));
+    return box;
+  }));
+  $('sampReset').disabled = !Object.keys(cur).length;
+}
+$('sampReset').onclick = () => { delete settings.sampling[settings.model]; saveSettings(); renderSampling(); };
+function openDrawer() { renderSampling(); $('drawer').classList.add('open'); $('drawerClose').focus(); }
+function closeDrawer() { $('drawer').classList.remove('open'); }
+$('settingsBtn').onclick = openDrawer;
+$('drawerClose').onclick = closeDrawer;
+$('drawerScrim').onclick = closeDrawer;
+document.addEventListener('keydown', e => {
+  if (e.key === 'Escape') {
+    if ($('drawer').classList.contains('open')) { closeDrawer(); return; }
+    if (!$('modelMenu').hidden) { closeModelMenu(); $('modelBtn').focus(); return; }
+    if (busy && abortCtl) { abortCtl.abort(); return; }
+  }
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && !e.altKey && e.key.toLowerCase() === 'k') {
+    e.preventDefault();
+    if (!$('chatView').classList.contains('on')) showTab('chat');
+    if ($('modelMenu').hidden) openModelMenu(); else closeModelMenu();
+  } else if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'o') {
+    e.preventDefault();
+    if (!$('chatView').classList.contains('on')) showTab('chat');
+    if (!busy) newChat();
+  }
+});
+// ---------------- model menu (header) ----------------
+const CAPS = { text: 'Text', image: 'Image', audio: 'Audio' };
+const resClass = r => String(r || '').replace(/[^A-Za-z0-9_-]/g, '');
+function modelInfo() { return models.find(m => m.id === settings.model) || null; }
+function showModel() {
+  const info = modelInfo();
+  $('modelName').textContent = settings.model || 'Choose a model';
+  $('modelDot').className = 'dot ' + resClass(info && info.residency);
+  const sub = document.querySelector('.empty .sub b');
+  if (sub) sub.textContent = settings.model || 'no model yet';
+  if ($('drawer').classList.contains('open')) renderSampling();
+  // The microphone only for models that take audio (unknown capabilities: leave it on); documents work everywhere.
+  const mic = $('micBtn');
+  if (!mic.classList.contains('rec')) {
+    mic.disabled = !audioOk();
+    mic.title = audioOk() ? 'Record from the microphone (click again to stop)' : settings.model + ' takes no audio input';
+  }
+}
+function imageOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('image'); }
+function audioOk() { const info = modelInfo(); return !info || !Array.isArray(info.modalities) || info.modalities.includes('audio'); }
+function pickModel(id) { settings.model = id; saveSettings(); showModel(); closeModelMenu(); estimateAll(); $('input').focus(); }
+let menuQuery = '';
+function modelItem(m) {
+    const b = el('button', 'mi' + (m.id === settings.model ? ' on' : ''));
+    b.setAttribute('role', 'option'); b.setAttribute('aria-selected', String(m.id === settings.model));
+    const right = el('span', 'sz', gi(m.size_bytes).replace(' GiB', ' GB'));
+    if (m.id === settings.model) right.append(icon('check'));
+    b.append(el('span', 'dot ' + resClass(m.residency)), el('span', 'nm', m.id), right);
+    const caps = el('span', 'caps');
+    for (const c of (Array.isArray(m.modalities) ? m.modalities : ['text'])) caps.append(el('span', 'cap ' + c, CAPS[c] || c));
+    caps.append(el('span', 'st', RESIDENCY[m.residency] || m.residency || ''));
+    b.append(caps);
+    b.onclick = () => pickModel(m.id);
+    return b;
+}
+// The loaded model first, then the families (sorted as in `sortModels`); a search box once the list gets long.
+function renderMenuList() {
+  const q = menuQuery.trim().toLowerCase();
+  const shown = models.filter(m => !q || m.id.toLowerCase().includes(q) || family(m).toLowerCase().includes(q));
+  const out = [];
+  const loaded = shown.filter(m => m.residency === 'active_gpu');
+  if (loaded.length) { out.push(el('div', 'mg', 'Loaded')); loaded.forEach(m => out.push(modelItem(m))); }
+  let fam = null;
+  for (const m of shown.filter(m => m.residency !== 'active_gpu')) {
+    if (family(m) !== fam) { fam = family(m); out.push(el('div', 'mg', fam)); }
+    out.push(modelItem(m));
+  }
+  if (!out.length) out.push(el('div', 'none', models.length ? 'No model matches.' : 'No chat models found in the models folder.'));
+  $('menuList').replaceChildren(...out);
+}
+function renderModelMenu() {
+  const items = [];
+  if (models.length > 6) {
+    const sb = el('div', 'msearch');
+    const inp = el('input'); inp.id = 'menuSearch'; inp.type = 'search'; inp.placeholder = 'Search ' + models.length + ' models'; inp.value = menuQuery;
+    inp.oninput = () => { menuQuery = inp.value; renderMenuList(); };
+    inp.onkeydown = e => { if (e.key === 'ArrowDown') { e.preventDefault(); const f = $('menuList').querySelector('.mi'); if (f) f.focus(); } else if (e.key === 'Enter') { const f = $('menuList').querySelector('.mi'); if (f) f.click(); } };
+    sb.append(inp); items.push(sb);
+  } else items.push(el('div', 'mh', 'Models'));
+  const list = el('div'); list.id = 'menuList'; items.push(list);
+  const foot = el('div', 'mf');
+  foot.append(el('span', null, 'A new pick loads on the next message'));
+  const btns = el('div', 'btns');
+  const active = models.find(m => m.residency === 'active_gpu');
+  if (active) {
+    const un = el('button', null, 'Unload'); un.title = 'Unload ' + active.id + ' and free the GPU';
+    un.onclick = async () => { un.disabled = true; await modelAction(active.id, 'sleep'); };
+    btns.append(un);
+  }
+  const manage = el('button', null, 'Manage'); manage.title = 'Open the dashboard'; manage.onclick = () => showTab(false);
+  btns.append(manage);
+  foot.append(btns);
+  items.push(foot);
+  $('modelMenu').replaceChildren(...items);
+  renderMenuList();
+}
+function openModelMenu() {
+  renderModelMenu();
+  $('modelMenu').hidden = false; $('modelBtn').setAttribute('aria-expanded', 'true');
+  const sel = $('menuSearch') || $('modelMenu').querySelector('.mi.on') || $('modelMenu').querySelector('.mi');
+  if (sel) sel.focus();
+}
+function closeModelMenu() { $('modelMenu').hidden = true; $('modelBtn').setAttribute('aria-expanded', 'false'); }
+$('modelBtn').onclick = e => { e.stopPropagation(); if ($('modelMenu').hidden) openModelMenu(); else closeModelMenu(); };
+document.addEventListener('click', e => { if (!$('modelWrap').contains(e.target)) closeModelMenu(); });
+$('modelMenu').addEventListener('keydown', e => {
+  const opts = [...$('modelMenu').querySelectorAll('.mi')];
+  const i = opts.indexOf(document.activeElement);
+  if (e.key === 'Escape') { closeModelMenu(); $('modelBtn').focus(); }
+  else if (i < 0) return; // keys typed in the search box
+  else if (e.key === 'ArrowDown' && opts.length) { e.preventDefault(); opts[(i + 1) % opts.length].focus(); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); if (i === 0 && $('menuSearch')) $('menuSearch').focus(); else opts[(i - 1 + opts.length) % opts.length].focus(); }
+});
+function fillModelSelect() {
+  if (!models.some(m => m.id === settings.model) && models.length) {
+    const a = models.find(m => m.residency === 'active_gpu') || models[0];
+    settings.model = a.id; saveSettings();
+  }
+  showModel();
+  if (!$('modelMenu').hidden) renderMenuList();
+}
+
+// ---------------- conversations ----------------
+// Empty chats from earlier sessions (before New chat reused them) are dropped.
+let chats = store.get('ocak_chats', []).filter(c => c.messages && c.messages.length);
+let currentId = store.get('ocak_current_chat', null);
+// localStorage is a few MB, so the saved copy of a message keeps only its attachments' names, sizes and server ids; the
+// bytes live on the server (see "attachments on the server") and come back when the chat is opened.
+function stripChatForStore(c) {
+  const strip = m => {
+    if (!m.audio && !m.docs && !m.images) return m;
+    const o = { ...m };
+    if (m.audio) o.audio = m.audio.map(a => ({ name: a.name, seconds: a.seconds, att: a.att }));
+    if (m.docs) o.docs = m.docs.map(d => ({ name: d.name, size: d.size, att: d.att }));
+    if (m.images) o.images = m.images.map(i => ({ name: i.name, w: i.w, h: i.h, att: i.att }));
+    return o;
+  };
+  return { ...c, messages: (c.messages || []).map(strip) };
+}
+function syncChatToServer(c) {
+  if (!c || !c.id || !c.messages || !c.messages.length) return;
+  fetch('/v1/ocak/chats/' + encodeURIComponent(c.id), {
+    method: 'PUT',
+    headers: authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify(stripChatForStore(c)),
+  }).catch(() => {});
+}
+function deleteChatOnServer(id) {
+  if (!id) return;
+  fetch('/v1/ocak/chats/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() }).catch(() => {});
+}
+async function loadServerChats() {
+  try {
+    const r = await fetch('/v1/ocak/chats', { headers: authHeaders() });
+    if (!r.ok) return;
+    const remote = await r.json();
+    if (!Array.isArray(remote)) return;
+    const byId = new Map();
+    for (const c of chats) if (c && c.id) byId.set(c.id, c);
+    const toPush = [];
+    for (const rc of remote) {
+      if (!rc || !rc.id || !Array.isArray(rc.messages) || !rc.messages.length) continue;
+      for (const m of rc.messages) if (m.streaming) { m.streaming = false; m.finish = m.finish || 'cancelled'; }
+      const local = byId.get(rc.id);
+      if (!local || (rc.updated || 0) > (local.updated || 0)) {
+        byId.set(rc.id, rc);
+      } else if ((local.updated || 0) > (rc.updated || 0)) {
+        toPush.push(local);
+      }
+    }
+    const remoteIds = new Set(remote.map(x => x && x.id).filter(Boolean));
+    for (const c of chats) if (c && c.id && c.messages && c.messages.length && !remoteIds.has(c.id)) toPush.push(c);
+    chats = [...byId.values()].sort((a, b) => (b.updated || 0) - (a.updated || 0)).slice(0, 200);
+    if (!current() && chats.length) currentId = chats[0].id;
+    saveChats(false);
+    renderList(); renderThread(); renderContextMeter();
+    for (const c of toPush.slice(0, 25)) syncChatToServer(c);
+  } catch {}
+}
+function saveChats(syncCurrent = true) {
+  store.set('ocak_chats', chats.slice(0, 200).map(stripChatForStore));
+  store.set('ocak_current_chat', currentId);
+  if (syncCurrent) {
+    const c = current();
+    if (c && c.messages && c.messages.length) syncChatToServer(c);
+  }
+}
+function current() { return chats.find(c => c.id === currentId) || null; }
+function newChat() {
+  // At most one empty chat: reuse it instead of piling up "New chat" entries.
+  const empty = chats.find(c => !c.messages.length);
+  if (empty) {
+    currentId = empty.id; empty.updated = Date.now();
+    chats = [empty, ...chats.filter(c => c !== empty)];
+    saveChats(); renderList(); renderThread();
+    $('sidebar').classList.remove('open'); $('input').focus();
+    return empty;
+  }
+  const c = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), title: 'New chat', messages: [], updated: Date.now() };
+  chats.unshift(c); currentId = c.id; saveChats(); renderList(); renderThread();
+  $('sidebar').classList.remove('open'); $('input').focus();
+  return c;
+}
+function dayGroup(t) {
+  const now = new Date(), day = 86400000;
+  const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  if (t >= start) return 'Today';
+  if (t >= start - day) return 'Yesterday';
+  if (t >= start - 7 * day) return 'Previous 7 days';
+  return 'Older';
+}
+let chatQuery = '';
+$('chatSearch').oninput = () => { chatQuery = $('chatSearch').value; renderList(); };
+function exportChatMarkdown(c) {
+  const lines = ['# ' + (c.title || 'Chat'), ''];
+  for (const m of c.messages || []) {
+    if (m.error) continue;
+    lines.push(m.role === 'user' ? '## User' : '## Assistant' + (m.model ? ' (' + m.model + ')' : ''));
+    lines.push('');
+    if (m.reasoning && m.reasoning.trim()) {
+      lines.push('<details><summary>Thought process</summary>', '', m.reasoning.trim(), '', '</details>', '');
+    }
+    if (m.content) lines.push(m.content, '');
+  }
+  const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = el('a');
+  const slug = (c.title || 'chat').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 48) || 'chat';
+  a.href = url; a.download = slug + '.md';
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+function startRenameChat(c, item, titleEl) {
+  const inp = el('input', 'rename-in');
+  inp.value = c.title || '';
+  let done = false;
+  const finish = commit => {
+    if (done) return;
+    done = true;
+    if (commit) {
+      const v = inp.value.trim();
+      if (v) { c.title = v.slice(0, 120); c.updated = Date.now(); saveChats(false); syncChatToServer(c); }
+    }
+    renderList();
+  };
+  inp.onclick = ev => ev.stopPropagation();
+  inp.onkeydown = ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
+    else if (ev.key === 'Escape') { ev.preventDefault(); finish(false); }
+  };
+  inp.onblur = () => finish(true);
+  titleEl.replaceWith(inp);
+  inp.focus(); inp.select();
+}
+function renderList() {
+  const out = [];
+  let last = null;
+  const q = chatQuery.trim().toLowerCase();
+  const filtered = q ? chats.filter(c => (c.title || '').toLowerCase().includes(q) || (c.messages || []).some(m => (m.content || '').toLowerCase().includes(q))) : chats;
+  for (const c of filtered) {
+    const g = dayGroup(c.updated || 0);
+    if (g !== last) { out.push(el('div', 'group', g)); last = g; }
+    const item = el('div', 'chatItem' + (c.id === currentId ? ' on' : ''));
+    const titleEl = el('span', 't', c.title);
+    titleEl.ondblclick = ev => { ev.stopPropagation(); startRenameChat(c, item, titleEl); };
+    item.append(titleEl);
+    const acts = el('span', 'acts-side');
+    const ren = iconButton('edit', 'Rename chat');
+    ren.onclick = ev => { ev.stopPropagation(); startRenameChat(c, item, titleEl); };
+    const exp = iconButton('export', 'Export Markdown');
+    exp.onclick = ev => { ev.stopPropagation(); exportChatMarkdown(c); };
+    const del = iconButton('trash', 'Delete chat');
+    del.onclick = ev => {
+      ev.stopPropagation();
+      if (busy && c.id === currentId) return;
+      chats = chats.filter(x => x.id !== c.id);
+      releaseAttachments(c);
+      deleteChatOnServer(c.id);
+      if (currentId === c.id) currentId = chats[0] ? chats[0].id : null;
+      saveChats(false); renderList(); renderThread(); renderContextMeter();
+    };
+    acts.append(ren, exp, del);
+    item.append(acts);
+    item.onclick = () => { if (busy) return; currentId = c.id; saveChats(); renderList(); renderThread(); $('sidebar').classList.remove('open'); };
+    out.push(item);
+  }
+  if (!out.length) out.push(el('div', 'side-empty', q ? 'No matching chats.' : 'No conversations yet. Saved on the server across devices.'));
+  $('chatList').replaceChildren(...out);
+}
+$('newChatBtn').onclick = () => { if (!busy) newChat(); };
+
+// ---------------- native MathML LaTeX renderer (zero external deps, XSS-safe DOM) ----------------
+const MATH_NS = 'http://www.w3.org/1998/Math/MathML';
+const mel = (tag, text) => { const e = document.createElementNS(MATH_NS, tag); if (text != null) e.textContent = text; return e; };
+const MATH_SYM = {
+  alpha:'α', beta:'β', gamma:'γ', delta:'δ', epsilon:'ϵ', varepsilon:'ε', zeta:'ζ', eta:'η', theta:'θ', vartheta:'ϑ',
+  iota:'ι', kappa:'κ', lambda:'λ', mu:'μ', nu:'ν', xi:'ξ', pi:'π', varpi:'ϖ', rho:'ρ', varrho:'ϱ', sigma:'σ', varsigma:'ς',
+  tau:'τ', upsilon:'υ', phi:'ϕ', varphi:'φ', chi:'χ', psi:'ψ', omega:'ω',
+  Gamma:'Γ', Delta:'Δ', Theta:'Θ', Lambda:'Λ', Xi:'Ξ', Pi:'Π', Sigma:'Σ', Upsilon:'Υ', Phi:'Φ', Psi:'Ψ', Omega:'Ω',
+  infty:'∞', partial:'∂', nabla:'∇', hbar:'ℏ', ell:'ℓ', wp:'℘', Re:'ℜ', Im:'ℑ', aleph:'ℵ', emptyset:'∅', varnothing:'∅',
+  forall:'∀', exists:'∃', nexists:'∄', neg:'¬', lnot:'¬', land:'∧', wedge:'∧', lor:'∨', vee:'∨',
+  in:'∈', notin:'∉', ni:'∋', subset:'⊂', subseteq:'⊆', supset:'⊃', supseteq:'⊇', cup:'∪', cap:'∩', setminus:'∖',
+  times:'×', div:'÷', cdot:'·', pm:'±', mp:'∓', ast:'∗', star:'⋆', circ:'∘', bullet:'•', oplus:'⊕', otimes:'⊗', odot:'⊙',
+  approx:'≈', sim:'∼', simeq:'≃', cong:'≅', equiv:'≡', propto:'∝', neq:'≠', ne:'≠', le:'≤', leq:'≤', ge:'≥', geq:'≥',
+  ll:'≪', gg:'≫', prec:'≺', succ:'≻', preceq:'≼', succeq:'≽', perp:'⊥', parallel:'∥', mid:'∣',
+  to:'→', rightarrow:'→', leftarrow:'←', leftrightarrow:'↔', mapsto:'↦', Rightarrow:'⇒', Leftarrow:'⇐', Leftrightarrow:'⇔',
+  iff:'⇔', implies:'⇒', ldots:'…', cdots:'⋯', dots:'…', vdots:'⋮', ddots:'⋱', prime:'′',
+  sum:'∑', prod:'∏', coprod:'∐', int:'∫', iint:'∬', iiint:'∭', oint:'∮', bigcup:'⋃', bigcap:'⋂', bigoplus:'⨁', bigotimes:'⨂',
+  langle:'⟨', rangle:'⟩', lceil:'⌈', rceil:'⌉', lfloor:'⌊', rfloor:'⌋',
+  quad:' ', qquad:'  ', ',':' ', ';':' ', ':':' ', '!':'', ' ':' ', '%':'%', '{':'{', '}':'}', '_':'_', '$':'$', '#':'#', '&':'&',
+};
+const BIG_OPS = new Set(['sum','prod','coprod','bigcup','bigcap','bigoplus','bigotimes','lim','max','min','sup','inf','argmax','argmin']);
+const MATH_FUNCS = new Set(['sin','cos','tan','cot','sec','csc','arcsin','arccos','arctan','sinh','cosh','tanh','log','ln','exp','lim','max','min','sup','inf','arg','det','dim','ker','deg','gcd','lcm','Pr','mod','argmax','argmin']);
+const ACCENTS = { hat:'^', bar:'¯', tilde:'~', vec:'→', dot:'˙', ddot:'¨', overline:'¯' };
+const BLACKBOARD = { R:'ℝ', N:'ℕ', Z:'ℤ', Q:'ℚ', C:'ℂ', E:'𝔼', P:'ℙ', F:'𝔽', H:'ℍ' };
+
+function texToMathML(tex, display) {
+  let i = 0;
+  const n = tex.length;
+  const skipWs = () => { while (i < n && /\s/.test(tex[i])) i++; };
+  const readCmd = () => {
+    i++; // skip '\'
+    if (i >= n) return '';
+    if (!/[a-zA-Z]/.test(tex[i])) return tex[i++];
+    const s = i;
+    while (i < n && /[a-zA-Z*]/.test(tex[i])) i++;
+    return tex.slice(s, i);
+  };
+  const readRawGroup = () => {
+    skipWs();
+    if (i >= n) return '';
+    if (tex[i] !== '{') return tex[i++];
+    i++;
+    let depth = 1, s = i;
+    while (i < n && depth > 0) {
+      if (tex[i] === '\\') { i += 2; continue; }
+      if (tex[i] === '{') depth++;
+      else if (tex[i] === '}') depth--;
+      if (depth > 0) i++;
+    }
+    const out = tex.slice(s, i);
+    if (i < n && tex[i] === '}') i++;
+    return out;
+  };
+  const readOptBracket = () => {
+    skipWs();
+    if (i >= n || tex[i] !== '[') return null;
+    i++;
+    let depth = 1, s = i;
+    while (i < n && depth > 0) {
+      if (tex[i] === '\\') { i += 2; continue; }
+      if (tex[i] === '[') depth++;
+      else if (tex[i] === ']') depth--;
+      if (depth > 0) i++;
+    }
+    const out = tex.slice(s, i);
+    if (i < n && tex[i] === ']') i++;
+    return out;
+  };
+  const parseEnv = env => {
+    const endTok = '\\end{' + env + '}';
+    const endAt = tex.indexOf(endTok, i);
+    const body = endAt >= 0 ? tex.slice(i, endAt) : tex.slice(i);
+    i = endAt >= 0 ? endAt + endTok.length : n;
+    const tbl = mel('mtable');
+    const rows = body.split(/\\\\/);
+    for (const r of rows) {
+      if (!r.trim()) continue;
+      const tr = mel('mtr');
+      for (const cell of r.split('&')) {
+        const td = mel('mtd');
+        td.append(texToMathRow(cell.trim()));
+        tr.append(td);
+      }
+      tbl.append(tr);
+    }
+    const wrap = (l, r) => { const row = mel('mrow'); if (l) row.append(mel('mo', l)); row.append(tbl); if (r) row.append(mel('mo', r)); return row; };
+    if (env === 'pmatrix') return wrap('(', ')');
+    if (env === 'bmatrix') return wrap('[', ']');
+    if (env === 'Bmatrix') return wrap('{', '}');
+    if (env === 'vmatrix') return wrap('|', '|');
+    if (env === 'Vmatrix') return wrap('‖', '‖');
+    if (env === 'cases') return wrap('{', '');
+    return tbl;
+  };
+  const parseAtom = () => {
+    skipWs();
+    if (i >= n) return null;
+    const ch = tex[i];
+    if (ch === '{') {
+      i++;
+      const row = parseSeq('}');
+      if (i < n && tex[i] === '}') i++;
+      return row;
+    }
+    if (ch === '\\') {
+      const cmd = readCmd();
+      if (cmd === 'frac' || cmd === 'dfrac' || cmd === 'tfrac') {
+        const num = parseAtom() || mel('mrow');
+        const den = parseAtom() || mel('mrow');
+        const f = mel('mfrac'); f.append(num, den); return f;
+      }
+      if (cmd === 'sqrt') {
+        const opt = readOptBracket();
+        const body = parseAtom() || mel('mrow');
+        if (opt != null) { const mr = mel('mroot'); mr.append(body, texToMathRow(opt)); return mr; }
+        const ms = mel('msqrt'); ms.append(body); return ms;
+      }
+      if (cmd === 'text' || cmd === 'textrm' || cmd === 'mbox' || cmd === 'operatorname') {
+        return mel('mtext', readRawGroup());
+      }
+      if (cmd === 'mathrm' || cmd === 'mathbf' || cmd === 'boldsymbol' || cmd === 'mathcal') {
+        const t = readRawGroup();
+        const e = mel('mi', t);
+        if (cmd === 'mathrm') e.setAttribute('mathvariant', 'normal');
+        else if (cmd === 'mathbf' || cmd === 'boldsymbol') e.setAttribute('mathvariant', 'bold');
+        return e;
+      }
+      if (cmd === 'mathbb') {
+        const t = readRawGroup().trim();
+        return mel('mi', [...t].map(c => BLACKBOARD[c] || c).join(''));
+      }
+      if (ACCENTS[cmd]) {
+        const base = parseAtom() || mel('mrow');
+        const ov = mel('mover'); ov.setAttribute('accent', 'true'); ov.append(base, mel('mo', ACCENTS[cmd])); return ov;
+      }
+      if (cmd === 'underline') {
+        const base = parseAtom() || mel('mrow');
+        const un = mel('munder'); un.append(base, mel('mo', '_')); return un;
+      }
+      if (cmd === 'boxed') {
+        const inner = parseAtom() || mel('mrow');
+        const box = mel('mrow');
+        box.style.border = '1px solid var(--border2)';
+        box.style.padding = '3px 8px';
+        box.style.borderRadius = '6px';
+        box.append(inner);
+        return box;
+      }
+      if (cmd === 'left' || cmd === 'right') {
+        skipWs();
+        if (i >= n) return null;
+        if (tex[i] === '.') { i++; return null; }
+        if (tex[i] === '\\') { const c2 = readCmd(); return mel('mo', MATH_SYM[c2] || c2); }
+        return mel('mo', tex[i++]);
+      }
+      if (cmd === 'begin') {
+        return parseEnv(readRawGroup().trim());
+      }
+      if (cmd === 'limits' || cmd === 'nolimits' || cmd === 'displaystyle' || cmd === 'textstyle') return null;
+      if (MATH_FUNCS.has(cmd)) { const e = mel('mo', cmd); e.dataset.bigop = BIG_OPS.has(cmd) ? '1' : ''; return e; }
+      if (MATH_SYM[cmd] !== undefined) {
+        const sym = MATH_SYM[cmd];
+        const isIdent = /^[α-ωϵεϑϖϱςϕφΓΔΘΛΞΠΣΥΦΨΩℏℓ℘ℜℑℵ]$/.test(sym);
+        const e = mel(isIdent ? 'mi' : 'mo', sym);
+        if (BIG_OPS.has(cmd)) e.dataset.bigop = '1';
+        return e;
+      }
+      return mel('mi', cmd);
+    }
+    if (/[0-9]/.test(ch)) {
+      const s = i;
+      while (i < n && /[0-9.]/.test(tex[i])) i++;
+      return mel('mn', tex.slice(s, i));
+    }
+    if (/[a-zA-Z]/.test(ch)) {
+      i++;
+      return mel('mi', ch);
+    }
+    i++;
+    return mel('mo', ch === '-' ? '−' : ch);
+  };
+  const parseSeq = stopChar => {
+    const row = mel('mrow');
+    while (i < n) {
+      skipWs();
+      if (i >= n || (stopChar && tex[i] === stopChar)) break;
+      let base = parseAtom();
+      if (!base) continue;
+      let sub = null, sup = null;
+      for (;;) {
+        skipWs();
+        if (i < n && tex[i] === '_' && !sub) { i++; sub = parseAtom(); }
+        else if (i < n && tex[i] === '^' && !sup) { i++; sup = parseAtom(); }
+        else if (i < n && tex[i] === "'") { i++; sup = sup ? (() => { const r = mel('mrow'); r.append(sup, mel('mo', '′')); return r; })() : mel('mo', '′'); }
+        else break;
+      }
+      const underOver = display && base.dataset && base.dataset.bigop === '1';
+      if (sub && sup) {
+        const e = mel(underOver ? 'munderover' : 'msubsup'); e.append(base, sub, sup); base = e;
+      } else if (sub) {
+        const e = mel(underOver ? 'munder' : 'msub'); e.append(base, sub); base = e;
+      } else if (sup) {
+        const e = mel(underOver ? 'mover' : 'msup'); e.append(base, sup); base = e;
+      }
+      row.append(base);
+    }
+    return row.childNodes.length === 1 ? row.firstChild : row;
+  };
+  const m = mel('math');
+  if (display) m.setAttribute('display', 'block');
+  m.append(parseSeq(null));
+  return m;
+}
+function texToMathRow(tex) {
+  const m = texToMathML(tex, false);
+  const r = mel('mrow');
+  while (m.firstChild) r.append(m.firstChild);
+  return r.childNodes.length === 1 ? r.firstChild : r;
+}
+
+// ---------------- markdown (safe: builds DOM nodes, no HTML parsing) ----------------
+function inline(text, parent) {
+  const re = /(`[^`\n]+`)|(\\\((.+?)\\\))|(\$(?!\s)([^$\n]+?)(?<!\s)\$(?!\d))|(\*\*[^*\n]+\*\*)|(\*[^*\s\n][^*\n]*\*)|(\[[^\]\n]+\]\((https?:\/\/[^)\s]+)\))/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) parent.append(text.slice(last, m.index));
+    if (m[1]) parent.append(el('code', null, m[1].slice(1, -1)));
+    else if (m[2]) parent.append(texToMathML(m[3].trim(), false));
+    else if (m[4]) parent.append(texToMathML(m[5].trim(), false));
+    else if (m[6]) { const s = el('strong'); inline(m[6].slice(2, -2), s); parent.append(s); }
+    else if (m[7]) { const e = el('em'); inline(m[7].slice(1, -1), e); parent.append(e); }
+    else if (m[8]) {
+      const a = el('a', null, m[8].slice(1, m[8].indexOf('](')));
+      a.href = m[9]; a.target = '_blank'; a.rel = 'noopener noreferrer';
+      parent.append(a);
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) parent.append(text.slice(last));
+}
+function codeBlock(lang, code) {
+  const box = el('div', 'codeblock');
+  const bar = el('div', 'bar');
+  bar.append(el('span', null, lang || 'code'));
+  const cp = el('button'); cp.append(icon('copy'), el('span', null, 'Copy'));
+  cp.onclick = () => copyText(code, cp);
+  bar.append(cp);
+  const pre = el('pre'); pre.append(el('code', null, code));
+  box.append(bar, pre);
+  return box;
+}
+function parseTableRow(line) {
+  let s = line.trim();
+  if (s.startsWith('|')) s = s.slice(1);
+  if (s.endsWith('|')) s = s.slice(0, -1);
+  return s.split('|').map(c => c.trim());
+}
+function isTableSep(line) {
+  const s = line.trim();
+  if (!s.includes('-')) return false;
+  const cells = parseTableRow(s);
+  return cells.length >= 1 && cells.every(c => /^:?-{3,}:?$/.test(c));
+}
+function tableAligns(line) {
+  return parseTableRow(line).map(c => {
+    const l = c.startsWith(':'), r = c.endsWith(':');
+    return l && r ? 'center' : r ? 'right' : 'left';
+  });
+}
+function blocks(text, out) {
+  const lines = text.split('\n');
+  let para = [];
+  let stack = [];        // open lists: { el, indent }
+  let gap = false;       // blank line seen since the last list line
+  const flushPara = () => { if (para.length) { const p = el('p'); para.forEach((l, i) => { if (i) p.append(el('br')); inline(l, p); }); out.append(p); para = []; } };
+  const closeLists = () => { if (stack.length) out.append(stack[0].el); stack = []; gap = false; };
+  for (let liIdx = 0; liIdx < lines.length; liIdx++) {
+    const raw = lines[liIdx];
+    const line = raw.replace(/\s+$/, '');
+    let m;
+    if (!line.trim()) { flushPara(); if (stack.length) gap = true; continue; }
+    // Display math block: $$...$$ or \[...\] (single-line or multi-line).
+    const trimmed = line.trim();
+    if (trimmed.startsWith('$$') || trimmed.startsWith('\\[')) {
+      const isDollar = trimmed.startsWith('$$');
+      const closeTok = isDollar ? '$$' : '\\]';
+      const afterOpen = trimmed.slice(2);
+      const sameLineClose = afterOpen.indexOf(closeTok);
+      let texBody = null;
+      if (sameLineClose >= 0) {
+        texBody = afterOpen.slice(0, sameLineClose).trim();
+      } else {
+        const parts = afterOpen ? [afterOpen] : [];
+        let j = liIdx + 1, found = false;
+        while (j < lines.length) {
+          const at = lines[j].indexOf(closeTok);
+          if (at >= 0) {
+            if (at > 0) parts.push(lines[j].slice(0, at));
+            found = true; break;
+          }
+          parts.push(lines[j]);
+          j++;
+        }
+        if (found) { texBody = parts.join('\n').trim(); liIdx = j; }
+      }
+      if (texBody !== null) {
+        flushPara(); closeLists();
+        const box = el('div', 'math-display');
+        box.append(texToMathML(texBody, true));
+        out.append(box);
+        continue;
+      }
+    }
+    // GFM pipe table: header row + separator row (| --- | :---: | ---: |) + 0..N body rows.
+    if (line.includes('|') && liIdx + 1 < lines.length && isTableSep(lines[liIdx + 1])) {
+      flushPara(); closeLists();
+      const head = parseTableRow(line);
+      const aligns = tableAligns(lines[liIdx + 1]);
+      const wrap = el('div', 'md-table');
+      const tbl = el('table');
+      const thead = el('thead'), hr = el('tr');
+      head.forEach((cell, ci) => {
+        const th = el('th');
+        if (aligns[ci] && aligns[ci] !== 'left') th.style.textAlign = aligns[ci];
+        inline(cell, th);
+        hr.append(th);
+      });
+      thead.append(hr); tbl.append(thead);
+      const tbody = el('tbody');
+      liIdx += 2;
+      while (liIdx < lines.length) {
+        const rline = lines[liIdx].replace(/\s+$/, '');
+        if (!rline.trim() || !rline.includes('|')) { liIdx--; break; }
+        const cells = parseTableRow(rline);
+        const tr = el('tr');
+        for (let ci = 0; ci < Math.max(head.length, cells.length); ci++) {
+          const td = el('td');
+          if (aligns[ci] && aligns[ci] !== 'left') td.style.textAlign = aligns[ci];
+          if (cells[ci]) inline(cells[ci], td);
+          tr.append(td);
+        }
+        tbody.append(tr);
+        liIdx++;
+      }
+      if (tbody.childNodes.length) tbl.append(tbody);
+      wrap.append(tbl); out.append(wrap);
+      continue;
+    }
+    if ((m = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/))) {
+      flushPara();
+      const indent = m[1].replace(/\t/g, '    ').length;
+      const ordered = /\d/.test(m[2]);
+      while (stack.length > 1 && indent < stack[stack.length - 1].indent) stack.pop();
+      let top = stack[stack.length - 1];
+      if (top && indent > top.indent + 1 && top.el.lastChild) {
+        const sub = el(ordered ? 'ol' : 'ul');
+        if (ordered) sub.start = parseInt(m[2], 10) || 1;
+        top.el.lastChild.append(sub);
+        stack.push(top = { el: sub, indent });
+      } else if (!top || (top.el.tagName === 'OL') !== ordered) {
+        if (stack.length <= 1) {
+          closeLists();
+          const l = el(ordered ? 'ol' : 'ul');
+          if (ordered) l.start = parseInt(m[2], 10) || 1;
+          stack = [top = { el: l, indent }];
+        }
+      }
+      const li = el('li'); inline(m[3], li); top.el.append(li);
+      gap = false;
+      continue;
+    }
+    // Indented text right after a list item continues it; anything else ends the lists.
+    if (stack.length && (!gap || /^\s{2,}/.test(raw))) {
+      const li = stack[stack.length - 1].el.lastChild;
+      if (li) { li.append(gap ? el('br') : ' '); inline(line.trim(), li); gap = false; continue; }
+    }
+    closeLists();
+    if ((m = line.match(/^(#{1,4})\s+(.*)$/))) { flushPara(); const h = el('h' + m[1].length); inline(m[2], h); out.append(h); continue; }
+    if ((m = line.match(/^>\s?(.*)$/))) { flushPara(); const q = el('blockquote'); inline(m[1], q); out.append(q); continue; }
+    if (/^\s*([-*_])(\s*\1){2,}\s*$/.test(line)) { flushPara(); out.append(el('hr')); continue; }
+    para.push(line);
+  }
+  flushPara(); closeLists();
+}
+function renderMarkdown(text, out) {
+  out.replaceChildren();
+  const re = /```([\w+#.-]*)[^\n]*\n?([\s\S]*?)(```|$)/g;
+  let last = 0, m;
+  while ((m = re.exec(text))) {
+    if (m.index > last) blocks(text.slice(last, m.index), out);
+    out.append(codeBlock(m[1], m[2].replace(/\n$/, '')));
+    last = re.lastIndex;
+    if (m[0].length === 0) break;
+  }
+  if (last < text.length) blocks(text.slice(last), out);
+}
+async function copyText(t, btn) {
+  try { await navigator.clipboard.writeText(t); } catch {
+    const ta = el('textarea'); ta.value = t; document.body.append(ta); ta.select();
+    try { document.execCommand('copy'); } catch {} ta.remove();
+  }
+  if (btn && !btn.dataset.copied) {
+    // Swap the button's own (constant) content for a check mark for a moment.
+    const old = [...btn.childNodes];
+    btn.dataset.copied = '1';
+    btn.replaceChildren(icon('check'), ...(old.length > 1 ? [el('span', null, 'Copied')] : []));
+    setTimeout(() => { btn.replaceChildren(...old); delete btn.dataset.copied; }, 1200);
+  }
+}
+
+// ---------------- thread rendering ----------------
+function statsText(m) {
+  const t = m.timings;
+  if (!t) return '';
+  const parts = [];
+  if (t.prompt_n != null) parts.push(t.prompt_n + ' prompt tok' + (t.cache_n ? ' (' + t.cache_n + ' cached)' : '') + (t.prompt_per_second ? ' @ ' + t.prompt_per_second.toFixed(0) + '/s' : ''));
+  if (t.predicted_n != null) parts.push(t.predicted_n + ' tok @ ' + (t.predicted_per_second || 0).toFixed(1) + '/s');
+  if (t.mtp_drafted) parts.push('MTP ' + t.mtp_accepted + '/' + t.mtp_drafted);
+  return parts.join(' · ');
+}
+function messageView(m, idx, isLast) {
+  const wrap = el('div', 'msg ' + (m.error ? 'assistant error' : m.role) + (isLast ? ' last' : ''));
+  if (m.role === 'user') {
+    if ((m.images || []).length) {
+      const box = el('div', 'pics');
+      for (const i of m.images) {
+        if (i.dataUrl) { const im = el('img'); im.src = i.dataUrl; im.alt = i.name; im.title = i.name; box.append(im); }
+        else box.append(el('div', 'clip-note', '🖼 ' + i.name + attNote(i)));
+      }
+      wrap.append(box);
+    }
+    for (const d of m.docs || []) wrap.append(docChip(d, d.dataUrl ? null : attNote(d)));
+    for (const a of m.audio || []) wrap.append(clipView(a));
+    if (m.content || !((m.audio || []).length + (m.docs || []).length + (m.images || []).length)) wrap.append(el('div', 'bubble', m.content));
+    if (!busy) {
+      const uActs = el('div', 'u-acts');
+      const ed = iconButton('edit', 'Edit & retry');
+      ed.onclick = () => editUserMessage(idx, wrap, m);
+      uActs.append(ed);
+      wrap.append(uActs);
+    }
+    return wrap;
+  }
+  const av = el('div', 'avatar'); av.append(icon('flame18')); wrap.append(av);
+  if (m.reasoning && m.reasoning.trim()) {
+    const d = el('details', 'think');
+    d.open = !!m.thinkingOpen;
+    d.ontoggle = () => { m.thinkingOpen = d.open; };
+    const sum = el('summary');
+    sum.append(icon('brain'), el('span', m.streaming && !m.content ? 'shimmer' : null, m.streaming && !m.content ? 'Thinking…' : 'Thought process'));
+    const ch = el('span', 'chev'); ch.append(icon('chev')); sum.append(ch);
+    d.append(sum, el('div', 'body', m.reasoning.trim()));
+    wrap.append(d);
+  }
+  const bubble = el('div', 'bubble');
+  if (m.error) bubble.textContent = m.content;
+  else if (m.streaming && !m.content && !(m.reasoning || '').trim()) { const t = el('div', 'typing'); t.append(el('i'), el('i'), el('i')); bubble.append(t); }
+  else renderMarkdown(m.content || '', bubble);
+  if (m.streaming && m.content) bubble.classList.add('cursor');
+  wrap.append(bubble);
+  if (!m.streaming) {
+    const meta = el('div', 'meta');
+    const cp = iconButton('copy', 'Copy'); cp.onclick = () => copyText(m.content || '', cp);
+    meta.append(cp);
+    if (isLast) { const rg = iconButton('redo', 'Regenerate'); rg.onclick = () => regenerate(); meta.append(rg); }
+    const st = statsText(m);
+    if (m.model) meta.append(el('span', 'stat model', m.model));
+    if (st) meta.append(el('span', 'stat', '· ' + st));
+    if (m.finish === 'length') meta.append(el('span', 'note', 'stopped at max tokens'));
+    if (m.finish === 'cancelled') meta.append(el('span', 'note', 'stopped'));
+    wrap.append(meta);
+  }
+  return wrap;
+}
+const SUGGESTIONS = [
+  { ic: 'bulb', t: 'Explain a concept', d: 'How does attention work in a transformer?', p: 'Explain how attention works in a transformer, in plain words with a small example.' },
+  { ic: 'code', t: 'Write some code', d: 'A Rust function that parses a CSV line', p: 'Write a Rust function that splits one CSV line into fields, handling quoted commas. Add a short test.' },
+  { ic: 'doc', t: 'Summarize a document', d: 'Attach a PDF, Office, EPUB or text file', p: 'Summarize this document in five bullet points.', file: true },
+  { ic: 'wave', t: 'Transcribe audio', d: 'Attach a clip or record one (Gemma 4)', p: 'Transcribe this audio.', audio: true },
+];
+// ---------------- first start: models that suit this PC (/v1/ocak/starter) ----------------
+let starter = null, starterErr = '', starterAsked = false, starterSig = '';
+const gb0 = b => Math.round(b / 1024 ** 3) + ' GB';
+const ROLES = { best: 'Best for this PC', middle: 'Smaller', light: 'Quick and small' };
+const ACTIVE_JOB = ['queued', 'running', 'verifying'];
+function loadStarter() {
+  if (starterAsked) return;
+  starterAsked = true;
+  api('/v1/ocak/starter').then(r => { starter = r; }, () => { starter = { picks: [] }; }).then(renderStarter);
+}
+// Called when the picks or a download's progress change.
+function renderStarter() {
+  // Nothing new: leave the buttons alone, so that a click in progress is not lost.
+  const sig = JSON.stringify([!!starter, starterErr, models.sig, dlJobsCache.map(j => [j.id, j.state, j.done])]);
+  if (sig === starterSig) return;
+  starterSig = sig;
+  const box = $('starterBox');
+  if (box) box.replaceChildren(...starterBody());
+  const dl = $('dlStarter');
+  if (!starter || !starter.picks.length) { dl.replaceChildren(); return; }
+  dl.replaceChildren(el('h3', null, 'Tested with Ocak, chosen for this PC'), pickCards());
+}
+function pickCards() {
+  const grid = el('div', 'starter');
+  grid.append(...starter.picks.map(k => {
+    const c = el('div', 'pick ' + k.role);
+    const badges = el('div', 'bs');
+    const plan = planBadge({ exact: true, fit: k.fit });
+    plan.textContent = { fits: 'Fits in the GPU', cpu: 'Runs on the CPU' }[k.fit.verdict] || 'Uses GPU and RAM';
+    badges.append(plan);
+    if (k.vision) badges.append(el('span', 'badge vision', 'Sees images'));
+    if (k.audio) badges.append(el('span', 'badge audio', 'Hears audio'));
+    c.append(el('div', 'role', ROLES[k.role] || ''), el('div', 'nm', k.name), el('div', 'ds', k.about), badges);
+    const have = models.find(m => m.id === k.model);
+    const job = dlJobsCache.find(j => j.repo === k.repo && j.state !== 'done' && j.files.some(f => f.model === k.model));
+    if (have && !(job && ACTIVE_JOB.includes(job.state))) {
+      const b = el('button', null, 'Use in chat');
+      b.onclick = () => { pickModel(k.model); showTab('chat'); };
+      c.append(b);
+    } else if (job && ACTIVE_JOB.includes(job.state)) {
+      const p = el('div', 'pg'), bar = el('div', 'barline'), fill = el('div', 'fill');
+      fill.style.width = (job.total ? 100 * job.done / job.total : 0).toFixed(1) + '%'; bar.append(fill);
+      const stop = el('button', null, 'Cancel');
+      stop.onclick = () => api('/v1/ocak/hf/downloads/' + job.id + '/cancel', { method: 'POST' }).then(refreshJobs).catch(() => {});
+      p.append(bar, el('span', null, jobLine(job)), stop);
+      c.append(p);
+    } else {
+      // A stopped download goes on where it was: the server keeps the partial files.
+      const b = el('button', k.role === 'best' ? 'primary' : null, (job && job.done ? 'Resume download, ' : 'Download, ') + (k.bytes / 1e9).toFixed(1) + ' GB');
+      b.onclick = async () => {
+        b.disabled = true; starterErr = '';
+        try { await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo: k.repo, files: k.files }) }); }
+        catch (e) { starterErr = e.message; }
+        await refreshJobs();
+        renderStarter();
+      };
+      c.append(b);
+      if (job && job.error) starterErr = job.error;
+    }
+    return c;
+  }));
+  return grid;
+}
+function starterBody() {
+  if (!starter) return [el('div', 'starter-note', 'Looking at this PC…')];
+  const out = [], note = el('div', 'starter-note');
+  const all = el('button', null, 'Browse all models'); all.onclick = () => showTab('dl');
+  if (starter.picks.length) {
+    out.push(pickCards());
+    const pc = [];
+    if (starter.gpu) pc.push(starter.gpu.name.replace(/ \((RADV|LLVM)[^)]*\)/, '') + (starter.gpu.discrete ? ', ' + gb0(starter.gpu.vram_bytes) : ''));
+    if (starter.ram_bytes) pc.push(gb0(starter.ram_bytes) + ' RAM');
+    if (pc.length) note.append('This PC: ' + pc.join(' · ') + '. ');
+    if (starter.vram_busy_bytes) note.append('Other programs are using ' + gb0(starter.vram_busy_bytes) + ' of graphics memory right now; close them before loading a large model. ');
+  } else note.append('None of the tested models suits this PC or its free disk space. ');
+  note.append(all);
+  if (starterErr) note.append(el('div', 'err', starterErr));
+  out.push(note);
+  return out;
+}
+function starterView() {
+  loadStarter();
+  const e = el('div', 'empty first');
+  const logo = el('div', 'logo'); logo.append(icon('flame40'));
+  const box = el('div'); box.id = 'starterBox'; box.append(...starterBody());
+  e.append(logo, el('h1', null, 'Pick your first model'), el('div', 'sub', 'It is downloaded once and then runs on this PC, also without internet.'), box);
+  return e;
+}
+function emptyView() {
+  // `sig` is set by the first status message: until then it is not known whether there are models.
+  if (models.sig !== undefined && !models.length) return starterView();
+  const e = el('div', 'empty');
+  const logo = el('div', 'logo'); logo.append(icon('flame40'));
+  const sub = el('div', 'sub'); sub.append('Running locally on ', el('b', null, settings.model || 'no model yet'));
+  const grid = el('div', 'suggest');
+  for (const s of SUGGESTIONS) {
+    const b = el('button');
+    const ic = el('span', 'ic'); ic.append(icon(s.ic));
+    const tx = el('span'); tx.append(el('div', 'tt', s.t), el('div', 'ds', s.d));
+    b.append(ic, tx);
+    b.onclick = () => { $('input').value = s.p; autosize(); $('input').focus(); if (s.audio || s.file) $('fileInput').click(); };
+    grid.append(b);
+  }
+  e.append(logo, el('h1', null, 'What can I help with?'), sub, grid);
+  return e;
+}
+function syncAssistantBody(wrap, m) {
+  const hasThink = !!(m.reasoning && m.reasoning.trim());
+  let d = wrap.querySelector(':scope > details.think');
+  const bubble = wrap.querySelector(':scope > .bubble');
+  if (hasThink) {
+    if (!d) {
+      d = el('details', 'think');
+      d.open = !!m.thinkingOpen;
+      d.ontoggle = () => { m.thinkingOpen = d.open; };
+      const sum = el('summary');
+      sum.append(icon('brain'), el('span'), el('span', 'chev'));
+      sum.lastChild.append(icon('chev'));
+      d.append(sum, el('div', 'body'));
+      wrap.insertBefore(d, bubble);
+    } else if (!m.thinkingOpen && d.open && m.content) {
+      d.open = false;
+    }
+    const lbl = d.querySelector('summary > span');
+    const thinkingNow = !!(m.streaming && !m.content);
+    lbl.className = thinkingNow ? 'shimmer' : '';
+    lbl.textContent = thinkingNow ? 'Thinking…' : 'Thought process';
+    const body = d.querySelector(':scope > .body');
+    const txt = m.reasoning.trim();
+    if (body.textContent !== txt) {
+      const stickThink = body.scrollHeight - body.scrollTop - body.clientHeight < 48;
+      body.textContent = txt;
+      if (stickThink && m.streaming) body.scrollTop = body.scrollHeight;
+    }
+  } else if (d) {
+    d.remove();
+  }
+  if (m.error) {
+    bubble.textContent = m.content;
+  } else if (m.streaming && !m.content && !hasThink) {
+    if (!bubble.querySelector(':scope > .typing')) {
+      const t = el('div', 'typing'); t.append(el('i'), el('i'), el('i'));
+      bubble.replaceChildren(t);
+    }
+  } else {
+    bubble.replaceChildren();
+    renderMarkdown(m.content || '', bubble);
+  }
+  bubble.classList.toggle('cursor', !!(m.streaming && m.content));
+}
+function updateStreamingMessage() {
+  const c = current();
+  const th = $('thread');
+  if (!c || !c.messages.length || th.children.length !== c.messages.length) {
+    renderThread();
+    return;
+  }
+  const last = c.messages[c.messages.length - 1];
+  const wrap = th.lastElementChild;
+  if (!last || last.role !== 'assistant' || !wrap || !wrap.classList.contains('assistant')) {
+    renderThread();
+    return;
+  }
+  syncAssistantBody(wrap, last);
+}
+function editUserMessage(idx, wrap, m) {
+  if (busy) return;
+  const c = current();
+  if (!c || c.messages[idx] !== m) return;
+  const bubble = wrap.querySelector(':scope > .bubble');
+  const uActs = wrap.querySelector(':scope > .u-acts');
+  if (uActs) uActs.remove();
+  const box = el('div', 'edit-box');
+  const ta = el('textarea');
+  ta.value = m.content || '';
+  const acts = el('div', 'eb-acts');
+  const cancel = el('button', null, 'Cancel');
+  cancel.onclick = () => renderThread();
+  const save = el('button', 'primary', 'Save & send');
+  const commit = () => {
+    const nextText = ta.value.trim();
+    if (!nextText && !((m.audio || []).length + (m.docs || []).length + (m.images || []).length)) return;
+    m.content = nextText;
+    c.messages.length = idx + 1;
+    send(null);
+  };
+  save.onclick = commit;
+  ta.onkeydown = e => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); commit(); }
+    else if (e.key === 'Escape') { e.preventDefault(); renderThread(); }
+  };
+  acts.append(cancel, save);
+  box.append(ta, acts);
+  if (bubble) bubble.replaceWith(box); else wrap.append(box);
+  ta.focus();
+  ta.setSelectionRange(ta.value.length, ta.value.length);
+}
+function renderThread() {
+  const c = current();
+  const th = $('thread');
+  if (!c || !c.messages.length) { th.replaceChildren(emptyView()); renderContextMeter(); return; }
+  th.replaceChildren(...c.messages.map((m, i) => messageView(m, i, i === c.messages.length - 1)));
+  renderContextMeter();
+  hydrateChat(c).then(n => { if (n && current() === c) renderThread(); });
+}
+
+// ---------------- attachments on the server ----------------
+// Each attachment is stored as its data URL text, under the SHA-256 of that text (the same file twice is one file).
+// Uploads happen when the file is attached; a chat reloaded from localStorage fetches its attachments again when it is
+// opened or sent. An attachment the server no longer has (evicted, or the server's folder changed) is marked lost.
+const attBytes = x => x.b64 ? 'data:audio/wav;base64,' + x.b64 : x.dataUrl;
+async function uploadAttachment(x) {
+  try {
+    const r = await fetch('/v1/ocak/attachments', { method: 'PUT', headers: authHeaders({ 'Content-Type': 'text/plain' }), body: attBytes(x) });
+    if (!r.ok) return;
+    x.att = (await r.json()).id;
+    saveChats();
+  } catch {}
+}
+const attTried = new WeakSet();
+function attItems(c) { return c.messages.flatMap(m => [...(m.audio || []), ...(m.docs || []), ...(m.images || [])]); }
+// Fetches the attachments of `c` that are known only by id; resolves to how many arrived.
+async function hydrateChat(c) {
+  const todo = attItems(c).filter(x => x.att && !x.b64 && !x.dataUrl && !x.lost && !attTried.has(x));
+  todo.forEach(x => attTried.add(x));
+  let n = 0;
+  await Promise.all(todo.map(async x => {
+    try {
+      const r = await fetch('/v1/ocak/attachments/' + x.att, { headers: authHeaders() });
+      if (r.status === 404) { x.lost = true; n++; return; }
+      if (!r.ok) { attTried.delete(x); return; }
+      const t = await r.text();
+      if (x.seconds != null) x.b64 = t.slice(t.indexOf(',') + 1); else x.dataUrl = t;
+      n++;
+    } catch { attTried.delete(x); }
+  }));
+  return n;
+}
+// Deletes what `gone` (a removed chat) stored, unless another chat still uses it.
+function releaseAttachments(gone) {
+  const used = new Set(chats.flatMap(attItems).map(x => x.att).filter(Boolean));
+  for (const id of new Set(attItems(gone).map(x => x.att).filter(Boolean))) {
+    if (!used.has(id)) fetch('/v1/ocak/attachments/' + id, { method: 'DELETE', headers: authHeaders() }).catch(() => {});
+  }
+}
+const attNote = x => x.att && !x.lost ? ' (loading…)' : x.lost ? ' (no longer on the server)' : ' (not kept after reload)';
+function nearBottom() { const s = $('messages'); return s.scrollHeight - s.scrollTop - s.clientHeight < 120; }
+function scrollBottom() { const s = $('messages'); s.scrollTop = s.scrollHeight; }
+
+// ---------------- audio attachments ----------------
+// Every clip is decoded by the browser (any format it can play, recordings included), mixed to mono at 16 kHz and
+// sent as 16-bit WAV: the rate the Gemma 4 audio encoder works at, and 32 KB per second on the wire.
+const RATE = 16000, MAX_CLIP_S = 300;
+let pending = [];   // { name, seconds, b64 }
+let rec = null;     // live microphone recording
+function wavB64(pcm) {
+  const n = pcm.length, buf = new ArrayBuffer(44 + 2 * n), v = new DataView(buf);
+  const str = (o, t) => { for (let i = 0; i < t.length; i++) v.setUint8(o + i, t.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + 2 * n, true); str(8, 'WAVEfmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, RATE, true); v.setUint32(28, 2 * RATE, true); v.setUint16(32, 2, true); v.setUint16(34, 16, true);
+  str(36, 'data'); v.setUint32(40, 2 * n, true);
+  for (let i = 0; i < n; i++) { const x = Math.max(-1, Math.min(1, pcm[i])); v.setInt16(44 + 2 * i, x < 0 ? x * 0x8000 : x * 0x7fff, true); }
+  const bytes = new Uint8Array(buf); let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(bin);
+}
+// Mono mix of a decoded buffer that is already at 16 kHz.
+function mono(b) {
+  const out = new Float32Array(b.length);
+  for (let c = 0; c < b.numberOfChannels; c++) { const d = b.getChannelData(c); for (let i = 0; i < out.length; i++) out[i] += d[i] / b.numberOfChannels; }
+  return out;
+}
+function addClip(name, pcm) {
+  const seconds = pcm.length / RATE;
+  if (seconds > MAX_CLIP_S) { $('status').textContent = name + ': longer than ' + MAX_CLIP_S + ' s'; return; }
+  if (pcm.length < RATE / 10) { $('status').textContent = name + ': too short'; return; }
+  const clip = { kind: 'audio', name, seconds, b64: wavB64(pcm) };
+  pending.push(clip);
+  renderAttach();
+  uploadAttachment(clip);
+}
+const AUDIO_EXT = /\.(wav|mp3|flac|ogg|oga|opus|m4a|aac|webm|weba)$/i;
+const isAudioFile = f => f.type.startsWith('audio/') || AUDIO_EXT.test(f.name);
+const MAX_DOC_BYTES = 32 << 20;
+function fmtBytes(n) { return n < 1024 ? n + ' B' : n < 1 << 20 ? (n / 1024).toFixed(0) + ' KB' : (n / 1048576).toFixed(1) + ' MB'; }
+// Documents go to the server as they are (it extracts PDF / DOCX / text); audio is decoded here (see above).
+const MAX_IMG_SIDE = 1568;
+const isImageFile = f => f.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|avif)$/i.test(f.name);
+// Every image is re-encoded as JPEG (the server reads PNG and JPEG; the browser reads anything else), scaled down so the
+// long side is at most MAX_IMG_SIDE: the models resize further, so a phone photo would only cost upload time.
+async function imageAttachment(f) {
+  const bmp = await createImageBitmap(f);
+  const k = Math.min(1, MAX_IMG_SIDE / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
+  const cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+  const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, w, h); g.drawImage(bmp, 0, 0, w, h);
+  bmp.close();
+  return { kind: 'image', name: f.name || 'image', w, h, dataUrl: cv.toDataURL('image/jpeg', 0.9) };
+}
+async function addFiles(files) {
+  for (const f of files) {
+    if (isImageFile(f)) {
+      if (!imageOk()) { $('status').textContent = settings.model + ' takes no image input'; continue; }
+      try { const img = await imageAttachment(f); pending.push(img); renderAttach(); uploadAttachment(img); }
+      catch (e) { $('status').textContent = f.name + ': not a readable image'; }
+      continue;
+    }
+    if (isAudioFile(f)) {
+      if (!audioOk()) { $('status').textContent = settings.model + ' takes no audio input'; continue; }
+      try {
+        // decodeAudioData resamples to the context's rate.
+        const b = await new OfflineAudioContext(1, 1, RATE).decodeAudioData(await f.arrayBuffer());
+        addClip(f.name, mono(b));
+      } catch (e) { $('status').textContent = f.name + ': not playable audio'; }
+      continue;
+    }
+    if (f.size > MAX_DOC_BYTES) { $('status').textContent = f.name + ': larger than 32 MB'; continue; }
+    const dataUrl = await new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(r.result); r.onerror = rej; r.readAsDataURL(f); }).catch(() => null);
+    if (!dataUrl) { $('status').textContent = f.name + ': could not be read'; continue; }
+    const d = { kind: 'doc', name: f.name, size: f.size, dataUrl };
+    pending.push(d);
+    renderAttach();
+    estimateDoc(d);
+    uploadAttachment(d);
+  }
+}
+// The server extracts the document and counts its tokens with the model's tokenizer (the text is cached there, so the
+// send that follows does not extract twice). Asked again when the model changes: tokenizers and contexts differ.
+const fmtTok = n => n >= 10000 ? (n / 1000).toFixed(0) + 'k' : n >= 1000 ? (n / 1000).toFixed(1) + 'k' : String(n);
+async function estimateDoc(d) {
+  const model = settings.model;
+  if (!model) return;
+  d.est = null; d.estError = null;
+  try {
+    const r = await fetch('/v1/ocak/documents/estimate', { method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ model, filename: d.name, file_data: d.dataUrl }) });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+    if (model === settings.model) d.est = j;
+  } catch (e) { d.estError = e.message; }
+  renderAttach();
+}
+function estimateAll() { for (const d of pending) if (d.kind === 'doc') estimateDoc(d); }
+// Tokens the attached documents add against the context (documents together; earlier turns are not counted).
+function docBudget() {
+  const ests = pending.filter(d => d.kind === 'doc' && d.est).map(d => d.est);
+  if (!ests.length) return null;
+  const tokens = ests.reduce((n, e) => n + e.tokens, 0), context = Math.min(...ests.map(e => e.context));
+  return { tokens, context, loaded: ests.every(e => e.context_is_loaded) };
+}
+function docChip(d, note) {
+  const chip = el('span', 'chip doc');
+  const ic = el('span', 'ic'); ic.append(icon('doc'));
+  let info = fmtBytes(d.size || 0);
+  if (d.est) {
+    const total = d.est.tokens + (d.est.image_tokens || 0);
+    info += ' · ' + (d.est.images ? d.est.images + ' page image' + (d.est.images > 1 ? 's' : '') + ', ' : '') + (d.est.exact ? '' : '~') + fmtTok(total) + ' tok';
+    if (total >= d.est.context * 0.9) {
+      chip.classList.add('warn');
+      chip.title = d.est.tokens >= d.est.context
+        ? 'Too long: about ' + d.est.tokens + ' tokens, the context is ' + d.est.context + (d.est.context_is_loaded ? '' : ' at most')
+        : d.est.images
+          ? 'The page images may fill the ' + d.est.context + ' token context (counted at up to ' + Math.round(d.est.image_tokens / d.est.images) + ' tokens each)'
+          : 'Nearly fills the ' + d.est.context + ' token context';
+    }
+  } else if (d.estError) { chip.title = 'Could not read the document: ' + d.estError; chip.classList.add('warn'); }
+  chip.append(ic, el('span', null, d.name), el('span', 'len', info + (note || '')));
+  return chip;
+}
+function fmtTime(s) { return Math.floor(s / 60) + ':' + String(Math.floor(s % 60)).padStart(2, '0'); }
+function renderAttach() {
+  $('attachRow').replaceChildren(...pending.map((a, i) => {
+    let chip;
+    if (a.kind === 'doc') chip = docChip(a);
+    else if (a.kind === 'image') {
+      chip = el('span', 'chip img');
+      const im = el('img'); im.src = a.dataUrl; im.alt = '';
+      chip.append(im, el('span', null, a.name), el('span', 'len', a.w + '×' + a.h));
+    } else {
+      chip = el('span', 'chip');
+      const playBtn = iconButton('play', 'Preview audio');
+      playBtn.onclick = () => {
+        if (a._preview && !a._preview.paused) {
+          a._preview.pause();
+          playBtn.replaceChildren(icon('play'));
+          return;
+        }
+        if (!a._preview) {
+          const au = new Audio('data:audio/wav;base64,' + a.b64);
+          au.onended = () => playBtn.replaceChildren(icon('play'));
+          Object.defineProperty(a, '_preview', { value: au, enumerable: false });
+        }
+        a._preview.currentTime = 0;
+        a._preview.play().catch(() => {});
+        playBtn.replaceChildren(icon('pause'));
+      };
+      chip.append(playBtn, el('span', null, a.name), el('span', 'len', a.seconds.toFixed(1) + ' s'));
+    }
+    const x = iconButton('x', 'Remove'); x.onclick = () => { if (a._preview) a._preview.pause(); pending.splice(i, 1); renderAttach(); releaseAttachments({ messages: [{ docs: [a] }] }); };
+    chip.append(x);
+    return chip;
+  }));
+}
+// A sent clip: a player while its data is in memory (the element is reused across re-renders so playback survives
+// streaming updates), its name after a reload.
+function clipView(a) {
+  if (!a.b64) return el('div', 'clip-note', '♪ ' + a.name + ' · ' + (a.seconds || 0).toFixed(1) + ' s' + attNote(a));
+  if (!a._el) {
+    const box = el('div', 'clip');
+    const au = el('audio'); au.controls = true; au.preload = 'metadata'; au.src = 'data:audio/wav;base64,' + a.b64;
+    box.append(au, el('span', null, a.name + ' · ' + a.seconds.toFixed(1) + ' s'));
+    Object.defineProperty(a, '_el', { value: box, enumerable: false });
+  }
+  return a._el;
+}
+function micIdle() { const b = $('micBtn'); b.classList.remove('rec'); b.replaceChildren(icon('mic')); showModel(); }
+async function startRec() {
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { $('status').textContent = 'Microphone needs https or localhost'; return; }
+  let stream;
+  try { stream = await navigator.mediaDevices.getUserMedia({ audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true } }); }
+  catch (e) { $('status').textContent = 'Microphone unavailable: ' + (e.message || e.name); return; }
+  const ctx = new AudioContext();
+  const src = ctx.createMediaStreamSource(stream);
+  // ScriptProcessor: no module to load, and its output stays silent (nothing is written to it).
+  const proc = ctx.createScriptProcessor(4096, 1, 1);
+  const r = { ctx, stream, proc, chunks: [], n: 0, t0: performance.now() };
+  proc.onaudioprocess = e => {
+    r.chunks.push(new Float32Array(e.inputBuffer.getChannelData(0))); r.n += e.inputBuffer.length;
+    if (r.n / ctx.sampleRate >= MAX_CLIP_S && rec === r) stopRec();
+  };
+  src.connect(proc); proc.connect(ctx.destination);
+  rec = r;
+  const b = $('micBtn'); b.classList.add('rec'); b.title = 'Stop recording';
+  const tick = () => { if (rec === r) { b.textContent = fmtTime((performance.now() - r.t0) / 1000); r.timer = setTimeout(tick, 250); } };
+  tick();
+}
+async function stopRec() {
+  const r = rec; if (!r) return;
+  rec = null; clearTimeout(r.timer); micIdle();
+  r.proc.disconnect(); r.stream.getTracks().forEach(t => t.stop());
+  const rate = r.ctx.sampleRate; await r.ctx.close();
+  if (!r.n) return;
+  const all = new Float32Array(r.n); let o = 0;
+  for (const ch of r.chunks) { all.set(ch, o); o += ch.length; }
+  // Resample to 16 kHz with the browser's resampler.
+  const off = new OfflineAudioContext(1, Math.max(1, Math.round(r.n * RATE / rate)), RATE);
+  const b = off.createBuffer(1, r.n, rate); b.copyToChannel(all, 0);
+  const s = off.createBufferSource(); s.buffer = b; s.connect(off.destination); s.start();
+  const out = await off.startRendering();
+  addClip('Recording ' + new Date().toLocaleTimeString(), out.getChannelData(0).slice());
+}
+$('attachBtn').onclick = () => $('fileInput').click();
+$('fileInput').onchange = () => { addFiles([...$('fileInput').files]); $('fileInput').value = ''; };
+$('micBtn').onclick = () => (rec ? stopRec() : startRec());
+// Images pasted into the box (screenshots, copied pictures) are attached too.
+$('input').addEventListener('paste', e => {
+  const files = [...(e.clipboardData ? e.clipboardData.files : [])].filter(isImageFile);
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+// Files dropped on the composer are attached too.
+$('composer').addEventListener('dragover', e => { if ([...e.dataTransfer.items].some(i => i.kind === 'file')) e.preventDefault(); });
+$('composer').addEventListener('drop', e => {
+  const files = [...e.dataTransfer.files];
+  if (files.length) { e.preventDefault(); addFiles(files); }
+});
+
+// ---------------- Hugging Face downloads ----------------
+async function api(path, opts = {}) {
+  const r = await fetch(path, { ...opts, headers: authHeaders(opts.body ? { 'Content-Type': 'application/json' } : {}) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error((j.error && j.error.message) || 'HTTP ' + r.status);
+  return j;
+}
+const fmtNum = n => n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? (n / 1e3).toFixed(1) + 'k' : String(n || 0);
+const fmtGB = n => n >= 1e9 ? (n / 1e9).toFixed(2) + ' GB' : (n / 1e6).toFixed(0) + ' MB';
+let dlOpened = false, dlRepoName = null, dlPoll = null, dlJobsCache = [];
+function openDownloads() {
+  loadStarter();
+  refreshJobs();
+  if (!dlOpened) { dlOpened = true; dlSearch(); }
+}
+async function dlSearch() {
+  const box = $('dlResults');
+  box.replaceChildren(el('div', 'dl-empty', 'Searching…'));
+  try {
+    const q = encodeURIComponent($('dlQuery').value.trim()), sort = encodeURIComponent($('dlSort').value);
+    const r = await api('/v1/ocak/hf/search?q=' + q + '&sort=' + sort);
+    if (!r.models.length) { box.replaceChildren(el('div', 'dl-empty', 'No GGUF repositories found.')); return; }
+    box.replaceChildren(...r.models.map(m => {
+      const b = el('button', 'rc' + (m.id === dlRepoName ? ' on' : ''));
+      const [own, nm] = String(m.id).split('/');
+      const meta = el('div', 'meta2');
+      const dls = el('span'); dls.append(icon('download'), ' ' + fmtNum(m.downloads)); dls.style.display = 'inline-flex'; dls.style.gap = '3px'; dls.style.alignItems = 'center';
+      const lk = el('span'); lk.append(icon('heart'), ' ' + fmtNum(m.likes)); lk.style.display = 'inline-flex'; lk.style.gap = '3px'; lk.style.alignItems = 'center';
+      meta.append(dls, lk);
+      if (m.vision) meta.append(el('span', 'badge vision', 'Vision'));
+      if (m.audio) meta.append(el('span', 'badge audio', 'Audio'));
+      if (m.gated) meta.append(el('span', 'badge gated', 'Gated'));
+      b.append(el('div', 'own', own), el('div', 'nm', nm || m.id), meta);
+      b.onclick = () => { for (const x of box.querySelectorAll('.rc')) x.classList.remove('on'); b.classList.add('on'); showRepo(m.id); };
+      return b;
+    }));
+  } catch (e) { box.replaceChildren(el('div', 'dl-empty', 'Search failed: ' + e.message)); }
+}
+$('dlGo').onclick = dlSearch;
+$('dlQuery').addEventListener('keydown', e => { if (e.key === 'Enter') dlSearch(); });
+$('dlSort').onchange = dlSearch;
+const RECOMMENDED = ['Q4_K_M', 'UD-Q4_K_XL'];
+function fitBadge(size) {
+  const vram = lastGpu && lastGpu.vram_total_bytes;
+  if (!vram) return null;
+  const gtt = lastGpu.gtt_total_bytes || 0;
+  const effective = (vram <= 2 * 1024 * 1024 * 1024 && gtt > vram) ? vram + gtt : vram;
+  if (size < effective * 0.8) return el('span', 'badge ok', 'Fits in GPU');
+  return el('span', 'badge gated', 'Partly in RAM');
+}
+// The loader's own plan for a file (/v1/ocak/hf/fit); fitBadge(size) stands in until it arrives.
+function planBadge(e) {
+  if (e.error) { const b = el('span', 'badge gated', 'Not supported natively'); b.title = e.error; return b; }
+  const f = e.fit, gb = fmtGB;
+  const [cls, text] = {
+    fits: ['ok', 'Fits in GPU'],
+    fits_experts_in_host: ['ok', 'Fits, ' + f.host_expert_layers + '/' + f.moe_layers + ' expert layers in RAM'],
+    fits_experts_streamed: ['ok', 'Fits, experts in RAM'],
+    layers_in_host: ['gated', 'Partly in RAM (slow)'],
+    cpu: ['', 'Runs on the CPU'],
+    too_big: ['gated', 'Too big'],
+  }[f.verdict] || ['', f.verdict];
+  // A context cut to less than half of what the server is set to is worth knowing before a download.
+  const short = f.backend !== 'cpu' && f.verdict !== 'too_big' && f.ctx < Math.min(f.requested_ctx, f.n_ctx_train) / 2;
+  const b = el('span', 'badge ' + (short ? 'gated' : cls), text + (short ? ', only ' + f.ctx + ' tokens of context' : ''));
+  b.title = (e.exact ? '' : 'Estimated from another quantization. ')
+    + (f.backend === 'cpu' ? '' : gb(f.vram_weight_bytes) + ' weights + ' + gb(f.kv_bytes) + ' KV cache in VRAM. ')
+    + 'Context: ' + (e.exact ? '' : 'about ') + f.ctx + ' of ' + f.requested_ctx + ' tokens asked.' + (f.notes.length ? '\n' + f.notes.join('\n') : '');
+  return b;
+}
+async function loadFits(repo, cells, onDrafter) {
+  let r;
+  try { r = await api('/v1/ocak/hf/fit?repo=' + encodeURIComponent(repo)); } catch { return; }
+  if (dlRepoName !== repo) return;
+  for (const e of r.files) { const c = cells.get(e.path); if (c) c.replaceChildren(planBadge(e)); }
+  if (r.drafter) onDrafter(r.drafter);
+}
+async function showRepo(repo) {
+  dlRepoName = repo;
+  const panel = $('dlRepo');
+  panel.replaceChildren(el('div', 'dl-empty', 'Loading files…'));
+  if (window.innerWidth < 860) panel.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  let r;
+  try { r = await api('/v1/ocak/hf/files?repo=' + encodeURIComponent(repo)); }
+  catch (e) { panel.replaceChildren(el('div', 'dl-empty', e.message)); return; }
+  if (dlRepoName !== repo) return;
+  const head = el('div', 'rh');
+  const a = el('a'); a.href = 'https://huggingface.co/' + repo; a.target = '_blank'; a.rel = 'noopener noreferrer';
+  a.append('Hugging Face ', icon('ext')); a.style.display = 'inline-flex'; a.style.gap = '4px'; a.style.alignItems = 'center';
+  head.append(el('div', 't', repo), a);
+  // Drafters are offered with their model; in a repository of their own they are the list.
+  const isModel = f => f.kind === 'model' || f.kind === 'split';
+  const models = r.files.filter(r.files.some(isModel) ? isModel : f => f.kind !== 'mmproj').sort((x, y) => x.size - y.size);
+  const projs = r.files.filter(f => f.kind === 'mmproj');
+  const pick = ['F16', 'BF16', 'Q8_0', 'F32'].map(q => projs.find(p => p.quant === q)).find(Boolean) || projs[0];
+  const out = [head];
+  let projBox = null;
+  const fitCells = new Map();
+  let drafter = null, draftBox = null;
+  const draftLab = el('label', 'proj'); draftLab.hidden = true;
+  const download = async (b, files) => {
+    b.disabled = true;
+    try { await api('/v1/ocak/hf/download', { method: 'POST', body: JSON.stringify({ repo, files }) }); $('status').textContent = ''; refreshJobs(); showRepo(repo); }
+    catch (e) { b.disabled = false; alert2(e.message); }
+  };
+  const busy = new Set(dlJobsCache.filter(j => ['queued', 'running', 'verifying'].includes(j.state)).flatMap(j => j.files.map(f => f.name)));
+  const showDrafter = d => {
+    const have = r.files.some(f => f.path === d.path && f.downloaded), now = busy.has(d.name);
+    const what = d.name + ', ' + fmtGB(d.size);
+    draftLab.hidden = false;
+    if (have || now) { draftLab.append(el('span', null, 'Drafter ' + d.name + (have ? ' already downloaded.' : ' is downloading.'))); return; }
+    drafter = d;
+    draftBox = el('input'); draftBox.type = 'checkbox'; draftBox.checked = true;
+    draftLab.append(draftBox, el('span', null, 'Also download the drafter (' + what + '): a small helper that makes answers faster, most of all code. It takes about its size in extra memory.'));
+    if (models.some(f => f.downloaded)) {
+      const b = el('button', null, 'Only the drafter'); b.type = 'button'; b.style.flexShrink = '0';
+      b.onclick = e => { e.preventDefault(); download(b, [d.path]); };
+      draftLab.append(b);
+    }
+  };
+  if (pick) {
+    const lab = el('label', 'proj');
+    projBox = el('input'); projBox.type = 'checkbox'; projBox.checked = !pick.downloaded; projBox.disabled = pick.downloaded;
+    lab.append(projBox, el('span', null, pick.downloaded
+      ? 'Vision projector ' + pick.name + ' already downloaded.'
+      : 'Also download the vision projector (' + pick.name + ', ' + fmtGB(pick.size) + '): needed for images, and audio on Gemma 4.'));
+    out.push(lab);
+  }
+  out.push(draftLab);
+  if (!models.length) out.push(el('div', 'hint4', 'This repository has no GGUF model files.'));
+  else {
+    const t = el('table'); const th = el('thead'); const hr = el('tr');
+    for (const h of ['Quant', 'Size', '', '']) hr.append(el('th', null, h));
+    th.append(hr); t.append(th);
+    const tb = el('tbody');
+    for (const f of models) {
+      const tr = el('tr');
+      const q = el('td', 'name'); q.append(f.quant || f.name);
+      if (f.parts) { q.append(' '); q.append(el('span', 'badge', f.parts + ' parts')); }
+      if (RECOMMENDED.includes(f.quant)) { q.append(' '); q.append(el('span', 'badge rec', 'Recommended')); }
+      const sz = el('td', 'dim', fmtGB(f.size));
+      const fit = el('td'); const fb = fitBadge(f.size); if (fb) fit.append(fb);
+      if (f.path) fitCells.set(f.path, fit);
+      const act = el('td'); const acts = el('div', 'acts');
+      // A split model is one row (its first part's path); `kind: 'split'` is a split model with parts missing.
+      if (f.kind === 'split') acts.append(el('span', 'tag', 'parts missing'));
+      else if (f.downloaded) acts.append(el('span', 'badge ok', 'Downloaded'));
+      else if (busy.has(String(f.path).split('/').pop())) acts.append(el('span', 'tag', 'downloading'));
+      else {
+        const b = el('button', 'primary', 'Download');
+        b.onclick = () => {
+          const files = [f.path];
+          if (pick && projBox && projBox.checked && !pick.downloaded) files.push(pick.path);
+          if (drafter && draftBox.checked) files.push(drafter.path);
+          download(b, files);
+        };
+        acts.append(b);
+      }
+      act.append(acts);
+      tr.title = f.name;
+      tr.append(q, sz, fit, act);
+      tb.append(tr);
+    }
+    t.append(tb);
+    const wrap = el('div', 'tablewrap'); wrap.append(t); out.push(wrap);
+  }
+  out.push(el('div', 'hint4', 'Saved to ' + (r.dir || 'the models folder') + '. Downloads resume where they stopped and are checked against the published SHA-256.'));
+  panel.replaceChildren(...out);
+  if (fitCells.size) loadFits(repo, fitCells, showDrafter);
+}
+function alert2(msg) {
+  // A message at the top of the downloads list (no browser dialogs).
+  const n = el('div', 'job'); const p = el('div', 'jp'); p.append(el('span', 'err', msg)); n.append(p);
+  $('dlJobs').prepend(n); setTimeout(() => n.remove(), 8000);
+}
+function jobLine(j) {
+  const line = fmtGB(j.done) + ' / ' + fmtGB(j.total) + ' · ';
+  if (j.state === 'running' && j.speed) {
+    const s = Math.max(1, Math.round((j.total - j.done) / j.speed));
+    const left = s < 100 ? s + ' s' : s < 5400 ? Math.round(s / 60) + ' min' : (s / 3600).toFixed(1) + ' h';
+    return line + (j.speed / 1e6).toFixed(1) + ' MB/s · ' + left + ' left';
+  }
+  return line + ({ queued: 'waiting', verifying: 'checking SHA-256', done: 'done', cancelled: 'cancelled', interrupted: 'interrupted by a server restart', failed: 'failed', running: 'downloading' }[j.state] || j.state);
+}
+function renderJobs(r) {
+  dlJobsCache = r.downloads || [];
+  const lead = $('dlLead');
+  lead.replaceChildren('GGUF models from Hugging Face, saved to ', el('code', null, r.models_dir || '?'),
+    r.free_bytes != null ? ' (' + fmtGB(r.free_bytes) + ' free).' : '.', r.token ? ' Hugging Face token: set.' : '');
+  if (!dlJobsCache.length) { $('dlJobs').replaceChildren(); return; }
+  const head = el('div', 'jh'); head.append(el('span', null, 'Downloads'));
+  if (dlJobsCache.some(j => ['done', 'failed', 'cancelled', 'interrupted'].includes(j.state))) {
+    const c = el('button', null, 'Clear finished');
+    c.onclick = async () => { await api('/v1/ocak/hf/downloads/clear', { method: 'POST' }).catch(() => {}); refreshJobs(); };
+    head.append(c);
+  }
+  $('dlJobs').replaceChildren(head, ...dlJobsCache.map(j => {
+    const card = el('div', 'job' + (j.state === 'done' ? ' done' : ''));
+    const nm = el('div', 'jn'); nm.append(j.files.map(f => f.name).join(' + ') + ' ', el('span', null, j.repo));
+    const p = el('div', 'jp');
+    const pct = j.total ? 100 * j.done / j.total : 0;
+    const bar = el('div', 'barline'); const fill = el('div', 'fill'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
+    p.append(bar, el('span', null, jobLine(j)));
+    if (j.error) p.append(el('span', 'err', j.error));
+    const btns = el('div', 'jb');
+    if (['queued', 'running', 'verifying'].includes(j.state)) {
+      const c = el('button', null, 'Cancel'); c.onclick = () => api('/v1/ocak/hf/downloads/' + j.id + '/cancel', { method: 'POST' }).then(refreshJobs).catch(() => {}); btns.append(c);
+    } else if (j.state === 'done') {
+      const model = j.files.map(f => f.model).find(m => !/^mmproj|^dflash-|-dflash/i.test(m));
+      if (model) { const u = el('button', 'primary', 'Use in chat'); u.onclick = () => { pickModel(model); showTab('chat'); }; btns.append(u); }
+    } else {
+      // The server keeps the file list and the partial files: resuming needs no search, only the download itself.
+      const again = el('button', null, j.state === 'failed' ? 'Retry' : 'Resume');
+      again.onclick = async () => {
+        try { await api('/v1/ocak/hf/downloads/' + j.id + '/resume', { method: 'POST' }); refreshJobs(); }
+        catch (e) { alert2(e.message); }
+      };
+      btns.append(again);
+    }
+    card.append(nm, btns, p);
+    return card;
+  }));
+}
+async function refreshJobs() {
+  let r;
+  try { r = await api('/v1/ocak/hf/downloads'); } catch { return; }
+  const wasActive = dlJobsCache.some(j => ['queued', 'running', 'verifying'].includes(j.state));
+  renderJobs(r);
+  renderStarter();
+  const active = dlJobsCache.some(j => ['queued', 'running', 'verifying'].includes(j.state));
+  // A download just finished: the repository's "Downloaded" marks change.
+  if (wasActive && !active && dlRepoName) showRepo(dlRepoName);
+  const visible = $('dlView').classList.contains('on');
+  if ((active || visible) && !dlPoll) dlPoll = setInterval(refreshJobs, 1000);
+  if (!active && !visible && dlPoll) { clearInterval(dlPoll); dlPoll = null; }
+}
+
+// ---------------- sending ----------------
+let busy = false, abortCtl = null, renderQueued = false;
+function setBusy(b) {
+  busy = b;
+  const s = $('sendBtn');
+  s.replaceChildren(icon(b ? 'stop' : 'send'));
+  s.title = b ? 'Stop' : 'Send';
+  s.classList.toggle('stop', b);
+  $('newChatBtn').disabled = b;
+}
+function queueRender(stick) {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => { renderQueued = false; updateStreamingMessage(); if (stick) scrollBottom(); });
+}
+async function send(text, clips) {
+  let c = current() || newChat();
+  if (!settings.model) { $('status').textContent = 'No model selected'; return; }
+  if (text != null) {
+    const m = { role: 'user', content: text };
+    const audio = (clips || []).filter(a => a.kind === 'audio'), docs = (clips || []).filter(a => a.kind === 'doc');
+    const images = (clips || []).filter(a => a.kind === 'image');
+    if (images.length) m.images = images;
+    if (audio.length) m.audio = audio;
+    if (docs.length) m.docs = docs;
+    c.messages.push(m);
+    const first = images[0] ? '🖼 ' + images[0].name : docs[0] ? '📄 ' + docs[0].name : audio[0] ? '♪ ' + audio[0].name : '';
+    if (c.title === 'New chat') c.title = (text || first).replace(/\s+/g, ' ').slice(0, 60) || 'New chat';
+  }
+  // A message with attachments becomes OpenAI content parts: images, documents (`file`, extracted by the server), audio clips
+  // (in memory since this page load), then the text.
+  await hydrateChat(c);
+  const toApi = m => {
+    const clipsIn = (m.audio || []).filter(a => a.b64), docsIn = (m.docs || []).filter(d => d.dataUrl);
+    const imgsIn = (m.images || []).filter(i => i.dataUrl);
+    if (!clipsIn.length && !docsIn.length && !imgsIn.length) return { role: m.role, content: m.content || '' };
+    const parts = imgsIn.map(i => ({ type: 'image_url', image_url: { url: i.dataUrl } }));
+    parts.push(...docsIn.map(d => ({ type: 'file', file: { filename: d.name, file_data: d.dataUrl } })));
+    parts.push(...clipsIn.map(a => ({ type: 'input_audio', input_audio: { data: a.b64, format: 'wav' } })));
+    if (m.content) parts.push({ type: 'text', text: m.content });
+    return { role: m.role, content: parts };
+  };
+  const history = c.messages.filter(m => !m.error).map(toApi);
+  if (settings.system.trim()) history.unshift({ role: 'system', content: settings.system.trim() });
+  const reply = { role: 'assistant', content: '', reasoning: '', streaming: true, thinkingOpen: true, model: settings.model };
+  c.messages.push(reply);
+  c.updated = Date.now();
+  chats = [c, ...chats.filter(x => x.id !== c.id)];
+  saveChats(); renderList(); renderThread(); scrollBottom();
+  setBusy(true);
+  $('status').textContent = 'Waiting for ' + settings.model + '…';
+  abortCtl = new AbortController();
+  const body = {
+    model: settings.model, stream: true, messages: history,
+    ...sampling(),
+    ...(settings.max_tokens > 0 ? { max_tokens: settings.max_tokens } : {}),
+    stream_options: { include_usage: true },
+    chat_template_kwargs: { enable_thinking: settings.thinking },
+  };
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify(body), signal: abortCtl.signal,
+    });
+    if (!res.ok) throw new Error('HTTP ' + res.status + ': ' + (await res.text()).slice(0, 500));
+    const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
+    const t0 = performance.now(); let first = true, tFirst = 0, tokCount = 0, lastStat = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split('\n'); buf = lines.pop();
+      for (const line of lines) {
+        if (!line.startsWith('data: ')) continue;
+        const data = line.slice(6).trim();
+        if (data === '[DONE]') continue;
+        let j; try { j = JSON.parse(data); } catch { continue; }
+        if (j.error) throw new Error(j.error.message || 'generation failed');
+        const ch = j.choices && j.choices[0];
+        if (ch && ch.delta) {
+          if (ch.delta.reasoning_content) reply.reasoning += ch.delta.reasoning_content;
+          if (ch.delta.content) {
+            if (!reply.content) reply.thinkingOpen = false;
+            reply.content += ch.delta.content;
+          }
+          if (ch.delta.content || ch.delta.reasoning_content) {
+            tokCount++;
+            const now = performance.now();
+            if (first) {
+              first = false; tFirst = now; lastStat = now;
+              $('status').textContent = 'Generating… (TTFT ' + ((tFirst - t0) / 1000).toFixed(1) + ' s)';
+            } else if (now - lastStat >= 250) {
+              lastStat = now;
+              const dt = (now - tFirst) / 1000;
+              const tps = dt > 0.05 ? (tokCount / dt).toFixed(1) : '…';
+              $('status').textContent = 'Generating… ' + tps + ' tok/s (' + tokCount + ' tok · TTFT ' + ((tFirst - t0) / 1000).toFixed(1) + ' s)';
+            }
+          }
+        }
+        if (ch && ch.finish_reason) reply.finish = ch.finish_reason;
+        if (j.timings) reply.timings = j.timings;
+        queueRender(nearBottom());
+      }
+    }
+    $('status').textContent = '';
+  } catch (e) {
+    if (e.name === 'AbortError') { reply.finish = 'cancelled'; $('status').textContent = ''; }
+    else {
+      if (!reply.content) { reply.error = true; reply.content = String(e.message || e); }
+      else reply.finish = 'error';
+      $('status').textContent = 'Error';
+    }
+  } finally {
+    reply.streaming = false;
+    if (!(reply.reasoning || '').trim()) delete reply.reasoning;
+    abortCtl = null;
+    setBusy(false);
+    c.updated = Date.now();
+    saveChats(); renderThread();
+    if (nearBottom()) scrollBottom();
+  }
+}
+function regenerate() {
+  const c = current();
+  if (busy || !c) return;
+  while (c.messages.length && c.messages[c.messages.length - 1].role !== 'user') c.messages.pop();
+  if (!c.messages.length) return;
+  send(null);
+}
+function submit() {
+  if (busy) { if (abortCtl) abortCtl.abort(); return; }
+  if (rec) { $('status').textContent = 'Stop the recording first'; return; }
+  const text = $('input').value.trim();
+  if (!text && !pending.length) return;
+  if (!settings.model || (models.sig !== undefined && !models.length)) { $('status').textContent = 'Download a model first'; return; }
+  const b = docBudget();
+  if (b && b.tokens >= b.context) {
+    $('status').textContent = 'The attached documents are about ' + b.tokens + ' tokens; ' + settings.model + (b.loaded ? ' has a context of ' : ' takes at most ') + b.context + '. Remove or shorten one.';
+    return;
+  }
+  const clips = pending; pending = []; renderAttach();
+  $('input').value = ''; autosize();
+  send(text, clips);
+}
+function autosize() { const t = $('input'); t.style.height = 'auto'; t.style.height = Math.min(t.scrollHeight, 220) + 'px'; }
+$('input').addEventListener('input', autosize);
+$('input').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
+});
+$('sendBtn').onclick = submit;
+
+// A reply interrupted by a page reload is no longer streaming.
+for (const c of chats) for (const m of c.messages) if (m.streaming) { m.streaming = false; m.finish = m.finish || 'cancelled'; }
+if (!current() && chats.length) currentId = chats[0].id;
+showModel();
+renderIdlePresets();
+renderList(); renderThread(); scrollBottom();
+connectEvents();
+loadServerChats();
+refreshJobs();
+$('input').focus();
+</script>
+</body>
+</html>

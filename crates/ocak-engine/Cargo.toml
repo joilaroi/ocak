@@ -1,0 +1,31 @@
+[package]
+name = "ocak-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+polaris-fp32 = ["vulkan", "ocak-vk/polaris-fp32"]
+default = ["vulkan", "hip"]
+vulkan = ["dep:ocak-vk"]
+hip = ["dep:ocak-hip"]
+
+[dependencies]
+ocak-gguf.workspace = true
+ocak-tok = { path = "../ocak-tok" }
+ocak-kv = { path = "../ocak-kv" }
+ocak-cpu = { path = "../ocak-cpu" }
+ocak-sysfs.workspace = true
+ocak-vk = { path = "../ocak-vk", optional = true }
+ocak-hip = { path = "../ocak-hip", optional = true }
+half.workspace = true
+rayon.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+bytemuck.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+# Compressed audio for Gemma 4 / Qwen3-ASR input (pure Rust; MP3, FLAC, Ogg Vorbis, AAC-LC and ALAC in MP4/M4A or raw ADTS, Vorbis in WebM).
+# Opus (the Ogg / WebM packets symphonia demuxes): pure Rust, no unsafe, RFC 8251 conformant.
+opus-decoder = "0.1.1"
+symphonia = { version = "0.6.1", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "aac", "alac", "isomp4", "mkv", "id3v2"] }
