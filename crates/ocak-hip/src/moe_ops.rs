@@ -293,7 +293,7 @@ void moe_cache_resolve(
         u32 e = ids[tid];
         u32 t = state[tbl + e];
         if (t != 0u) {
-            state[stp + t - 1u] = clk;
+            atomicExch(&state[stp + t - 1u], clk);
             slot_ids[tid] = t - 1u;
         } else {
             pending[tid] = 1u;
