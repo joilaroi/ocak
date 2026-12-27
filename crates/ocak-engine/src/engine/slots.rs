@@ -52,7 +52,7 @@ pub(super) fn invalidate_interleaved(slots: &mut [ActiveSlot], rows: &[usize], p
 }
 
 pub(crate) fn slot_mtp_enabled() -> bool {
-    std::env::var_os("OCAK_DISABLE_MTP").is_none() && std::env::var("OCAK_SLOTS_MTP").map_or(true, |v| v != "0")
+    !cfg!(feature = "polaris-fp32") && std::env::var_os("OCAK_DISABLE_MTP").is_none() && std::env::var("OCAK_SLOTS_MTP").map_or(true, |v| v != "0")
 }
 
 pub struct ActiveSlot {
@@ -164,6 +164,9 @@ impl NativeEngine {
     /// Everything `open_slot` does before the prompt is evaluated: tokenizing, trimming, prefix-cache match and
     /// page allocation. On error nothing stays allocated.
     fn prepare_slot(&mut self, req: &GenRequest) -> Result<PreparedSlot, EngineError> {
+        if cfg!(feature = "polaris-fp32") {
+            return Err(EngineError::Unsupported("Polaris FP32 supports solo generation only".into()));
+        }
         let _ = self.exec.set_rope_delta(0);
         if !req.images.is_empty() && self.cfg.is_hybrid {
             return Err(EngineError::Unsupported("image requests on hybrid models".into()));
@@ -947,7 +950,7 @@ impl NativeEngine {
                 let greedy = {
                     let p = s.sampler.params();
                     p.temperature <= 0.0
-                        && (p.repeat_penalty - 1.0).abs() < 1e-6
+                        && p.repeat_penalty == 1.0
                         && p.presence_penalty == 0.0
                         && p.frequency_penalty == 0.0
                         && s.json_g.is_none()

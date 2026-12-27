@@ -685,6 +685,14 @@ fn main() {
         }
     }
 
+    if cfg!(feature = "polaris-fp32") {
+        for (_, src, defs) in &mut jobs {
+            if matches!(src.as_str(), "shaders/qmm_tiled.comp" | "shaders/attn_sparse.comp") {
+                defs.retain(|d| d != "-DPACK16" && d != "-DFDOT2");
+                defs.push("-DPOLARIS_FP32".into());
+            }
+        }
+    }
     let compiler = if has_glslc {
         Compiler::Glslc("glslc")
     } else if has_usr_glslc {
@@ -703,6 +711,11 @@ fn main() {
             });
         }
     });
+    let mut inventory = String::new();
+    for (name, src, defs) in &jobs {
+        inventory.push_str(&format!("{name}\t{src}\t{}\n", defs.join(" ")));
+    }
+    fs::write(out_dir.join("pe-jobs.tsv"), inventory).expect("shader build inventory");
 }
 
 enum Compiler {

@@ -1,7 +1,12 @@
 #version 460
 #extension GL_EXT_shader_8bit_storage : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#ifdef POLARIS_FP32
+#define PE_float16_t float
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define PE_float16_t float16_t
+#endif
 #extension GL_GOOGLE_include_directive : require
 // Tiled batched quantized matmul for prefill: Y[batch, m] = X[batch, k] * W[m, k]^T.
 // Workgroup tile = BM weight rows x BN tokens; K advances in BK = 32 steps. Each step the
@@ -53,8 +58,8 @@ layout(push_constant) uniform PC {
 layout(push_constant) uniform PC { uint w_off; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint batch; uint kchunk; uint split_stride; } pc;
 #endif
 
-shared float16_t ws[BK * WS];
-shared float16_t xs[BK * XS];
+shared PE_float16_t ws[BK * WS];
+shared PE_float16_t xs[BK * XS];
 
 #include "dequant8.glsl"
 
@@ -110,9 +115,9 @@ void main() {
         for (uint p = 0u; p < BM / 64u; p++) {
             float v[8];
             dq8(rbs[p], k0 + ld_seg, v);
-            for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * WS + ld_line + 64u * p] = float16_t(v[i]);
+            for (uint i = 0u; i < 8u; i++) ws[(ld_seg + i) * WS + ld_line + 64u * p] = PE_float16_t(v[i]);
         }
-        for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * XS + x_line] = float16_t(x[xb + k0 + i]);
+        for (uint i = 0u; i < SEGL; i++) xs[(x_seg + i) * XS + x_line] = PE_float16_t(x[xb + k0 + i]);
         barrier();
 #ifndef PACK16
         for (uint kk = 0u; kk < BK; kk++) {
@@ -128,10 +133,10 @@ void main() {
         // BK=32 K-tile so conversion overhead is 4x lower while keeping accumulation accurate.
         f16vec2 sub[TN][TM / 2u];
         for (uint j = 0u; j < TN; j++)
-            for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = f16vec2(float16_t(0.0));
+            for (uint i = 0u; i < TM / 2u; i++) sub[j][i] = f16vec2(PE_float16_t(0.0));
         for (uint kk = 0u; kk < BK; kk++) {
             f16vec2 wr[TM / 2u];
-            float16_t xr[TN];
+            PE_float16_t xr[TN];
             for (uint i = 0u; i < TM / 2u; i++) {
                 uint base = kk * WS + tx * TM + i * 2u;
                 wr[i] = f16vec2(ws[base], ws[base + 1u]);

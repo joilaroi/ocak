@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+polaris-fp32 = ["vulkan", "ocak-vk/polaris-fp32"]
 default = ["vulkan", "hip"]
 vulkan = ["dep:ocak-vk"]
 hip = ["dep:ocak-hip"]

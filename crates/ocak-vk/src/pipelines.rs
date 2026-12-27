@@ -557,11 +557,16 @@ pub(crate) fn build_pipeline(
     full_sg: bool,
     cache: vk::PipelineCache,
 ) -> Result<PipelineBundle, VkError> {
-    assert_eq!(spv_bytes.len() % 4, 0);
+    if spv_bytes.len() % 4 != 0 {
+        return Err(VkError::Load(format!("{name}: unaligned SPIR-V")));
+    }
     let code: Vec<u32> = spv_bytes
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
         .collect();
+    if cfg!(feature = "polaris-fp32") && !polaris_module_allowed(&code) {
+        return Err(VkError::Load(format!("{name}: malformed SPIR-V or Float16 in Polaris profile")));
+    }
     unsafe {
         let sm = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..n_bindings)
@@ -1703,5 +1708,42 @@ impl Pipelines {
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmqg_q2_0.spv")), "qmmqg_q2_0", 6, 52)?,
             ],
         })
+    }
+}
+
+// Policy filter, not a substitute for spirv-val. Packed half storage in u32 is legal.
+fn polaris_module_allowed(code: &[u32]) -> bool {
+    if code.len() <= 5 || code[0] != 0x07230203 {
+        return false;
+    }
+    let mut tail = &code[5..];
+    while !tail.is_empty() {
+        let words = (tail[0] >> 16) as usize;
+        if words == 0 || words > tail.len() {
+            return false;
+        }
+        match tail[0] & 0xffff {
+            17 if words != 2 || matches!(tail[1], 8 | 9 | 6912) => return false,
+            22 if words != 3 || tail[2] == 16 => return false,
+            _ => {}
+        }
+        tail = &tail[words..];
+    }
+    true
+}
+
+#[test]
+fn polaris_module_filter() {
+    for (inst, allowed) in [
+        (vec![0x30016, 1, 32], true),
+        (vec![0x30016, 1, 16], false),
+        (vec![0x20011, 9], false),
+        (vec![0x20011, 1, 0x20011, 9], false),
+        (vec![0x30016], false),
+        (vec![0], false),
+    ] {
+        let mut m = vec![0x07230203, 0, 0, 0, 0];
+        m.extend(inst);
+        assert_eq!(polaris_module_allowed(&m), allowed);
     }
 }

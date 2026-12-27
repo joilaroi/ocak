@@ -14,7 +14,7 @@ use std::sync::Arc;
 /// matvecs, the shared expert next to the routed ones, q/k/v and the router) can overlap on the GPU.
 fn defer_barriers() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
+    !cfg!(feature = "polaris-fp32") && *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
 }
 
 /// Main-queue sync points reserved for one prefill chunk (`run_inputs`): on drop, the ones never submitted (early
@@ -425,6 +425,8 @@ struct RowScratch {
 }
 
 pub struct Qwen4VkExec {
+    route_status: Option<Buffer>,
+    invalid: bool,
     cpu: Qwen4Exec,
     ctx: Arc<VkContext>,
     layers: Vec<GLayer>,
@@ -515,8 +517,23 @@ struct Inp {
     rope: [i32; 3],
 }
 
+fn validate_gpu_layout(m: &Mat, ty: &WType) -> Result<(), EngineError> {
+    let [k, rows, _, _] = m.info.ne;
+    if cfg!(feature = "polaris-fp32") {
+        let stride = m.info.ty.row_bytes(m.info.ne[0] as usize).unwrap_or(0);
+        if k > u32::MAX as u64 || rows > u32::MAX as u64 || stride == 0
+            || m.info.n_bytes > u32::MAX as u64
+            || stride as u64 != ty.row_bytes(k as u32) as u64
+        {
+            return Err(EngineError::Unsupported(format!("{}: GPU offset or stride incompatible", m.info.name)));
+        }
+    }
+    Ok(())
+}
+
 fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
+    validate_gpu_layout(m, &ty)?;
     let raw = g.tensor_data(&m.info);
     let buf = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
     ctx.upload(&buf, 0, raw).map_err(be)?;
@@ -533,6 +550,7 @@ fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, Engin
 /// Uploads a stacked expert tensor to VRAM (`gtt == false`) or into host-visible GTT memory.
 fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
+    validate_gpu_layout(m, &ty)?;
     let raw = g.tensor_data(&m.info);
     let buf = if gtt {
         ctx.create_gtt_buffer_from_slice(raw).map_err(be)?
@@ -822,7 +840,7 @@ impl PlanInputs {
             } else {
                 0
             };
-            (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots >= self.min_slots)
+            (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots.min(128) >= self.min_slots)
                 .then(|| slots.min(128))
         };
         let mut place = vec![Place::Cpu; n_l];
@@ -892,17 +910,23 @@ impl Qwen4VkExec {
         let pb = crate::qwen4_vk_batch_for(ctx.vram_bytes());
         // Sequence buffers padded by a prefill chunk (`cap + pb`) are padded for the biggest chunk used, the lent one
         // included, so a lend never has to resize them.
-        let pb_lend = qwen4_pb_lend(pb);
+        let pb_lend = if cfg!(feature = "polaris-fp32") { 0 } else { qwen4_pb_lend(pb) };
         let pb_pad = pb.max(pb_lend);
         let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, pb);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let direct_host = direct_host_experts(&ctx, tel.as_ref());
-        let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
+        let env_mb = |k: &str| -> Result<Option<u64>, EngineError> {
+            std::env::var_os(k).map(|s| {
+                s.to_str().and_then(|t| t.parse::<u64>().ok())
+                    .and_then(|v| v.checked_mul(1 << 20))
+                    .ok_or_else(|| EngineError::Unsupported(format!("invalid MiB setting {k}")))
+            }).transpose()
+        };
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
         // On by default with one draft per step (OCAK_QWEN4_MTP=0 turns it off): every extra verified token needs its own
         // routed experts, so more drafts cost more than they win (see docs/DESIGN-qwen4exp.md).
-        let mtp_file = if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
+        let mtp_file = if cfg!(feature = "polaris-fp32") || std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
             None
         } else {
             find_mtp_file(&g)
@@ -913,7 +937,7 @@ impl Qwen4VkExec {
         // Growth: the KV and indexer caches start at `cap` tokens (not `max_ctx`) and are reallocated when a request reaches
         // further (`grow`); see docs/DESIGN-kv-grow.md. OCAK_QWEN4_GROW=0 allocates `max_ctx` up front as before,
         // OCAK_QWEN4_CAP0 sets the first capacity (tests use a small one to force tier crossings).
-        let grow_off = std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0") || tel.as_ref().is_some_and(|t| t.is_apu());
+        let grow_off = cfg!(feature = "polaris-fp32") || std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0") || tel.as_ref().is_some_and(|t| t.is_apu());
         let cap = if grow_off {
             max_ctx
         } else {
@@ -924,7 +948,7 @@ impl Qwen4VkExec {
                 .clamp(256, max_ctx.max(256))
                 .min(max_ctx)
         };
-        let n_pages = cap.div_ceil(16) + 1;
+        let n_pages = pe_pages(cap) as usize;
         let mtp_cap0 = MTP_CAP0.min(max_ctx.max(256));
         let (mtp_base_vram, mtp_gtt) = mtp_file.as_ref().map_or((0, 0), |m| mtp_memory(m, 0));
         let mtp_kv_fixed = if mtp_file.is_some() { mtp_cap0 as u64 * MTP_KV_PER_TOK } else { 0 };
@@ -933,9 +957,10 @@ impl Qwen4VkExec {
         // scratch, one staging layer, the KV/indexer caches for `cap`, the MTP head's fixed-window caches and a margin.
         let vk_vram = ctx.vram_bytes();
         let vk_free = dgpu_free(&ctx);
-        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB") {
-            Some(v) => Box::new(move |_| v),
-            None => match (&plan, &tel) {
+        let ceiling = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")?;
+        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match ceiling {
+            Some(v) if !cfg!(feature = "polaris-fp32") => Box::new(move |_| v),
+            _ => match (&plan, &tel) {
                 // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
                 // so GTT isn't double-counted and place GPU-accessible experts via `gtt_budget` below.
                 (_, Some(t)) if t.is_apu() => Box::new(|_| 0),
@@ -943,7 +968,7 @@ impl Qwen4VkExec {
                     let free = t.vram_total_bytes.saturating_sub(t.vram_used_bytes);
                     let fixed = (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
                     let page = p.page_bytes;
-                    Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
+                    Box::new(move |c| free.saturating_sub(fixed).saturating_sub(pe_pages(c).saturating_mul(page)))
                 }
                 // Not an amdgpu device (NVIDIA / Intel, Windows): the driver's memory budget, else Vulkan's
                 // DEVICE_LOCAL heap less a 768 MiB desktop reserve.
@@ -957,7 +982,10 @@ impl Qwen4VkExec {
                     };
                     let fixed = margin + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram;
                     let page = p.page_bytes;
-                    Box::new(move |c| free.saturating_sub(fixed + (c as u64 / 16 + 1) * page))
+                    Box::new(move |c| free.saturating_sub(fixed).saturating_sub(pe_pages(c).saturating_mul(page)))
+                }
+                _ if cfg!(feature = "polaris-fp32") => {
+                    return Err(EngineError::Unsupported("no defensible VRAM budget".into()));
                 }
                 _ => Box::new(|_| 6500 << 20),
             },
@@ -969,7 +997,10 @@ impl Qwen4VkExec {
             _ => 0,
         };
         // Near max context the budget can be smaller than the set: then there is none and the experts keep what is left.
-        let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::from(budget_for);
+        let reserve = env_mb("POLARIS_VRAM_RESERVE_MIB")?.unwrap_or(0);
+        let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::new(move |c| {
+            budget_for(c).saturating_sub(reserve).min(ceiling.unwrap_or(u64::MAX))
+        });
         type Room = Box<dyn Fn(usize) -> bool + Send + Sync>;
         let (budget_for, stage2_room): (Box<dyn Fn(usize) -> u64 + Send + Sync>, Room) = match (&plan, stage2_bytes) {
             (Some(p), s2) if s2 > 0 => {
@@ -994,37 +1025,46 @@ impl Qwen4VkExec {
         };
         let room2 = stage2_room(cap);
         let vram_budget = budget_for(cap);
-        let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
+        let gtt_ceiling = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB")?;
+        let automatic_gtt = match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
                 let raw_extra = if crate::qwen4_exec::qwen4_raw_in_gtt() {
                     p.raw_page_bytes
                 } else {
                     0
                 };
-                let ctx = (cap as u64 / 16 + 1) * (p.page_bytes + raw_extra);
+                let ctx = pe_pages(cap).saturating_mul(p.page_bytes.saturating_add(raw_extra));
                 t.effective_free_bytes().saturating_sub(
-                    (512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + ctx + mtp_vram + mtp_gtt,
+                    ((512 << 20) + crate::qwen4_exec::Qwen4Mem::vision_reserve(&g) + p.min_resident() + mtp_vram + mtp_gtt).saturating_add(ctx),
                 )
             }
             (Some(p), Some(t)) if t.gtt_total_bytes > 0 => {
                 let raw_gtt = if crate::qwen4_exec::qwen4_raw_in_gtt() {
-                    (cap as u64 / 16 + 1) * p.raw_page_bytes
+                    pe_pages(cap).saturating_mul(p.raw_page_bytes)
                 } else {
                     0
                 };
                 t.gtt_total_bytes
                     .saturating_sub(t.gtt_used_bytes)
-                    .saturating_sub((512 << 20) + mtp_gtt + raw_gtt)
+                    .saturating_sub(((512 << 20) + mtp_gtt).saturating_add(raw_gtt))
             }
             (_, Some(t)) if t.gtt_total_bytes > 0 => t
                 .gtt_total_bytes
                 .saturating_sub(t.gtt_used_bytes)
                 .saturating_sub((512 << 20) + mtp_gtt),
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
-        });
-        let n_exp_total = cpu.n_expert_used().0;
+        };
+        let gtt_budget = if cfg!(feature = "polaris-fp32") {
+            automatic_gtt.min(gtt_ceiling.unwrap_or(u64::MAX))
+        } else {
+            gtt_ceiling.unwrap_or(automatic_gtt)
+        };
+        let (n_exp_total, fanout) = cpu.n_expert_used();
+        if n_exp_total > 256 || fanout == 0 || fanout > n_exp_total {
+            return Err(EngineError::Unsupported("unsupported GPU router geometry".into()));
+        }
         let n_l = layers_w.len();
-        let pi = PlanInputs::new(
+        let mut pi = PlanInputs::new(
             layers_w
                 .iter()
                 .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
@@ -1032,6 +1072,10 @@ impl Qwen4VkExec {
             n_exp_total,
             gtt_budget,
         );
+        pi.min_slots = pi.min_slots.max(fanout);
+        if cfg!(feature = "polaris-fp32") {
+            eprintln!("PE-A02 cap={cap} pages={n_pages} vram_experts={vram_budget} gtt_experts={gtt_budget} reserve={reserve} min_slots={}", pi.min_slots);
+        }
         let n_host = pi.host_set.iter().filter(|&&x| x).count();
         let (place, cached_plan) = pi.plan(vram_budget);
         eprintln!(
@@ -1223,6 +1267,8 @@ impl Qwen4VkExec {
             Err(_) => None,
         };
         let mut ex = Self {
+            route_status: if cfg!(feature = "polaris-fp32") { Some(zeros(&ctx, 4)?) } else { None },
+            invalid: false,
             cpu,
             ctx,
             layers,
@@ -1532,7 +1578,7 @@ impl Qwen4VkExec {
             None => dgpu_free(&self.ctx),
         };
         if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
-            let delta_pages = (new_cap.div_ceil(16) - old_cap.div_ceil(16)) as u64;
+            let delta_pages = pe_pages(new_cap) - pe_pages(old_cap);
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
             let freed = self.replan_gain(self.plan_budget(new_cap));
             let free = free_now + freed;
@@ -1595,7 +1641,7 @@ impl Qwen4VkExec {
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
         let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
-        let new_pages = (new_cap.div_ceil(16) + 1) as u64;
+        let new_pages = pe_pages(new_cap);
         let raw_bytes = ((new_cap + self.pb_pad) * idx_dim * 4) as u64;
         let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
         let gtt = self.seq_gtt;
@@ -1727,7 +1773,7 @@ impl Qwen4VkExec {
         for l in &self.layers {
             bytes += match &l.mixer {
                 GMixer::Full { idx, .. } => {
-                    let kv = (cap.div_ceil(16) + 1) as u64 * page_bytes;
+                    let kv = pe_pages(cap) * page_bytes;
                     let ix = match idx {
                         Some(_) => {
                             let raw = if raw_gtt { 0 } else { (cap + self.pb_pad) * idx_dim * 4 };
@@ -1750,7 +1796,7 @@ impl Qwen4VkExec {
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
         let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
-        let kv_bytes = (cap.div_ceil(16) + 1) as u64 * page_bytes;
+        let kv_bytes = pe_pages(cap) * page_bytes;
         let mut full = Vec::new();
         let mut lin = Vec::new();
         for l in &self.layers {
@@ -1824,7 +1870,7 @@ impl Qwen4VkExec {
     fn parked_seq_bytes(&self, cap: usize) -> u64 {
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
-        let kv = (cap.div_ceil(16) + 1) * ocak_vk::kv_page_words(n_kv, hd) * 4;
+        let kv = pe_pages(cap) as usize * ocak_vk::kv_page_words(n_kv, hd) * 4;
         let index = (cap + self.pb_pad + cap / kpool.max(1) + 8) * idx_dim * 4;
         let layers: u64 = self
             .layers
@@ -1904,7 +1950,7 @@ impl Qwen4VkExec {
         }
         let ctx = Arc::clone(&self.ctx);
         let kpool = self.cpu.idx_params().3.max(1);
-        let pages = (cap.div_ceil(16) + 1) as u64;
+        let pages = pe_pages(cap);
         let score = zeros(&ctx, (ocak_vk::idx_score_slice() as usize).min(self.pb) * (cap / kpool + 8))?;
         let pt: Vec<u32> = (0..pages as u32).collect();
         let pt_buf = ctx.create_device_buffer((pages * 4).max(16)).map_err(be)?;
@@ -2027,7 +2073,7 @@ impl Qwen4VkExec {
         let (n, hc, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, idx_kpool) = self.cpu.idx_params();
         let mtp_cap = MTP_CAP0.min(self.max_ctx.max(256));
-        let n_pages = mtp_cap.div_ceil(16) + 1;
+        let n_pages = pe_pages(mtp_cap) as usize;
         let page_words = ocak_vk::kv_page_words(n_kv, hd);
         let l = &w.layer;
         let Mixer::Full {
@@ -2267,7 +2313,7 @@ impl Qwen4VkExec {
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
         let kpool = kpool.max(1);
         let page_bytes = ocak_vk::kv_page_words(n_kv, hd) as u64 * 4;
-        let new_pages = (new_cap.div_ceil(16) + 1) as u64;
+        let new_pages = pe_pages(new_cap);
         let raw_bytes = ((new_cap + self.pb_pad) * idx_dim * 4) as u64;
         let pooled_bytes = ((new_cap / kpool + 8) * idx_dim * 4) as u64;
         if let Some(m) = &mut self.mtp {
@@ -2287,6 +2333,15 @@ impl Qwen4VkExec {
     /// model's 4-stream residual, or None to chain from the previous draft's output. Any deferred 1-row gap-fill warms
     /// from `mtp_warm_rows` are folded into this submit (KV/indexer only) so they pay no extra fence wait or FFN work.
     fn mtp_draft_step(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
+        let (width, streams, _, _, _, _) = self.cpu.dims();
+        if let Some(row) = h {
+            if width.checked_mul(streams) != Some(row.len()) {
+                return Err(EngineError::Unsupported("MTP residual width mismatch".into()));
+            }
+            crate::qwen4_exec::check_finite(row, "MTP residual")?;
+        } else if !self.pending_mtp_warm.is_empty() {
+            return Err(EngineError::Unsupported("deferred MTP warm would overwrite residual".into()));
+        }
         let max_pos = self.pending_mtp_warm.iter().map(|w| w.2).fold(pos, usize::max);
         self.ensure_mtp_cap(max_pos + 8)?;
         let ctx = Arc::clone(&self.ctx);
@@ -2332,10 +2387,13 @@ impl Qwen4VkExec {
         if self.mtp.is_none() {
             return Err(EngineError::Unsupported("no MTP head".into()));
         }
-        if cnt == 1 && self.pending_mtp_warm.len() < 4 {
-            if hs[0].len() != hw {
-                return Ok(0);
+        for row in &hs[..cnt] {
+            if row.len() != hw {
+                return Err(EngineError::Unsupported("MTP warm width mismatch".into()));
             }
+            crate::qwen4_exec::check_finite(row, "MTP warm")?;
+        }
+        if cnt == 1 && self.pending_mtp_warm.len() < 4 {
             self.ensure_mtp_cap(pos0 + 8)?;
             self.pending_mtp_warm.push((hs[0].clone(), tokens[0], pos0));
             return Ok(1);
@@ -2347,9 +2405,6 @@ impl Qwen4VkExec {
         let mut h_all = Vec::with_capacity(cnt * hw);
         let mut e_all = Vec::with_capacity(cnt * n);
         for i in 0..cnt {
-            if hs[i].len() != hw {
-                return Ok(0);
-            }
             h_all.extend_from_slice(&hs[i]);
             e_all.extend(self.cpu.embed_row(tokens[i]));
         }
@@ -3173,7 +3228,11 @@ impl Qwen4VkExec {
         if let Some(l) = sh {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
-        rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        if let Some(status) = &self.route_status {
+            rec.polaris_route(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, status, bt);
+        } else {
+            rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
+        }
         rec.barrier();
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
             rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
@@ -3364,6 +3423,24 @@ impl Qwen4VkExec {
     /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
     /// layers; the logits and final hidden state of the last one are produced when `want_logits`.
     fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        if self.invalid {
+            return Err(EngineError::Backend("invalid execution state; recreate executor".into()));
+        }
+        if cfg!(feature = "polaris-fp32") && (!self.rows.is_empty() || self.vbt != 0
+            || inputs.is_empty() || inputs.len() > self.pb
+            || pos0.checked_add(inputs.len()).is_none_or(|end| end > self.cap)
+            || std::env::var_os("OCAK_QWEN4_LAYERS").is_some())
+        {
+            return Err(EngineError::Unsupported("Polaris requires one full target sequence within capacity".into()));
+        }
+        self.invalid = true;
+        let result = self.run_inputs_inner(inputs, pos0, want_logits);
+        self.invalid = result.is_err();
+        result
+    }
+
+    fn run_inputs_inner(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        let mut status_bits = [0u32; 1];
         // Positions up to a few drafted tokens past the chunk may be written (verify, MTP slots). Multi-slot rows
         // live in their own sequences' caches (`forward_multi_slot` sizes those).
         let multi = !self.rows.is_empty();
@@ -3393,6 +3470,7 @@ impl Qwen4VkExec {
                 self.cpu.swap_state(&mut set.cpu);
                 ple_embs.push(e?);
             }
+            crate::qwen4_exec::check_finite(&inp.emb, "GPU embedding")?;
             if inp.emb.len() != n {
                 return Err(EngineError::Unsupported("input embedding width does not match the model".into()));
             }
@@ -3606,7 +3684,7 @@ impl Qwen4VkExec {
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
                     ])
                     .map_err(be)?;
-                    let moe = self.cpu.ffn_routed_batch(il, &ffn_in, &router, tokens.len());
+                    let moe = self.cpu.ffn_routed_batch(il, &ffn_in, &router, tokens.len())?;
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
                     rec.set_defer_barriers(defer_barriers());
@@ -3695,7 +3773,13 @@ impl Qwen4VkExec {
             if let Some((_, rows)) = &mut collected_rows {
                 reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
+            if let Some(status) = &self.route_status {
+                reads.push((status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
+            }
             rec.finish_and_read(&mut reads).map_err(be)?;
+            check_route_status(status_bits[0])?;
+            crate::qwen4_exec::check_finite(&self.logits[..self.n_vocab], "GPU head")?;
+            crate::qwen4_exec::check_finite(&self.hidden, "GPU hidden")?;
             if let Some((_, rows)) = collected_rows.take() {
                 self.collected = rows;
             }
@@ -3757,11 +3841,19 @@ impl Qwen4VkExec {
                 eprintln!("HID l2={:.4} {:?}", h.iter().map(|v| v * v).sum::<f32>().sqrt(), &h[..6]);
             }
         } else {
-            match &mut collected_rows {
-                Some((_, rows)) => rec.finish_and_read(&mut [(&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows))]),
-                None => rec.finish_and_wait(),
+            let mut reads: Vec<(&Buffer, u64, &mut [u8])> = Vec::new();
+            if let Some((_, rows)) = &mut collected_rows {
+                reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
-            .map_err(be)?;
+            if let Some(status) = &self.route_status {
+                reads.push((status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
+            }
+            if reads.is_empty() {
+                rec.finish_and_wait().map_err(be)?;
+            } else {
+                rec.finish_and_read(&mut reads).map_err(be)?;
+            }
+            check_route_status(status_bits[0])?;
             if let Some((_, rows)) = collected_rows.take() {
                 self.collected = rows;
             }
@@ -3814,6 +3906,9 @@ impl Executor for Qwen4VkExec {
     }
 
     fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        if cfg!(feature = "polaris-fp32") {
+            return Ok(false);
+        }
         if self.slots.len() <= id {
             self.slots.resize_with(id + 1, || None);
         }
@@ -4119,10 +4214,13 @@ impl Executor for Qwen4VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
-        3
+        if cfg!(feature = "polaris-fp32") { 0 } else { 3 }
     }
 
     fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        if cfg!(feature = "polaris-fp32") {
+            return 0;
+        }
         // Allocated now, sized for the drafts the engine will use, so a shortage turns speculation off at load
         // instead of pushing buffers out of VRAM at the first verify.
         self.ver_cap = want_drafts.clamp(1, 3);
@@ -4595,5 +4693,39 @@ mod tests {
         }
         eprintln!("MTP draft acceptance: {hit}/{total}; tokens {text:?}");
         assert!(hit * 10 >= total * 3, "acceptance {hit}/{total} is implausibly low");
+    }
+}
+
+fn pe_pages(tokens: usize) -> u64 {
+    tokens.div_ceil(16) as u64 + 1
+}
+
+#[test]
+fn polaris_pages_and_slots() {
+    for (n, expected) in [(255,17), (256,17), (257,18), (4095,257), (4096,257), (4097,258)] {
+        assert_eq!(pe_pages(n), expected);
+    }
+    let mut p = PlanInputs::new(vec![2560], 256, 2560);
+    p.cache_off = false;
+    p.min_slots = 8;
+    assert_eq!(p.plan(79).1, None);
+    assert_eq!(p.plan(80).1, Some(8));
+    assert_eq!(p.plan(2000).1, Some(128));
+    p.min_slots = 129;
+    assert_eq!(p.plan(2000).1, None);
+}
+
+fn check_route_status(bits: u32) -> Result<(), EngineError> {
+    if bits != 0 {
+        return Err(EngineError::Backend(format!("GPU routing fault {bits:#x}; discard session")));
+    }
+    Ok(())
+}
+
+#[test]
+fn polaris_sticky_fault() {
+    assert!(check_route_status(0).is_ok());
+    for bits in [1, 2, 4, 7, u32::MAX] {
+        assert!(check_route_status(bits).is_err());
     }
 }

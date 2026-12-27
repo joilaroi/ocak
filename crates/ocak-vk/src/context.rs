@@ -473,6 +473,20 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
             ));
             continue;
         }
+        if cfg!(feature = "polaris-fp32") {
+            let ops = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::CLUSTERED
+                | vk::SubgroupFeatureFlags::SHUFFLE;
+            if sg.subgroup_size != 64 || !sg.supported_operations.contains(ops)
+                || !sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+                || props.limits.max_compute_shared_memory_size < 32768
+                || props.limits.max_compute_work_group_invocations < 512
+                || props.limits.max_compute_work_group_size[0] < 512
+            {
+                rejected.push(format!("{dev_name}: Polaris requires Wave64 compute, subgroup ops, 32 KiB LDS and 512 lanes"));
+                continue;
+            }
+        }
         if sg.subgroup_size < 32 {
             rejected.push(format!("{dev_name}: subgroup size {} < 32", sg.subgroup_size));
             continue;
@@ -480,7 +494,7 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
         let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
         let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
         instance.get_physical_device_features2(pd, &mut avail2);
-        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || avail12.shader_float16 == 0 {
+        if avail12.storage_buffer8_bit_access == 0 || avail12.shader_int8 == 0 || (!cfg!(feature = "polaris-fp32") && avail12.shader_float16 == 0) {
             rejected.push(format!(
                 "{dev_name}: missing features storageBuffer8BitAccess={} shaderInt8={} shaderFloat16={}",
                 avail12.storage_buffer8_bit_access, avail12.shader_int8, avail12.shader_float16
@@ -621,7 +635,7 @@ impl VkContext {
                 )
             };
             let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
-            let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
+            let use_tn16 = !cfg!(feature = "polaris-fp32") && crate::select::use_qmm_tn16(rdna3_plus);
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(vendor_id, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
@@ -647,8 +661,8 @@ impl VkContext {
             } else {
                 false
             };
-            let coopmat = crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
-            let coopmat_attn = crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
+            let coopmat = !cfg!(feature = "polaris-fp32") && crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name);
+            let coopmat_attn = !cfg!(feature = "polaris-fp32") && crate::coopmat_attn::pick(&entry, &instance, phys, coopmat);
             let mut dev_exts: Vec<*const std::ffi::c_char> = Vec::new();
             if coopmat {
                 dev_exts.push(ash::khr::cooperative_matrix::NAME.as_ptr());
@@ -658,7 +672,7 @@ impl VkContext {
             }
             // VK_VALVE_shader_mixed_float_dot_product: fp16 x fp16 dot with fp32 accumulate
             // (v_dot2_f32_f16 on RDNA), used by the prefill attention kernels when present.
-            let has_mixed_dot = exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
+            let has_mixed_dot = !cfg!(feature = "polaris-fp32") && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
                     let mut q = MixedDotFeatures::default();
@@ -697,6 +711,7 @@ impl VkContext {
                 (p13.min_subgroup_size < 32, allowed, allowed16)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
+                _ if cfg!(feature = "polaris-fp32") => Sg32Policy::None,
                 (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
                 (true, true) => Sg32Policy::All,
                 (false, true) if crate::select::pin_dense_matmuls(vendor_id, rdna3_plus) => Sg32Policy::DenseMatmuls,
@@ -709,7 +724,7 @@ impl VkContext {
             };
             // `OCAK_VK_DELTANET_SG16=1`: DeltaNet kernels with 16-lane clusters, pinned to 16-lane subgroups where the
             // driver allows it (an idea for Intel Xe, where SIMD32 runs out of registers in them; untested there).
-            let dn16 = !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
+            let dn16 = !cfg!(feature = "polaris-fp32") && !light && std::env::var("OCAK_VK_DELTANET_SG16").is_ok_and(|v| v == "1");
             let dn16_pin = dn16 && sg16_allowed;
             if dn16 {
                 eprintln!(
@@ -722,7 +737,7 @@ impl VkContext {
                 );
             }
             // `OCAK_VK_ATTN_SG16=1|2`: the same for the prompt attention kernels.
-            let attn16 = if light {
+            let attn16 = if cfg!(feature = "polaris-fp32") || light {
                 crate::pipelines::AttnSg16::Off
             } else {
                 crate::pipelines::AttnSg16::from_env()
@@ -758,7 +773,7 @@ impl VkContext {
             let mut feat12 = vk::PhysicalDeviceVulkan12Features::default()
                 .storage_buffer8_bit_access(true)
                 .shader_int8(true)
-                .shader_float16(true)
+                .shader_float16(!cfg!(feature = "polaris-fp32"))
                 .vulkan_memory_model(coopmat)
                 // With the memory model on, the atomics and barriers of the other shaders need this too.
                 .vulkan_memory_model_device_scope(coopmat)
@@ -824,7 +839,7 @@ impl VkContext {
                 crate::pipelines::AttnQreg::pick(radv),
                 sg_policy,
                 use_tn16,
-                vendor_id == 0x1002,
+                !cfg!(feature = "polaris-fp32") && vendor_id == 0x1002,
                 dn16,
                 dn16_pin,
                 attn16,

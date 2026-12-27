@@ -156,6 +156,7 @@ pub(crate) struct State {
 }
 
 pub struct Qwen4Exec {
+    invalid: bool,
     prof: [f64; 6],
     g: Arc<GgufFile>,
     layers: Vec<Layer>,
@@ -210,6 +211,9 @@ impl Qwen4Exec {
         let ssm_conv = req("ssm.conv_kernel")? as usize;
         let n_expert = req("expert_count")? as usize;
         let n_used = req("expert_used_count")? as usize;
+        if n_used == 0 || n_used > n_expert || n_embd == 0 {
+            return Err(unsupported("invalid routed expert dimensions"));
+        }
         let n_ff_sh = req("expert_shared_feed_forward_length")? as usize;
         let idx_heads = g.arch_u64("attention.indexer.head_count").unwrap_or(0) as usize;
         let idx_dim = g.arch_u64("attention.indexer.key_length").unwrap_or(0) as usize;
@@ -358,6 +362,21 @@ impl Qwen4Exec {
                 },
                 ple,
             });
+            let f = &layers.last().unwrap().ffn;
+            let inner = f.gate_exps.rows();
+            for (name, m, k, rows, count) in [
+                ("router", &f.router, n_embd, n_expert, 1),
+                ("gate", &f.gate_exps, n_embd, inner, n_expert),
+                ("up", &f.up_exps, n_embd, inner, n_expert),
+                ("down", &f.down_exps, inner, n_embd, n_expert),
+            ] {
+                let stride = m.info.ty.row_bytes(k).unwrap_or(0);
+                if m.info.ne != [k as u64, rows as u64, count as u64, 1]
+                    || !valid_stack(k, rows, count, stride, m.info.n_bytes)
+                {
+                    return Err(unsupported(format!("{p}: invalid {name} layout or stride")));
+                }
+            }
         }
         let ple_table = if ple_hash.is_some() {
             Some(mat("per_layer_token_embd.weight")?)
@@ -407,6 +426,7 @@ impl Qwen4Exec {
             }
         }
         Ok(Self {
+            invalid: false,
             prof: [0.0; 6],
             g,
             layers,
@@ -925,19 +945,22 @@ impl Qwen4Exec {
         Some(ts)
     }
 
-    fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
+    fn ffn(&self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
+        check_finite(x, "ffn input")?;
         let f = &self.layers[il].ffn;
         let mut logits = vec![0f32; self.n_expert];
         self.mv(&f.router, x, &mut logits);
-        let mut out = self.routed_experts(il, x, &logits);
-        let sh = self.shared_expert(il, x);
+        check_finite(&logits, "router")?;
+        let mut out = self.routed_experts(il, x, &logits)?;
+        let sh = self.shared_expert(il, x)?;
         for (o, s) in out.iter_mut().zip(&sh) {
             *o += s;
         }
-        out
+        check_finite(&out, "ffn output")?;
+        Ok(out)
     }
 
-    fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Vec<f32> {
+    fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
         let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         let mut probs: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
@@ -952,8 +975,9 @@ impl Qwen4Exec {
         let n = self.n_embd;
         let mut out = vec![0f32; n];
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
-        let (rb_gu, rb_d) = (
+        let (rb_g, rb_u, rb_d) = (
             f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).unwrap_or(0),
+            f.up_exps.info.ty.row_bytes(f.up_exps.k()).unwrap_or(0),
             f.down_exps.info.ty.row_bytes(f.down_exps.k()).unwrap_or(0),
         );
         let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
@@ -973,17 +997,20 @@ impl Qwen4Exec {
             .map(|&e| {
                 let mut gate = vec![0f32; rows_gu];
                 let mut up = vec![0f32; rows_gu];
-                let gw = &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu];
-                let uw = &up_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu];
+                let gw = &gate_all[e * rows_gu * rb_g..(e + 1) * rows_gu * rb_g];
+                let uw = &up_all[e * rows_gu * rb_u..(e + 1) * rows_gu * rb_u];
                 if let Some(a) = shared_act.as_ref() {
-                    ocak_cpu::q8::rows_dot_q8(ty_g, gw, rb_gu, a, &mut gate);
-                    ocak_cpu::q8::rows_dot_q8(ty_u, uw, rb_gu, a, &mut up);
+                    ocak_cpu::q8::rows_dot_q8(ty_g, gw, rb_g, a, &mut gate);
+                    ocak_cpu::q8::rows_dot_q8(ty_u, uw, rb_u, a, &mut up);
                 } else {
                     gemv_serial(ty_g, gw, x, &mut gate, k_gu, rows_gu);
                     gemv_serial(ty_u, uw, x, &mut up, k_gu, rows_gu);
                 }
                 let mut mid = vec![0f32; rows_gu];
                 ops::swiglu(&gate, &up, &mut mid);
+                check_finite(&gate, "expert gate")?;
+                check_finite(&up, "expert up")?;
+                check_finite(&mid, "expert activation")?;
                 let mut down = vec![0f32; rows_d];
                 gemv_serial(
                     ty_d,
@@ -997,22 +1024,22 @@ impl Qwen4Exec {
                 for v in &mut down {
                     *v *= w;
                 }
-                down
+                Ok(down)
             })
-            .collect();
+            .collect::<Result<Vec<_>, EngineError>>()?;
         for part in &parts {
             for d in 0..n {
                 out[d] += part[d];
             }
         }
-        out
+        Ok(out)
     }
 
     /// Routed experts for `n` tokens at once: route every token, group the (token, slot) pairs by expert and run each
     /// expert's three matrices once over its tokens (`gemm`), so the weights are read once per chunk instead of once
     /// per token. `xs` holds `n` rows of `n_embd`, `logits` `n` rows of `n_expert`; each token's output is the same
     /// rank-ordered, weight-scaled sum `routed_experts` produces.
-    fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
+    fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
         let (ne, nu, e) = (self.n_expert, self.n_used, self.n_embd);
         let mut wts = vec![0f32; n * nu];
@@ -1035,8 +1062,9 @@ impl Qwen4Exec {
             }
         }
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
-        let (rb_gu, rb_d) = (
+        let (rb_g, rb_u, rb_d) = (
             f.gate_exps.info.ty.row_bytes(f.gate_exps.k()).unwrap_or(0),
+            f.up_exps.info.ty.row_bytes(f.up_exps.k()).unwrap_or(0),
             f.down_exps.info.ty.row_bytes(f.down_exps.k()).unwrap_or(0),
         );
         let (gate_all, up_all, down_all) = (self.data(&f.gate_exps), self.data(&f.up_exps), self.data(&f.down_exps));
@@ -1057,7 +1085,7 @@ impl Qwen4Exec {
                 let mut u = vec![0f32; cnt * rows_gu];
                 gemv::gemm_serial(
                     ty_g,
-                    &gate_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu],
+                    &gate_all[ex * rows_gu * rb_g..(ex + 1) * rows_gu * rb_g],
                     &x,
                     &mut g,
                     k_gu,
@@ -1066,7 +1094,7 @@ impl Qwen4Exec {
                 );
                 gemv::gemm_serial(
                     ty_u,
-                    &up_all[ex * rows_gu * rb_gu..(ex + 1) * rows_gu * rb_gu],
+                    &up_all[ex * rows_gu * rb_u..(ex + 1) * rows_gu * rb_u],
                     &x,
                     &mut u,
                     k_gu,
@@ -1078,6 +1106,9 @@ impl Qwen4Exec {
                     let r = i * rows_gu..(i + 1) * rows_gu;
                     ops::swiglu(&g[r.clone()], &u[r.clone()], &mut mid[r]);
                 }
+                check_finite(&g, "batch gate")?;
+                check_finite(&u, "batch up")?;
+                check_finite(&mid, "batch activation")?;
                 let mut d = vec![0f32; cnt * rows_d];
                 gemv::gemm_serial(
                     ty_d,
@@ -1088,9 +1119,9 @@ impl Qwen4Exec {
                     rows_d,
                     cnt,
                 );
-                (ex, d)
+                Ok((ex, d))
             })
-            .collect();
+            .collect::<Result<Vec<_>, EngineError>>()?;
         let mut slot_out = vec![0f32; n * nu * e];
         for (ex, d) in &done {
             for (i, &(t, slot)) in lists[*ex].iter().enumerate() {
@@ -1111,10 +1142,10 @@ impl Qwen4Exec {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
-    fn shared_expert(&self, il: usize, x: &[f32]) -> Vec<f32> {
+    fn shared_expert(&self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
         let n = self.n_embd;
         let mut gs = vec![0f32; self.n_ff_sh];
@@ -1124,12 +1155,15 @@ impl Qwen4Exec {
         let mut mids = vec![0f32; self.n_ff_sh];
         ops::swiglu(&gs, &us, &mut mids);
         let mut sh = vec![0f32; n];
+        check_finite(&gs, "shared gate")?;
+        check_finite(&us, "shared up")?;
+        check_finite(&mids, "shared activation")?;
         self.mv(&f.down_sh, &mids, &mut sh);
         let sg = sigmoid(x.iter().zip(&f.gate_sh_inp).map(|(a, b)| a * b).sum::<f32>());
         for d in 0..n {
             sh[d] *= sg;
         }
-        sh
+        Ok(sh)
     }
 
     fn step(&mut self, token: u32, pos: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -1144,6 +1178,20 @@ impl Qwen4Exec {
     /// One position from an input embedding. `hist_tok` is the token the PLE n-gram hash sees (the image stand-in token
     /// for image positions) and `rope` the multimodal RoPE position triple.
     fn step_emb(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
+        if self.invalid {
+            return Err(EngineError::Backend("CPU state invalid; reset required".into()));
+        }
+        if pos >= self.max_ctx || emb.len() != self.n_embd {
+            return Err(EngineError::Context("invalid CPU position or embedding width".into()));
+        }
+        check_finite(&emb, "CPU embedding")?;
+        self.invalid = true;
+        let result = self.step_emb_inner(emb, hist_tok, pos, rope, want_logits);
+        self.invalid = result.is_err();
+        result
+    }
+
+    fn step_emb_inner(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
         if pos > self.st.toks.len() {
             return Err(EngineError::Context("qwen4exp: position gap".into()));
         }
@@ -1216,7 +1264,7 @@ impl Qwen4Exec {
                     let _ = writeln!(f, "{line}");
                 }
             }
-            let block = self.ffn(il, &cur);
+            let block = self.ffn(il, &cur)?;
             let t4 = std::time::Instant::now();
             self.prof[0] += (t1 - t0).as_secs_f64();
             self.prof[1] += (t2 - t1).as_secs_f64();
@@ -1243,6 +1291,7 @@ impl Qwen4Exec {
                 out.k(),
                 out.rows(),
             );
+            check_finite(&self.logits, "head")?;
             if std::env::var("OCAK_QWEN4_TOP").is_ok() {
                 let l = &self.logits;
                 let mx = l.iter().copied().fold(f32::NEG_INFINITY, f32::max);
@@ -1290,7 +1339,7 @@ pub(crate) fn qwen4_raw_in_gtt() -> bool {
 /// while some experts live in host memory). `OCAK_QWEN4_STAGE_OVERLAP=0` turns it off.
 pub(crate) fn qwen4_stage_overlap() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("OCAK_QWEN4_STAGE_OVERLAP").is_ok_and(|v| v == "0"))
+    !cfg!(feature = "polaris-fp32") && *V.get_or_init(|| !std::env::var("OCAK_QWEN4_STAGE_OVERLAP").is_ok_and(|v| v == "0"))
 }
 
 /// True when the file carries its own MTP block after the main layers (the layout llama.cpp converters write:
@@ -1530,11 +1579,21 @@ impl Qwen4Exec {
     }
 
     /// `ffn_routed` for a chunk of `n` tokens (rows of `x` / `logits`), batched by expert.
-    pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
-        if n == 1 {
-            return self.routed_experts(il, x, logits);
+    pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
+        if n == 0 || n.checked_mul(self.n_embd) != Some(x.len())
+            || n.checked_mul(self.n_expert) != Some(logits.len())
+        {
+            return Err(unsupported("invalid routed batch"));
         }
-        self.routed_experts_batch(il, x, logits, n)
+        check_finite(x, "offload input")?;
+        check_finite(logits, "offload router")?;
+        let out = if n == 1 {
+            self.routed_experts(il, x, logits)
+        } else {
+            self.routed_experts_batch(il, x, logits, n)
+        }?;
+        check_finite(&out, "offload result")?;
+        Ok(out)
     }
 
     /// CPU-side sequence state: the token history (for the PLE n-gram hash) and the PLE conv history, flattened.
@@ -1609,6 +1668,7 @@ impl Executor for Qwen4Exec {
         self.st.toks.clear();
         self.st.rope_pos.clear();
         self.st.ple_hist.clear();
+        self.invalid = false;
         Ok(())
     }
 
@@ -1727,5 +1787,29 @@ mod tests {
         gemv::gemv(GgmlType::F32, &bytes, &x, &mut y1, k, m);
         gemv_serial(GgmlType::F32, &bytes, &x, &mut y2, k, m);
         assert_eq!(y1, y2);
+    }
+}
+
+fn valid_stack(k: usize, rows: usize, count: usize, stride: usize, bytes: u64) -> bool {
+    k != 0 && bytes != 0 && stride.checked_mul(rows).and_then(|b| b.checked_mul(count))
+        .is_some_and(|b| b as u64 == bytes)
+}
+
+pub(crate) fn check_finite(values: &[f32], stage: &str) -> Result<(), EngineError> {
+    if let Some(i) = values.iter().position(|v| !v.is_finite()) {
+        return Err(unsupported(format!("{stage}: non-finite value at {i}")));
+    }
+    Ok(())
+}
+
+#[test]
+fn polaris_asymmetric_layouts() {
+    assert!(valid_stack(256, 3, 5, 144, 2160));
+    assert!(valid_stack(256, 3, 5, 210, 3150));
+    assert!(!valid_stack(256, 3, 5, 144, 3150));
+    assert!(!valid_stack(256, 3, 5, 210, 3149));
+    assert!(!valid_stack(256, usize::MAX, 5, 210, 1));
+    for v in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(check_finite(&[0., v], "router").is_err());
     }
 }

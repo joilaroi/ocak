@@ -12,7 +12,7 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
 layout(set = 0, binding = 2) writeonly buffer Weights { float weights[]; };
-layout(set = 0, binding = 3) readonly buffer EScale { float escale[]; };   // per-expert output scale (Gemma 4)
+layout(set = 0, binding = 3) buffer EScale { uint aux[]; };   // per-expert output scale (Gemma 4)
 layout(push_constant) uniform PC {
     uint n_exp;
     uint n_used;
@@ -32,6 +32,11 @@ void main() {
     float v = -3.402823466e38;
     if (alive) {
         float lv = logits[lg_off + e];
+        // Mode 2 owns a sticky status word, never an expert scale array.
+        if (pc.use_escale == 2u && (isnan(lv) || isinf(lv))) {
+            atomicOr(aux[0], 1u);
+            lv = 0.0; // keep all lanes participating and indices bounded until abort
+        }
         v = isnan(lv) ? -3.402823466e38 : lv;
     }
     uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
@@ -75,7 +80,14 @@ void main() {
         float wsum = 0.0;
         for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
         uint id = sel_id[e];
-        float es = (pc.use_escale != 0u && id < pc.n_exp) ? escale[id] : 1.0;
-        weights[out_off + e] = sel_p[e] * (pc.scale / (wsum + 1e-20)) * es;
+        float es = (pc.use_escale == 1u && id < pc.n_exp) ? uintBitsToFloat(aux[id]) : 1.0;
+        float weight = sel_p[e] * (pc.scale / (wsum + 1e-20)) * es;
+        if (pc.use_escale == 2u) {
+            if (id >= pc.n_exp || isnan(weight) || isinf(weight) || weight < 0.0) atomicOr(aux[0], 2u);
+            for (uint j = 0u; j < e; j++) {
+                if (sel_id[j] == id) atomicOr(aux[0], 4u);
+            }
+        }
+        weights[out_off + e] = weight;
     }
 }

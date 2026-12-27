@@ -157,7 +157,7 @@ impl NativeEngine {
 
     /// Whether the single-request path drafts with the model's MTP head for `req`.
     fn solo_mtp_ok(&self, req: &GenRequest) -> bool {
-        self.has_mtp()
+        !cfg!(feature = "polaris-fp32") && self.has_mtp()
             && req.logprobs.is_none()
             // Sampled decoding is lossless too: the next token is sampled from the target model's
             // own logits and the draft is accepted only if it equals that sample.
@@ -301,6 +301,10 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
+        #[cfg(feature = "polaris-fp32")]
+        if self.draft.is_some() || self.dflash.is_some() {
+            return Err(EngineError::Unsupported("Polaris FP32 requires target-only generation".into()));
+        }
         let mut tokens = match prompt_tokens {
             Some(t) => t.to_vec(),
             None => self.tokenizer.encode(&req.prompt, true, req.parse_special),
@@ -581,7 +585,13 @@ impl NativeEngine {
             Some(ThinkingGovernor::new(open, close, tc.max_tokens).starting_in_thinking(in_think))
         });
 
-        let hidden = if use_mtp { self.exec.hidden().to_vec() } else { Vec::new() };
+        let hidden = if use_mtp && self.native_mtp {
+            self.exec.mtp_hidden().to_vec()
+        } else if use_mtp {
+            self.exec.hidden().to_vec()
+        } else {
+            Vec::new()
+        };
         let st = SoloState {
             tokens,
             eval_len: prompt_len,
@@ -678,7 +688,7 @@ impl NativeEngine {
         // after a verify): the end state then must not be offered for in-place reuse.
         let mut linear_dirty = false;
         let pure_greedy = req.sampler.temperature <= 0.0
-            && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
+            && req.sampler.repeat_penalty == 1.0
             && req.sampler.presence_penalty == 0.0
             && req.sampler.frequency_penalty == 0.0
             && json_g.is_none()
@@ -703,7 +713,7 @@ impl NativeEngine {
         };
         // MTP verification may use device-side argmax when sampling is plain greedy.
         let verify_greedy = req.sampler.temperature <= 0.0
-            && (req.sampler.repeat_penalty - 1.0).abs() < 1e-6
+            && req.sampler.repeat_penalty == 1.0
             && req.sampler.presence_penalty == 0.0
             && req.sampler.frequency_penalty == 0.0
             && json_g.is_none();
@@ -712,12 +722,12 @@ impl NativeEngine {
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
         let use_draft = self.draft.is_some();
-        let mut use_lookup = self.mtp.is_none()
+        let mut use_lookup = !cfg!(feature = "polaris-fp32") && self.mtp.is_none()
             && !self.native_mtp
             && req.logprobs.is_none()
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
             && self.verify_cap > 0;
-        let mut use_self = self.exec.self_drafts() > 0;
+        let mut use_self = !cfg!(feature = "polaris-fp32") && self.exec.self_drafts() > 0;
         // Drafts also where plain steps are faster (to compare the two).
         let self_always = ["OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT"]
             .iter()

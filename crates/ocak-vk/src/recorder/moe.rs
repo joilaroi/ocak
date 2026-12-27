@@ -18,6 +18,19 @@ impl<'a> Recorder<'a> {
         self.moe_topk_batch(logits, bias, ids, weights, n_exp, n_used, has_bias, norm_w, scale, 1);
     }
 
+    /// Binding 3 carries the session fault bits instead of per-expert scales.
+    #[allow(clippy::too_many_arguments)]
+    pub fn polaris_route(&mut self, logits: &Buffer, ids: &Buffer, weights: &Buffer,
+                         n_exp: u32, n_used: u32, status: &Buffer, batch: u32) {
+        assert!(n_used > 0 && n_used <= n_exp && n_exp <= 256 && status.size >= 4);
+        let pc = [n_exp, n_used, 1.0f32.to_bits(), 2];
+        self.dispatch_raw(
+            &self.ctx.pipelines.moe_topk_softmax,
+            &[logits.buf, ids.buf, weights.buf, status.buf],
+            bytemuck::cast_slice(&pc), 1, batch, 1,
+        );
+    }
+
     /// Softmax-gated router with renormalized top-k weights (Qwen3-MoE), one workgroup per token.
     #[allow(clippy::too_many_arguments)]
     pub fn moe_topk_softmax_batch(
