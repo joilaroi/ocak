@@ -782,8 +782,8 @@ impl AppState {
         self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
     }
 
-    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) {
-        tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
+    pub(crate) fn retire_native(&self, guard: &mut Option<ActiveNative>, id: &str) {
+        tracing::error!(model = %id, "native state retired; reload required on next request");
         *guard = None;
         *self.active_meta.write().unwrap() = None;
         self.active_max_ctx.store(0, Ordering::Relaxed);

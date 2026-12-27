@@ -193,6 +193,7 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         require_slots()?;
+        self.exec.check_ready()?;
         let _ = self.exec.set_rope_delta(0);
         if let Some(id) = slot.rec_slot.take() {
             let r = self.exec.slot_state_load(id);
@@ -246,7 +247,10 @@ impl NativeEngine {
         };
         let r = self.decode_solo(req, st, on_chunk, Some(yield_now));
         self.end_solo_lease();
-        r
+        match r {
+            Err(e) if e.requires_reload() => Err(e),
+            other => { self.exec.check_ready()?; other }
+        }
     }
 
     /// A lease still held after a run belongs to one that did not finish normally: free it.
@@ -287,9 +291,13 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
+        self.exec.check_ready()?;
         let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now);
         self.end_solo_lease();
-        r
+        match r {
+            Err(e) if e.requires_reload() => Err(e),
+            other => { self.exec.check_ready()?; other }
+        }
     }
 
     fn generate_impl_inner<F>(

@@ -2,6 +2,10 @@ use crate::canvas::{CanvasGuess, CanvasStep};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
+    #[error("request rejected before execution: {0}")]
+    Admission(String),
+    #[error("executor retired after partial execution: {0}")]
+    Rebuild(String),
     #[error("unsupported model: {0}")]
     Unsupported(String),
     #[error("gguf: {0}")]
@@ -27,6 +31,16 @@ pub enum EngineError {
 pub const NO_TOKEN: u32 = u32::MAX;
 
 impl EngineError {
+    /// Discard engine-owned KV, snapshots and recurrent state as one unit.
+    /// A recoverable failure is not a GPU loss. Never retry a published token.
+    pub fn requires_reload(&self) -> bool {
+        matches!(self, Self::Rebuild(_)) || self.is_device_lost()
+    }
+
+    pub(crate) fn partial(self) -> Self {
+        if self.requires_reload() { self } else { Self::Rebuild(self.to_string()) }
+    }
+
     /// True when the GPU device (or the driver context) is gone: after a driver reset every further
     /// call on the same device fails, so the engine must be dropped and reloaded.
     pub fn is_device_lost(&self) -> bool {
@@ -82,6 +96,7 @@ pub struct HipMtpShared {
 
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
+    fn check_ready(&self) -> Result<(), EngineError> { Ok(()) }
     fn name(&self) -> String;
     /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
@@ -492,4 +507,14 @@ mod tests {
         assert!(!EngineError::Backend("vulkan error: ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
         assert!(!EngineError::KvExhausted.is_device_lost());
     }
+}
+
+#[test]
+fn pe_recovery_classes() {
+    let denied = EngineError::Admission("VRAM".into());
+    assert!(!denied.requires_reload());
+    let partial = EngineError::Backend("ERROR_OUT_OF_DEVICE_MEMORY".into()).partial();
+    assert!(partial.requires_reload() && !partial.is_device_lost());
+    let lost = EngineError::Backend("ERROR_DEVICE_LOST".into()).partial();
+    assert!(lost.requires_reload() && lost.is_device_lost());
 }

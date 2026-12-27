@@ -45,7 +45,7 @@ type JobParts = (
 );
 
 /// The GPU went away: the caller drops the engine.
-struct DeviceLost;
+struct ReloadRequired;
 
 /// A request being decoded in a slot.
 struct LiveJob {
@@ -131,7 +131,7 @@ impl BatchCoordinator {
         hand_over: bool,
         (greq, mut token_tx, lp_tx, done_tx): JobParts,
         slot: Option<ActiveSlot>,
-    ) -> Result<Option<LiveJob>, DeviceLost> {
+    ) -> Result<Option<LiveJob>, ReloadRequired> {
         let on_chunk = |_: u32, piece: &str| {
             if piece.is_empty() {
                 return !token_tx.as_ref().map_or(done_tx.is_closed(), |tx| tx.is_closed());
@@ -176,7 +176,11 @@ impl BatchCoordinator {
             st.prompt_tokens_total
                 .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
         }
-        let lost = res.as_ref().err().is_some_and(|e| e.is_device_lost());
+        // Do not retain a cancelled solo prefix or replay tokens already sent.
+        let reload = match &res {
+            Err(e) => e.requires_reload(),
+            Ok(gr) => gr.finish_reason == ocak_engine::FinishReason::Cancelled,
+        };
         if let (Some(tx), Ok(gr)) = (&lp_tx, &res) {
             for l in &gr.logprobs {
                 let _ = tx.send(l.clone());
@@ -184,8 +188,8 @@ impl BatchCoordinator {
         }
         self.job_active.store(false, Ordering::Release);
         let _ = done_tx.send(res.map_err(|e| e.to_string()));
-        if lost {
-            Err(DeviceLost)
+        if reload {
+            Err(ReloadRequired)
         } else {
             Ok(None)
         }
@@ -268,7 +272,7 @@ impl BatchCoordinator {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| active.engine.release_idle_context()));
                 let Ok(result) = result else {
                     tracing::error!(model = %id, "ocak: idle shrink panicked; discarding engine");
-                    st.forget_native_after_device_loss(&mut guard, &id);
+                    st.retire_native(&mut guard, &id);
                     return;
                 };
                 match result {
@@ -276,8 +280,8 @@ impl BatchCoordinator {
                         model = %id, capacity = active.engine.kv_capacity(), "ocak: idle context released after grace"
                     ),
                     Ok(false) => return,
-                    Err(e) if e.is_device_lost() => {
-                        st.forget_native_after_device_loss(&mut guard, &id);
+                    Err(e) if e.requires_reload() => {
+                        st.retire_native(&mut guard, &id);
                         return;
                     }
                     Err(e) => tracing::warn!(model = %id, error = %e, "ocak: idle context release failed"),
@@ -310,7 +314,7 @@ impl BatchCoordinator {
                             let id = a.id.clone();
                             // A second panic while unwinding would abort the process.
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(a)));
-                            self.1.forget_native_after_device_loss(&mut g, &id);
+                            self.1.retire_native(&mut g, &id);
                         }
                     }
                     self.0.store(false, Ordering::Release);
@@ -416,8 +420,8 @@ impl BatchCoordinator {
                         st.governor.blocking_lock().touch(&target_model, Instant::now());
                         continue;
                     }
-                    Err(DeviceLost) => {
-                        st.forget_native_after_device_loss(&mut guard, &target_model);
+                    Err(ReloadRequired) => {
+                        st.retire_native(&mut guard, &target_model);
                         continue;
                     }
                 }
@@ -433,8 +437,8 @@ impl BatchCoordinator {
                     }),
                     Err(e) => {
                         let _ = first_job.done_tx.send(Err(e.to_string()));
-                        if e.is_device_lost() {
-                            st.forget_native_after_device_loss(&mut guard, &target_model);
+                        if e.requires_reload() {
+                            st.retire_native(&mut guard, &target_model);
                         }
                         continue;
                     }
@@ -444,6 +448,16 @@ impl BatchCoordinator {
             // Continuous batching loop: admit newly arrived compatible jobs between every decode step!
             let mut pending: Vec<PendingJob> = Vec::new();
             let mut busy_at: Option<usize> = None;
+            // On retirement do not park, close or re-enter a contaminated executor.
+            macro_rules! retire_batch {
+                ($error:expr) => {{
+                    let reason = $error.to_string();
+                    for job in live.drain(..) { let _ = job.done_tx.send(Err(reason.clone())); }
+                    for job in pending.drain(..) { let _ = job.done_tx.send(Err(reason.clone())); }
+                    st.retire_native(&mut guard, &target_model);
+                    continue 'serve;
+                }};
+            }
             while !live.is_empty() || !pending.is_empty() {
                 // Admit any queued jobs for the same model up to MAX_BATCH_SLOTS (avoiding HOL blocking)
                 while live.len() + pending.len() < MAX_BATCH_SLOTS {
@@ -515,9 +529,7 @@ impl BatchCoordinator {
                             }
                             Err(e) => {
                                 let _ = done_tx.send(Err(e.to_string()));
-                                if e.is_device_lost() {
-                                    break;
-                                }
+                                if e.requires_reload() { retire_batch!(e); }
                             }
                         }
                         continue;
@@ -556,11 +568,7 @@ impl BatchCoordinator {
                         }
                         Err(e) => {
                             let _ = done_tx.send(Err(e.to_string()));
-                            if e.is_device_lost() {
-                                // Stop admitting: the next decode step fails with the same loss and
-                                // runs the shared recovery (forget the engine, fail every live job).
-                                break;
-                            }
+                            if e.requires_reload() { retire_batch!(e); }
                         }
                     }
                 }
@@ -577,8 +585,8 @@ impl BatchCoordinator {
                         match self.run_solo(&st, &mut active.engine, &target_model, hand_over, parts, Some(lj.slot)) {
                             Ok(Some(job)) => live.push(job),
                             Ok(None) => {}
-                            Err(DeviceLost) => {
-                                st.forget_native_after_device_loss(&mut guard, &target_model);
+                            Err(ReloadRequired) => {
+                                st.retire_native(&mut guard, &target_model);
                                 continue 'serve;
                             }
                         }
@@ -617,40 +625,16 @@ impl BatchCoordinator {
                                     }),
                                     Err(e) => {
                                         let _ = done_tx.send(Err(e.to_string()));
-                                        if e.is_device_lost() {
-                                            let msg = e.to_string();
-                                            for pj in pending.drain(..) {
-                                                active.engine.abort_pending(pj.slot);
-                                                let _ = pj.done_tx.send(Err(msg.clone()));
-                                            }
-                                            if live.is_empty() {
-                                                st.forget_native_after_device_loss(&mut guard, &target_model);
-                                                continue 'serve;
-                                            }
-                                            // Live slots remain: their next decode step fails with the same
-                                            // loss and runs the shared recovery.
-                                        }
+                                        if e.requires_reload() { retire_batch!(e); }
                                     }
                                 }
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                let lost = e.is_device_lost();
-                                // A failed evaluation may have left the executor inconsistent: fail this
-                                // request, and on device loss every other pending one too.
-                                let failed: Vec<PendingJob> = if lost {
-                                    std::mem::take(&mut pending)
-                                } else {
-                                    vec![pending.remove(0)]
-                                };
-                                for pj in failed {
-                                    active.engine.abort_pending(pj.slot);
-                                    let _ = pj.done_tx.send(Err(msg.clone()));
-                                }
-                                if lost && live.is_empty() {
-                                    st.forget_native_after_device_loss(&mut guard, &target_model);
-                                    continue 'serve;
-                                }
+                                if e.requires_reload() { retire_batch!(e); }
+                                let pj = pending.remove(0);
+                                active.engine.abort_pending(pj.slot);
+                                let _ = pj.done_tx.send(Err(msg));
                             }
                         }
                     }
@@ -724,6 +708,10 @@ impl BatchCoordinator {
                     }
                     Err(e) => {
                         let msg = e.to_string();
+                        if e.requires_reload() {
+                            for (_, done_tx, _, _, _) in metas { let _ = done_tx.send(Err(msg.clone())); }
+                            retire_batch!(e);
+                        }
                         for (slot, (_tx, done_tx, _lp, _n, _greq)) in slots_tmp.into_iter().zip(metas) {
                             let _ = active.engine.close_slot(slot);
                             let _ = done_tx.send(Err(msg.clone()));
@@ -731,10 +719,6 @@ impl BatchCoordinator {
                         for pj in pending.drain(..) {
                             active.engine.abort_pending(pj.slot);
                             let _ = pj.done_tx.send(Err(msg.clone()));
-                        }
-                        if e.is_device_lost() {
-                            st.forget_native_after_device_loss(&mut guard, &target_model);
-                            continue 'serve;
                         }
                         break;
                     }

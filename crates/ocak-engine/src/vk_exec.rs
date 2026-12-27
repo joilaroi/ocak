@@ -106,6 +106,8 @@ fn vk_split_layer(n_layers: usize) -> Option<usize> {
 }
 
 fn max_verify() -> usize {
+    // One target row, zero draft rows. Never allocate a zero-byte tensor.
+    if cfg!(feature = "polaris-fp32") { return 1; }
     crate::exec::max_verify_override()
         .unwrap_or(DEFAULT_MAX_VERIFY)
         .max(DEFAULT_MAX_VERIFY)
@@ -963,6 +965,7 @@ impl Executor for VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
+        if cfg!(feature = "polaris-fp32") { return 0; }
         // Prompt lookup on ShortConv models drafts one token at a time; only a DFlash drafter asks for more.
         if crate::exec::max_verify_override().is_none()
             && self
@@ -1767,6 +1770,7 @@ impl VkExec {
 
 impl VkExec {
     fn ensure_rec_snaps(&mut self) -> Result<(), EngineError> {
+        if max_verify() < 2 { return Err(EngineError::Unsupported("verify disabled".into())); }
         if self.rec_snaps.is_none() {
             let mut snaps = Vec::new();
             for l in &self.layers {

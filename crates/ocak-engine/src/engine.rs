@@ -948,6 +948,7 @@ impl NativeEngine {
     /// (Qwen4, Xing, Inkling), the position-indexed KV, so the in-place and snapshot resume points are dropped; and it
     /// writes its sliding-window keys into a lease of its own instead of a retained one a continuation would adopt.
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        self.exec.check_ready()?;
         self.linear_cached.clear();
         self.linear_snap = None;
         let lease = match &mut self.swa {

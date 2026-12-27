@@ -31,6 +31,7 @@ impl NativeEngine {
     }
 
     pub fn save_kv_cache(&self, path: &Path) -> Result<usize, EngineError> {
+        self.exec.check_ready()?;
         if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
             return Ok(0);
         }
@@ -76,6 +77,7 @@ impl NativeEngine {
     /// inserted as one radix chain, so every page lands under the node for its own token range; restoring stops
     /// at the first missing depth. The file is read once and kept resident; returns the pages restored.
     pub fn load_kv_cache(&mut self, path: &Path, tokens: &[u32]) -> Result<usize, EngineError> {
+        self.exec.check_ready()?;
         if self.cfg.is_hybrid || !self.kv_geometry_uniform() {
             // Hybrid models never reuse KV prefixes (their recurrent state is not cached); mixed-geometry
             // models (Gemma 4) have no uniform page layout to restore into.

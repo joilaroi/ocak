@@ -297,6 +297,7 @@ impl NativeEngine {
 
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
         require_slots()?;
+        self.exec.check_ready()?;
         let want_mtp = self.slot_mtp_ok(&req);
         let mut prep = self.prepare_slot(&req)?;
         let (rec_slot, swa_lease, cache_n, prompt_len) = (prep.rec_slot, prep.swa_lease, prep.cache_n, prep.prompt_len);
@@ -406,6 +407,7 @@ impl NativeEngine {
     /// `can_chunk_prefill` is true.
     pub fn begin_slot_chunked(&mut self, req: GenRequest) -> Result<PendingSlot, EngineError> {
         require_slots()?;
+        self.exec.check_ready()?;
         debug_assert!(self.can_chunk_prefill(&req));
         let _ = self.exec.set_rope_delta(0);
         let prep = self.prepare_slot(&req)?;
@@ -430,6 +432,7 @@ impl NativeEngine {
     /// the last chunk's logits are still in it.
     pub fn advance_prefill(&mut self, p: &mut PendingSlot, max_tokens: usize) -> Result<bool, EngineError> {
         require_slots()?;
+        self.exec.check_ready()?;
         let prompt_len = p.prep.prompt_len;
         if p.next >= prompt_len {
             return Ok(true);
@@ -490,6 +493,7 @@ impl NativeEngine {
     /// Completes a pending slot whose prompt has been fully evaluated.
     pub fn finish_slot(&mut self, mut p: PendingSlot) -> Result<ActiveSlot, EngineError> {
         require_slots()?;
+        self.exec.check_ready()?;
         debug_assert!(p.next >= p.prep.prompt_len);
         self.hybrid_pending = false;
         p.prep.mtp_rows = std::mem::take(&mut p.mtp_tail);
@@ -626,6 +630,7 @@ impl NativeEngine {
         F: FnMut(usize, u32, &str) -> bool,
     {
         require_slots()?;
+        self.exec.check_ready()?;
         let n_slots = slots.iter().filter(|s| !s.done).count();
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
         for (i, s) in slots.iter_mut().enumerate() {

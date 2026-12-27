@@ -1161,17 +1161,15 @@ impl Qwen4Exec {
     /// One position from an input embedding. `hist_tok` is the token the PLE n-gram hash sees (the image stand-in token
     /// for image positions) and `rope` the multimodal RoPE position triple.
     fn step_emb(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
-        if self.invalid {
-            return Err(EngineError::Backend("CPU state invalid; reset required".into()));
-        }
-        if pos >= self.max_ctx || emb.len() != self.n_embd {
+        self.check_ready()?;
+        if pos > self.st.toks.len() || pos >= self.max_ctx || emb.len() != self.n_embd {
             return Err(EngineError::Context("invalid CPU position or embedding width".into()));
         }
         check_finite(&emb, "CPU embedding")?;
         self.invalid = true;
         let result = self.step_emb_inner(emb, hist_tok, pos, rope, want_logits);
         self.invalid = result.is_err();
-        result
+        result.map_err(EngineError::partial)
     }
 
     fn step_emb_inner(&mut self, emb: Vec<f32>, hist_tok: u32, pos: usize, rope: [i32; 3], want_logits: bool) -> Result<(), EngineError> {
@@ -1484,6 +1482,8 @@ impl Qwen4Exec {
         let dim = self.layers.iter().find_map(|l| l.ple.as_ref()).map_or(0, |p| p.key.k());
         Some((h.conv_kernel, h.ngram, dim))
     }
+    pub(crate) fn embedding_rows(&self) -> usize { self.tok_embd.rows() }
+
     pub(crate) fn n_expert_used(&self) -> (usize, usize) {
         (self.n_expert, self.n_used)
     }
@@ -1648,11 +1648,19 @@ impl Qwen4Exec {
 }
 
 impl Executor for Qwen4Exec {
+    fn check_ready(&self) -> Result<(), EngineError> {
+        if self.invalid {
+            return Err(EngineError::Rebuild("discard engine before using cached state".into()));
+        }
+        Ok(())
+    }
+
     fn name(&self) -> String {
         "CPU (qwen4exp reference)".into()
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
+        self.check_ready()?;
         for c in &mut self.st.conv {
             c.fill(0.0);
         }
@@ -1671,7 +1679,9 @@ impl Executor for Qwen4Exec {
         self.st.toks.clear();
         self.st.rope_pos.clear();
         self.st.ple_hist.clear();
-        self.invalid = false;
+        // Reset of a healthy sequence cannot revive a failed engine.
+        self.logits.fill(0.0);
+        self.hidden.fill(0.0);
         Ok(())
     }
 

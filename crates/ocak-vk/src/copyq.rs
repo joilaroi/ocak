@@ -85,6 +85,14 @@ impl CopyQueue {
 }
 
 impl VkContext {
+    /// Error path only. The recorder and MainPoints guard must already have dropped.
+    pub fn drain_failed_work(&self) -> Result<(), VkError> {
+        let _exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+        let _copy = self.copyq.as_ref().map(|q| q.ring.lock().unwrap_or_else(|e| e.into_inner()));
+        unsafe { self.device.device_wait_idle()?; }
+        Ok(())
+    }
+
     /// Whether `copy_async` runs copies on a queue of their own (else there is none and it must not be used).
     pub fn has_copy_queue(&self) -> bool {
         self.copyq.is_some()

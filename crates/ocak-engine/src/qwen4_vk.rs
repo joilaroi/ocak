@@ -1375,7 +1375,16 @@ impl Qwen4VkExec {
         self.slots.iter().any(Option::is_some)
     }
 
-    /// Makes room for `need` tokens (a request reached past the capacity): `grow` to the next tier.
+    fn reserve_tier(&mut self, want: usize, fresh: bool) -> Result<(), EngineError> {
+        if want > self.cap {
+            self.grow(want)
+        } else if fresh && self.shrink_on && want < self.cap && !self.slot_mode() {
+            self.shrink(want)
+        } else {
+            Ok(())
+        }
+    }
+
     fn ensure_cap(&mut self, need: usize) -> Result<(), EngineError> {
         if need <= self.cap || self.cap >= self.max_ctx {
             return Ok(());
@@ -1559,10 +1568,7 @@ impl Qwen4VkExec {
         }
     }
 
-    /// Raises the token capacity of the KV, indexer and MTP caches to `new_cap`. The expert placement is first re-planned
-    /// for the VRAM the caches will take (caches shrink, resident layers move to host memory or the CPU, never the other
-    /// way), then each buffer is reallocated and copied one at a time so a layer's old and new copy never coexist with
-    /// another's. A failure leaves `cap` unchanged and every buffer valid.
+    /// Replan before growth. The caller must retire on an error after mutation.
     fn grow(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let t0 = std::time::Instant::now();
         let old_cap = self.cap;
@@ -1599,7 +1605,7 @@ impl Qwen4VkExec {
             let freed = self.replan_gain(self.plan_budget(new_cap));
             let free = free_now + freed;
             if free < delta + (96 << 20) {
-                return Err(EngineError::Backend(format!(
+                return Err(EngineError::Admission(format!(
                     "a {new_cap}-token context needs {} MiB more VRAM than is free ({} MiB, with every expert cache given up)",
                     delta >> 20,
                     free >> 20
@@ -2478,6 +2484,10 @@ impl Qwen4VkExec {
     fn verify(&mut self, tokens: &[u32], pos0: usize, logits: bool) -> Result<bool, EngineError> {
         if !(2..=self.ver_cap + 1).contains(&tokens.len()) || self.ensure_ver(self.ver_cap).is_err() {
             return Ok(false);
+        }
+        self.check_ready()?;
+        if tokens.iter().any(|&t| t as usize >= self.cpu.embedding_rows()) {
+            return Err(EngineError::Admission("token outside embedding table".into()));
         }
         let inputs: Vec<Inp> = tokens
             .iter()
@@ -3424,6 +3434,10 @@ impl Qwen4VkExec {
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
     /// state of the last token are produced when `want_logits`.
     fn run(&mut self, tokens: &[u32], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        self.check_ready()?;
+        if tokens.iter().any(|&t| t as usize >= self.cpu.embedding_rows()) {
+            return Err(EngineError::Admission("token outside embedding table".into()));
+        }
         let inputs: Vec<Inp> = tokens
             .iter()
             .enumerate()
@@ -3436,12 +3450,28 @@ impl Qwen4VkExec {
         self.run_inputs(&inputs, pos0, want_logits)
     }
 
-    /// Runs up to `PB` inputs (token embeddings or image embeddings) starting at cache position `pos0` through all
-    /// layers; the logits and final hidden state of the last one are produced when `want_logits`.
-    fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
-        if self.invalid {
-            return Err(EngineError::Backend("invalid execution state; recreate executor".into()));
+    fn reset_healthy_sequence(&mut self) -> Result<(), EngineError> {
+        if let Some(status) = &self.route_status {
+            self.ctx.upload(status, 0, &[0u8; 4]).map_err(be)?;
         }
+        self.pending_mtp_warm.clear();
+        self.cpu.reset_state();
+        self.ctx
+            .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
+            .map_err(be)?;
+        for l in &self.layers {
+            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                for st in [conv_state, ssm_state] {
+                    let z = vec![0u8; st.size() as usize];
+                    self.ctx.upload(st, 0, &z).map_err(be)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn run_inputs(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
+        self.check_ready()?;
         if cfg!(feature = "polaris-fp32") && (!self.rows.is_empty() || self.vbt != 0
             || inputs.is_empty() || inputs.len() > self.pb
             || pos0.checked_add(inputs.len()).is_none_or(|end| end > self.cap)
@@ -3449,10 +3479,27 @@ impl Qwen4VkExec {
         {
             return Err(EngineError::Unsupported("Polaris requires one full target sequence within capacity".into()));
         }
+        let width = self.cpu.dims().0;
+        if inputs.is_empty() || (self.rows.is_empty() && inputs.len() > self.pb) || pos0.checked_add(inputs.len()).and_then(|n| n.checked_add(8)).is_none() {
+            return Err(EngineError::Admission("invalid input range".into()));
+        }
+        for input in inputs {
+            if input.emb.len() != width || input.emb.iter().any(|v| !v.is_finite()) {
+                return Err(EngineError::Admission("invalid input embedding".into()));
+            }
+        }
+        // A rejected grow at this point has not consumed input. Later failures
+        // (including after unlend) cannot claim that guarantee.
+        if self.rows.is_empty() && self.lent == 0 {
+            self.reserve_context(pos0 + inputs.len(), false)?;
+        }
         self.invalid = true;
         let result = self.run_inputs_inner(inputs, pos0, want_logits);
         self.invalid = result.is_err();
-        result
+        if result.is_err() {
+            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
+        }
+        result.map_err(EngineError::partial)
     }
 
     fn run_inputs_inner(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -3894,14 +3941,15 @@ impl Executor for Qwen4VkExec {
         Some(self.cap)
     }
     fn reserve_context(&mut self, tokens: usize, fresh: bool) -> Result<(), EngineError> {
-        let want = self.tier_for(tokens + 8);
-        if want > self.cap {
-            self.grow(want)
-        } else if fresh && self.shrink_on && want < self.cap && !self.slot_mode() {
-            self.shrink(want)
-        } else {
-            Ok(())
+        self.check_ready()?;
+        let want = self.tier_for(tokens.checked_add(8).ok_or_else(|| EngineError::Admission("capacity overflow".into()))?);
+        let result = self.reserve_tier(want, fresh);
+        if let Err(err) = result {
+            if matches!(err, EngineError::Admission(_)) { return Err(err); }
+            self.invalid = true;
+            return Err(err.partial());
         }
+        Ok(())
     }
     fn idle_shrink_target(&self) -> Option<(usize, u64)> {
         // close_slot / abort_pending free their sequence state before the batch drains.
@@ -3913,6 +3961,13 @@ impl Executor for Qwen4VkExec {
         let grace_ms = idle_grace_ms(std::env::var("OCAK_QWEN4_IDLE_SHRINK_MS").ok().as_deref());
         (self.cap > base && grace_ms != 0).then_some((base, grace_ms))
     }
+    fn check_ready(&self) -> Result<(), EngineError> {
+        if self.invalid {
+            return Err(EngineError::Rebuild("discard engine before using cached state".into()));
+        }
+        Ok(())
+    }
+
     fn name(&self) -> String {
         "Vulkan (qwen4exp)".into()
     }
@@ -4075,20 +4130,11 @@ impl Executor for Qwen4VkExec {
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
-        self.pending_mtp_warm.clear();
-        self.cpu.reset_state();
-        self.ctx
-            .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
-            .map_err(be)?;
-        for l in &self.layers {
-            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
-                for st in [conv_state, ssm_state] {
-                    let z = vec![0u8; st.size() as usize];
-                    self.ctx.upload(st, 0, &z).map_err(be)?;
-                }
-            }
-        }
-        Ok(())
+        self.check_ready()?;
+        self.invalid = true;
+        let result = self.reset_healthy_sequence();
+        self.invalid = result.is_err();
+        result.map_err(EngineError::partial)
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {

@@ -1246,7 +1246,7 @@ impl VkExec {
             hidden_buf: mk(cfg.n_embd)?,
             logits_buf: mk(cfg.n_vocab)?,
             hidden_buf2: mk(max_verify() * cfg.n_embd)?,
-            logits_buf2: mk(max_verify() * cfg.n_vocab)?,
+            logits_buf2: mk(max_verify().max(2) * cfg.n_vocab)?,
             multi_logits_buf: None,
             argmax_buf: mk(max_verify())?,
             hdmd_block_size,

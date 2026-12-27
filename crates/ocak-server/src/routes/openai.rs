@@ -1009,8 +1009,8 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
                 Ok(v) => v,
                 Err(e) => {
                     let msg = e.to_string();
-                    if e.is_device_lost() {
-                        st_c.forget_native_after_device_loss(&mut guard, &model_id);
+                    if e.requires_reload() {
+                        st_c.retire_native(&mut guard, &model_id);
                     }
                     return Err(msg);
                 }
