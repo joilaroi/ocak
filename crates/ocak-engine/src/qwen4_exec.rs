@@ -736,7 +736,7 @@ impl Qwen4Exec {
         }
     }
 
-    fn linear_attn(&mut self, il: usize, x: &[f32]) -> Vec<f32> {
+    fn linear_attn(&mut self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
         let (kh, vh, dim) = (self.ssm_k_heads, self.ssm_v_heads, self.ssm_dim);
         let key_dim = kh * dim;
         let value_dim = vh * dim;
@@ -764,7 +764,11 @@ impl Qwen4Exec {
             unreachable!()
         };
         let mut qkv = vec![0f32; conv_ch];
+        check_finite(&qkv_raw, "conv input")?;
+        check_finite(&ba, "recurrent controls")?;
+        check_finite(&z, "recurrent gate")?;
         ops::ssm_conv_silu(&qkv_raw, conv1d, &mut self.st.conv[il], &mut qkv, conv_ch, self.ssm_conv);
+        check_finite(&qkv, "conv output")?;
         let (beta, alpha) = ba.split_at(vh);
         let mut core = vec![0f32; value_dim];
         delta_net_step(
@@ -780,6 +784,8 @@ impl Qwen4Exec {
             dim,
             self.eps,
         );
+        check_finite(&core, "DeltaNet output")?;
+        check_finite(&self.st.ssm[il], "DeltaNet state")?;
         // Gated RMS norm per head with a sigmoid output gate (Qwen3.5 uses silu here).
         let mut normed = vec![0f32; value_dim];
         for h in 0..vh {
@@ -791,8 +797,9 @@ impl Qwen4Exec {
             }
         }
         let mut o = vec![0f32; out.rows()];
+        check_finite(&normed, "DeltaNet projection")?;
         self.mv(out, &normed, &mut o);
-        o
+        Ok(o)
     }
 
     /// Rotary embedding at cache position `pos`: plain split-half rope while the (t, h, w) triple is uniform (all text),
@@ -814,10 +821,10 @@ impl Qwen4Exec {
         }
     }
 
-    fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Vec<f32> {
+    fn full_attn(&mut self, il: usize, x: &[f32], pos: usize) -> Result<Vec<f32>, EngineError> {
         let (nh, nkv, hd) = (self.n_head, self.n_head_kv, self.head_dim);
         // Sparse attention: past ~2050 tokens only the blocks the indexer picks (plus the token's own block) are attended.
-        let sel = self.indexer_select(il, x, pos);
+        let sel = self.indexer_select(il, x, pos)?;
         let Mixer::Full {
             q,
             k,
@@ -832,6 +839,7 @@ impl Qwen4Exec {
         };
         let mut qfull = vec![0f32; q.rows()];
         self.mv(q, x, &mut qfull);
+        check_finite(&qfull, "query and gate")?;
         let mut qh = vec![0f32; nh * hd];
         let mut gate = vec![0f32; nh * hd];
         for h in 0..nh {
@@ -847,11 +855,17 @@ impl Qwen4Exec {
         let triple = self.st.rope_pos[pos];
         self.rope_at(&mut qh, nh, hd, triple);
         self.rope_at(&mut kc, nkv, hd, triple);
+        check_finite(&qh, "query")?;
+        check_finite(&kc, "key")?;
+        check_finite(&vc, "value")?;
         self.st.kv_k[il].truncate(pos * nkv * hd);
         self.st.kv_v[il].truncate(pos * nkv * hd);
         self.st.kv_k[il].extend_from_slice(&kc);
         self.st.kv_v[il].extend_from_slice(&vc);
         let ts: Vec<usize> = sel.unwrap_or_else(|| (0..=pos).collect());
+        if ts.is_empty() || ts.last().is_some_and(|&last| last > pos) || ts.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(EngineError::Backend("invalid causal attention positions".into()));
+        }
         let n_t = ts.len();
         let (ck, cv) = (&self.st.kv_k[il], &self.st.kv_v[il]);
         let scale = 1.0 / (hd as f32).sqrt();
@@ -868,6 +882,7 @@ impl Qwen4Exec {
                 sc[i] = s;
                 mx = mx.max(s);
             }
+            check_finite(&sc, "attention before softmax")?;
             let mut sum = 0f32;
             for s in sc.iter_mut() {
                 *s = (*s - mx).exp();
@@ -884,21 +899,26 @@ impl Qwen4Exec {
         }
         ops::mul_sigmoid_inplace(&mut att, &gate);
         let mut out = vec![0f32; o.rows()];
+        check_finite(&att, "attention projection")?;
         self.mv(o, &att, &mut out);
-        out
+        Ok(out)
     }
 
     /// Updates the indexer caches for the token at `pos` and returns the positions to attend to, or `None` while
     /// every position is kept (at most `top_k / kpool` complete blocks, so contexts up to ~`top_k` tokens).
-    fn indexer_select(&mut self, il: usize, x: &[f32], pos: usize) -> Option<Vec<usize>> {
+    fn indexer_select(&mut self, il: usize, x: &[f32], pos: usize) -> Result<Option<Vec<usize>>, EngineError> {
         let Mixer::Full { idx: Some(w), .. } = &self.layers[il].mixer else {
-            return None;
+            return Ok(None);
         };
         let (kpool, idim, nih) = (self.kpool, self.idx_dim, self.idx_heads);
+        if kpool == 0 || self.idx_top_k < kpool || nih == 0 || idim == 0 {
+            return Err(EngineError::Unsupported("invalid QSA shape".into()));
+        }
         let top_pool = self.idx_top_k / kpool;
         // Raw key of this position; the pooled key of a block is built once its last member arrives.
         let mut k_raw = vec![0f32; idim];
         self.mv(&w.k_proj, x, &mut k_raw);
+        check_finite(&k_raw, "QSA raw key")?;
         self.st.idx_k[il].truncate(pos * idim);
         self.st.idx_k[il].extend_from_slice(&k_raw);
         self.st.idx_p[il].truncate((pos / kpool) * idim);
@@ -916,6 +936,7 @@ impl Qwen4Exec {
             ops::rms_norm(&pooled, &w.k_norm, &mut normed, self.eps);
             let first = self.st.rope_pos[b * kpool];
             self.rope_at(&mut normed, 1, idim, first);
+            check_finite(&normed, "QSA pool")?;
             self.st.idx_p[il].extend_from_slice(&normed);
         }
         let mut q = vec![0f32; nih * idim];
@@ -923,8 +944,9 @@ impl Qwen4Exec {
         ops::rms_norm_heads(&mut q, &w.q_norm, nih, idim, self.eps);
         let own = self.st.rope_pos[pos];
         self.rope_at(&mut q, nih, idim, own);
+        check_finite(&q, "QSA query")?;
         if nv <= top_pool {
-            return None;
+            return Ok(None);
         }
         let wscale = 1.0 / (idim as f32).sqrt();
         let pools = &self.st.idx_p[il];
@@ -934,11 +956,12 @@ impl Qwen4Exec {
                 let mut s = 0f32;
                 for h in 0..nih {
                     let qh = &q[h * idim..(h + 1) * idim];
-                    s += qh.iter().zip(kp).map(|(a, b)| a * b).sum::<f32>().max(0.0) * wscale;
+                    let dot = qh.iter().zip(kp).map(|(a, b)| a * b).sum::<f32>();
+                    s += qsa_score(dot)? * wscale;
                 }
-                (s, b)
+                Ok((qsa_score(s)?, b))
             })
-            .collect();
+            .collect::<Result<_, EngineError>>()?;
         score.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         score.truncate(top_pool);
         let mut blocks: Vec<usize> = score.iter().map(|&(_, b)| b).collect();
@@ -949,9 +972,9 @@ impl Qwen4Exec {
         if n_tail == 0 {
             // The token's own block is complete: it is only visible if the indexer picked it (matches the reference).
             ts.sort_unstable();
-            return Some(ts);
+            return Ok(Some(ts));
         }
-        Some(ts)
+        Ok(Some(ts))
     }
 
     fn ffn(&self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
@@ -1174,6 +1197,9 @@ impl Qwen4Exec {
         if pos > self.st.toks.len() || pos >= self.max_ctx || emb.len() != self.n_embd {
             return Err(EngineError::Context("invalid CPU position or embedding width".into()));
         }
+        if cfg!(feature="polaris-fp32") && std::env::var_os("OCAK_QWEN4_LAYERS").is_some() {
+            return Err(EngineError::Admission("partial CPU execution disabled".into()));
+        }
         check_finite(&emb, "CPU embedding")?;
         self.invalid = true;
         let result = self.step_emb_inner(emb, hist_tok, pos, rope, want_logits);
@@ -1226,8 +1252,8 @@ impl Qwen4Exec {
             let t1 = std::time::Instant::now();
             check_finite(&cur, "mixer input")?;
             let block = match self.layers[il].mixer {
-                Mixer::Linear { .. } => self.linear_attn(il, &cur),
-                Mixer::Full { .. } => self.full_attn(il, &cur, pos),
+                Mixer::Linear { .. } => self.linear_attn(il, &cur)?,
+                Mixer::Full { .. } => self.full_attn(il, &cur, pos)?,
             };
             check_finite(&block, "mixer result")?;
             let t2 = std::time::Instant::now();
@@ -1844,3 +1870,15 @@ fn polaris_asymmetric_layouts() {
 #[cfg(test)]
 #[path = "pe_strides.rs"]
 mod pe_strides;
+
+fn qsa_score(x: f32) -> Result<f32, EngineError> {
+    if !x.is_finite() { return Err(EngineError::Backend("invalid QSA score before ReLU".into())); }
+    Ok(x.max(0.0))
+}
+
+#[test]
+fn pe_qsa() {
+    for x in [f32::NAN,f32::INFINITY,f32::NEG_INFINITY] { assert!(qsa_score(x).is_err()); }
+    assert_eq!(qsa_score(-2.0).unwrap(),0.0);
+    assert_eq!(qsa_score(0.25).unwrap(),0.25);
+}
