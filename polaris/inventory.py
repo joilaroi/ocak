@@ -70,3 +70,27 @@ def inventory(out, binary):
 
 if __name__ == "__main__":
     print(json.dumps(inventory(*map(Path, sys.argv[1:])), indent=2))
+
+
+def workgroup_payload(raw):
+    """Adapted from PE-AUD-02 limites.py. Literal payload only, excludes alignment and driver use."""
+    w=struct.unpack(f'<{len(raw)//4}I',raw)
+    types,constants,variables={},{},[]
+    i=5
+    while i<len(w):
+        n,op=w[i]>>16,w[i]&65535
+        if not n or i+n>len(w): raise ValueError('instruction')
+        a=w[i+1:i+n]
+        if op in (21,22,23,24,28,30,32): types[a[0]]=op,a[1:]
+        elif op==43 and len(a)==3: constants[a[1]]=a[2]
+        elif op==59 and a[2]==4: variables.append(a[0])
+        i+=n
+    def size(t):
+        op,a=types[t]
+        if op in (21,22): return a[0]//8
+        if op in (23,24): return size(a[0])*a[1]
+        if op==28: return size(a[0])*constants[a[1]]
+        if op==32: return size(a[1])
+        return sum(size(x) for x in a)
+    try: return sum(map(size,variables))
+    except (KeyError,RecursionError): return None

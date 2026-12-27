@@ -21,6 +21,11 @@ fn main() {
     } else {
         Compiler::Glslang
     };
+    let tool = match &compiler { Compiler::Glslc(b) => *b, Compiler::Glslang => "glslangValidator" };
+    let version = Command::new(tool).arg("--version").output().expect("compiler version");
+    assert!(version.status.success());
+    fs::write(out_dir.join("pe-compiler.txt"), format!("{tool}\n{}{}", String::from_utf8_lossy(&version.stdout),
+        String::from_utf8_lossy(&version.stderr))).expect("compiler identity");
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
     std::thread::scope(|sc| {
@@ -45,6 +50,7 @@ enum Compiler {
 }
 
 fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
+    let mut optimized = true;
     let status = match c {
         Compiler::Glslc(bin) => {
             let st = Command::new(bin)
@@ -57,6 +63,7 @@ fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
             if st.success() {
                 st
             } else {
+                optimized = false;
                 // Older spirv-opt builds reject newer capabilities (e.g. the VALVE mixed-float dot
                 // in the *_f2 attention variants): fall back to an unoptimized module.
                 println!("cargo:warning=glslc -O failed on {name}; retrying without optimization");
@@ -80,6 +87,13 @@ fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
     };
     assert!(status.success(), "shader compilation failed on {src} ({name})");
     let _ = fs::metadata(dst).expect("spv missing");
+    let args = match c {
+        Compiler::Glslc(bin) => format!("{bin}\t--target-env=vulkan1.3{}\t{}\t{src}\t-o\t{}",
+            if optimized { "\t-O" } else { "" }, defs.join("\t"), dst.display()),
+        Compiler::Glslang => format!("glslangValidator\t-V\t--target-env\tvulkan1.3\t{}\t-o\t{}\t{src}",
+            defs.join("\t"), dst.display()),
+    };
+    fs::write(dst.with_extension("cmd"), args).expect("shader argv");
 }
 
 // Shared by the real compiler invocation and the standalone build contract.
