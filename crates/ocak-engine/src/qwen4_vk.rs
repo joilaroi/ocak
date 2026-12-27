@@ -426,7 +426,7 @@ struct RowScratch {
 
 pub struct Qwen4VkExec {
     admission: Option<crate::placement_cost::Admission>,
-    route_status: Option<Buffer>,
+    route_status: Buffer,
     invalid: bool,
     cpu: Qwen4Exec,
     ctx: Arc<VkContext>,
@@ -1307,7 +1307,7 @@ impl Qwen4VkExec {
         };
         let mut ex = Self {
             admission,
-            route_status: if cfg!(feature = "polaris-fp32") { Some(zeros(&ctx, 4)?) } else { None },
+            route_status: zeros(&ctx, 8)?,
             invalid: false,
             cpu,
             ctx,
@@ -2221,7 +2221,7 @@ impl Qwen4VkExec {
 
     /// Records one MTP block pass for the pair (residual `b.res`, embedding `emb`) at drafter slot `pos`; the block's
     /// output residual is left in `b.res` (the next chained draft's `h`).
-    fn rec_mtp_block(&self, rec: &mut ocak_vk::Recorder<'_>, m: &GMtp, emb: (&Buffer, u64), pos: usize) {
+    fn rec_mtp_block(&self, rec: &mut ocak_vk::Recorder<'_>, m: &GMtp, emb: (&Buffer, u64), pos: usize) -> Result<(), EngineError> {
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let (eps, _) = self.cpu.eps_base();
         let b = &self.b;
@@ -2259,9 +2259,10 @@ impl Qwen4VkExec {
         rec.barrier();
         self.rec_hc_mix(rec, &l.hc_ffn, &b.inj_f, 1);
         self.rec_ffn_in(rec, l, 1);
-        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None, false);
+        self.rec_routed(rec, l.exp.as_ref().unwrap(), 1, 40, Some(l), None, false)?;
         rec.hc_combine_add_batch(&b.res, &b.sh_out, &b.moe_up, &b.inj_f, nn, st, 1);
         rec.barrier();
+        Ok(())
     }
 
     /// Records only the KV and indexer cache writes of the MTP block for `bt` pairs (`h_in`, `e_in`) starting at
@@ -2408,7 +2409,9 @@ impl Qwen4VkExec {
             rec.update(&self.b.res, 0, bytemuck::cast_slice(h));
         }
         rec.barrier();
-        self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos);
+        rec.update(&self.route_status, 0, &[0u8; 8]);
+        rec.barrier();
+        self.rec_mtp_block(&mut rec, m, (&m.emb, 0), pos)?;
         self.rec_hc_mix(&mut rec, &m.head, &self.b.inj_a, 1);
         let o = &self.output;
         rec.qmv(o.ty, &o.buf, 0, &self.b.mixed, 0, &self.b.logits, 0, o.k, o.m);
@@ -2416,8 +2419,10 @@ impl Qwen4VkExec {
         rec.argmax(&self.b.logits, 0, &m.amax, self.n_vocab as u32);
         rec.barrier();
         let mut out = [0u32; 1];
-        rec.finish_and_read(&mut [(&m.amax, 0, bytemuck::cast_slice_mut(&mut out))])
-            .map_err(be)?;
+        let mut status = [u32::MAX; 2];
+        rec.finish_and_read(&mut [(&m.amax, 0, bytemuck::cast_slice_mut(&mut out)),
+            (&self.route_status, 0, bytemuck::cast_slice_mut(&mut status))]).map_err(be)?;
+        check_receipt(status, 1).map_err(EngineError::partial)?;
         Ok(out[0])
     }
 
@@ -2663,6 +2668,7 @@ impl Qwen4VkExec {
         rec.barrier();
         Self::mm(rec, out, 0, out.m, &b.dn_norm, &b.block, bt);
         rec.barrier();
+        Ok(())
     }
 
     /// Records only the KV and indexer key writes of a full-attention layer (used for MTP prompt warmup and
@@ -3241,18 +3247,14 @@ impl Qwen4VkExec {
     /// Whether a prompt chunk of `bt` tokens copies this layer's experts to VRAM before its matmuls.
     fn copies_experts(&self, e: &GExp, bt: u32) -> bool {
         let types = [e.gate.ty, e.up.ty, e.down.ty];
-        e.in_gtt && Self::grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
+        e.in_gtt && self.grouped_for(e, bt) && crate::expert_cache::copy_experts_first(&self.ctx, bt, 160, &types)
     }
 
     /// Whether `rec_routed` runs `bt` tokens through the expert-grouped matmuls (host-resident layers then read a
     /// VRAM staging copy of all their experts).
-    fn grouped_for(e: &GExp, bt: u32) -> bool {
+    fn grouped_for(&self, e: &GExp, bt: u32) -> bool {
         bt >= if e.in_gtt { 32 } else { 8 }
-            && ocak_vk::has_tiled_qmm(e.gate.ty)
-            && ocak_vk::has_tiled_qmm(e.up.ty)
-            && ocak_vk::has_tiled_qmm(e.down.ty)
-            && e.gate.k.is_multiple_of(32)
-            && e.down.k.is_multiple_of(32)
+            && self.ctx.grouped_ready([(e.gate.ty, e.gate.k), (e.up.ty, e.up.k), (e.down.ty, e.down.k)])
     }
 
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
@@ -3268,28 +3270,35 @@ impl Qwen4VkExec {
         sh: Option<&GLayer>,
         pre: Option<&[Buffer; 3]>,
         multi: bool,
-    ) {
+    ) -> Result<(), EngineError> {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
         let (n, _, _, _, _, _) = self.cpu.dims();
         let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
         let n_ffe = e.gate.m;
+        let grouped = !multi && self.grouped_for(e, bt);
+        let entries = bt.checked_mul(n_used).ok_or_else(|| EngineError::Admission("route overflow".into()))?;
+        if bt == 0 || n_used == 0 || n_used > n_exp || n_exp > 256 ||
+            u64::from(bt) * u64::from(n_exp) * 4 > b.router.size() ||
+            u64::from(entries) * 4 > b.top_ids.size().min(b.top_w.size()) ||
+            (grouped && u64::from(n_exp) * (u64::from(bt)+1) * 4 > b.moe_list.size()) ||
+            (!grouped && [e.gate.ty, e.up.ty, e.down.ty].iter().any(|&ty| !self.ctx.id_ready(ty))) {
+            return Err(EngineError::Unsupported("incomplete MoE pipeline set or route capacity".into()));
+        }
         if let Some(l) = sh {
             rec.swiglu(&b.sh_g, 0, &b.sh_u, 0, &b.sh_mid, 0, bt * l.gate_sh.m);
         }
-        if let Some(status) = &self.route_status {
-            rec.polaris_route(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, status, bt);
-        } else {
-            rec.moe_topk_softmax_batch(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, 1.0, None, bt);
-        }
+        rec.polaris_route(&b.router, &b.top_ids, &b.top_w, n_exp, n_used, &self.route_status, bt);
         rec.barrier();
         if let (Some((buf, _)), 1) = (&self.trace, bt) {
-            rec.copy_buf_region(&b.top_ids, 0, buf, (il * 32) as u64, 32);
+            let off = (il as u64).checked_mul(32).ok_or_else(|| EngineError::Backend("trace offset".into()))?;
+            if n_used == 8 && off.checked_add(32).is_some_and(|end| end <= buf.size()) {
+                rec.copy_buf_region(&b.top_ids, 0, buf, off, 32);
+            }
         }
         // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
         // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
-        let grouped = !multi && Self::grouped_for(e, bt);
         if grouped {
             let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
             let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
@@ -3308,12 +3317,12 @@ impl Qwen4VkExec {
             if let (Some(st), true, None) = (stage, e.in_gtt, pre) {
                 rec.copy_buf_bytes(&e.down.buf, &st[2], e.d_slice * n_exp as u64);
             }
-            rec.qmm_grouped(
+            if !rec.qmm_grouped(
                 e.gate.ty, wg, 0, e.g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, e.gate.k, e.gate.m, n_exp, list, bt,
-            );
-            rec.qmm_grouped(
+            ) { return Err(EngineError::Backend("grouped recording failed".into())); }
+            if !rec.qmm_grouped(
                 e.up.ty, wu, 0, e.u_slice, &b.mixed, 0, ne, n_used, bt, &b.e_up, 0, e.up.k, e.up.m, n_exp, list, bt,
-            );
+            ) { return Err(EngineError::Backend("grouped recording failed".into())); }
             rec.barrier();
             if rec
                 .quantize_swiglu_q8(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, n_ffe, bt * n_used, e.down.ty, false)
@@ -3322,7 +3331,7 @@ impl Qwen4VkExec {
                 rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
                 rec.barrier();
             }
-            rec.qmm_grouped(
+            if !rec.qmm_grouped(
                 e.down.ty,
                 wd,
                 0,
@@ -3339,7 +3348,7 @@ impl Qwen4VkExec {
                 n_exp,
                 list,
                 bt,
-            );
+            ) { return Err(EngineError::Backend("grouped recording failed".into())); }
         } else {
             // Host-resident layers with a cache serve short batches from VRAM slots (up to 32 routed ids, or up to
             // `MAX_IDS_LIMIT` for the batched multi-slot decode where one pass covers several rows).
@@ -3453,6 +3462,7 @@ impl Qwen4VkExec {
         rec.barrier();
         rec.add_scaled_id_tokens(&b.moe_up, 0, &b.e_tmp, 0, &b.top_w, ne, 0, n_used, true, bt);
         rec.barrier();
+        Ok(())
     }
 
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
@@ -3475,9 +3485,7 @@ impl Qwen4VkExec {
     }
 
     fn reset_healthy_sequence(&mut self) -> Result<(), EngineError> {
-        if let Some(status) = &self.route_status {
-            self.ctx.upload(status, 0, &[0u8; 4]).map_err(be)?;
-        }
+        self.ctx.upload(&self.route_status, 0, &[0u8; 8]).map_err(be)?;
         self.pending_mtp_warm.clear();
         self.cpu.reset_state();
         self.ctx
@@ -3527,7 +3535,8 @@ impl Qwen4VkExec {
     }
 
     fn run_inputs_inner(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
-        let mut status_bits = [0u32; 1];
+        let mut status_bits = [u32::MAX; 2];
+        let mut expected = 0u32;
         // Positions up to a few drafted tokens past the chunk may be written (verify, MTP slots). Multi-slot rows
         // live in their own sequences' caches (`forward_multi_slot` sizes those).
         let multi = !self.rows.is_empty();
@@ -3613,6 +3622,8 @@ impl Qwen4VkExec {
         let mut router = vec![0f32; tokens.len() * n_exp];
         laps[1] = t_start.elapsed().as_secs_f64(); // uploads done
         let mut rec = ctx.try_begin().map_err(be)?;
+        rec.update(&self.route_status, 0, &[0u8; 8]);
+        rec.barrier();
         rec.set_defer_barriers(defer_barriers());
         if multi {
             for (row, t) in self.rows.iter().zip(triples.chunks_exact(3)) {
@@ -3755,7 +3766,8 @@ impl Qwen4VkExec {
                     } else {
                         None
                     };
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi);
+                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi)?;
+                    expected = expected.checked_add(bt).ok_or_else(|| EngineError::Backend("route count overflow".into()))?;
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
                             cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
@@ -3793,7 +3805,10 @@ impl Qwen4VkExec {
             rec.barrier();
             let mut lg = std::mem::take(&mut self.row_logits);
             lg.resize(bt as usize * nv, 0.0);
-            rec.finish_and_read(&mut [(lb, 0, bytemuck::cast_slice_mut(&mut lg))]).map_err(be)?;
+            rec.finish_and_read(&mut [(lb, 0, bytemuck::cast_slice_mut(&mut lg)),
+                (&self.route_status, 0, bytemuck::cast_slice_mut(&mut status_bits))]).map_err(be)?;
+            check_receipt(status_bits, expected)?;
+            crate::qwen4_exec::check_finite(&lg, "slot logits")?;
             self.row_logits = lg;
             return Ok(());
         }
@@ -3819,7 +3834,11 @@ impl Qwen4VkExec {
             if self.vlogits_out {
                 reads.push((&v.vlogits, 0, bytemuck::cast_slice_mut(&mut lg)));
             }
+            reads.push((&self.route_status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
             rec.finish_and_read(&mut reads).map_err(be)?;
+            check_receipt(status_bits, expected)?;
+            crate::qwen4_exec::check_finite(&lg, "verify logits")?;
+            crate::qwen4_exec::check_finite(&rows, "verify residual")?;
             self.vout = (lg, am, rows);
             return Ok(());
         }
@@ -3860,11 +3879,9 @@ impl Qwen4VkExec {
             if let Some((_, rows)) = &mut collected_rows {
                 reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
-            if let Some(status) = &self.route_status {
-                reads.push((status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
-            }
+            reads.push((&self.route_status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
             rec.finish_and_read(&mut reads).map_err(be)?;
-            check_route_status(status_bits[0])?;
+            check_receipt(status_bits, expected)?;
             crate::qwen4_exec::check_finite(&self.logits[..self.n_vocab], "GPU head")?;
             crate::qwen4_exec::check_finite(&self.hidden, "GPU hidden")?;
             if let Some((_, rows)) = collected_rows.take() {
@@ -3932,15 +3949,13 @@ impl Qwen4VkExec {
             if let Some((_, rows)) = &mut collected_rows {
                 reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
-            if let Some(status) = &self.route_status {
-                reads.push((status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
-            }
+            reads.push((&self.route_status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
             if reads.is_empty() {
                 rec.finish_and_wait().map_err(be)?;
             } else {
                 rec.finish_and_read(&mut reads).map_err(be)?;
             }
-            check_route_status(status_bits[0])?;
+            check_receipt(status_bits, expected)?;
             if let Some((_, rows)) = collected_rows.take() {
                 self.collected = rows;
             }
@@ -4293,7 +4308,14 @@ impl Executor for Qwen4VkExec {
     }
 
     fn mtp_draft(&mut self, h: Option<&[f32]>, token: u32, pos: usize) -> Result<u32, EngineError> {
-        self.mtp_draft_step(h, token, pos)
+        self.check_ready()?;
+        self.invalid = true;
+        let result = self.mtp_draft_step(h, token, pos);
+        self.invalid = result.is_err();
+        if result.is_err() {
+            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
+        }
+        result.map_err(EngineError::partial)
     }
 
     fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
@@ -4815,4 +4837,21 @@ fn polaris_sticky_fault() {
     for bits in [1, 2, 4, 7, u32::MAX] {
         assert!(check_route_status(bits).is_err());
     }
+}
+
+fn check_receipt(status: [u32;2], expected: u32) -> Result<(), EngineError> {
+    check_route_status(status[0])?;
+    if status[1] != expected {
+        return Err(EngineError::Backend(format!("GPU routes completed {} of {expected}", status[1])));
+    }
+    Ok(())
+}
+
+#[test]
+fn pe_route_receipt() {
+    assert!(check_receipt([0,5],5).is_ok());
+    assert!(check_receipt([0,0],0).is_ok());
+    assert!(check_receipt([0,0],5).is_err(), "omitted dispatch");
+    assert!(check_receipt([u32::MAX;2],5).is_err(), "missing read");
+    assert!(check_receipt([1,5],5).is_err(), "ignored fault");
 }

@@ -34,9 +34,9 @@ assert "rb_gu" not in qc
 for name, count in (("generate", 2), ("slots", 1)):
     assert (engine / f"engine/{name}.rs").read_text().count("repeat_penalty == 1.0") >= count
 qv = (engine / "qwen4_vk.rs").read_text()
-assert "as u64 / 16 + 1" not in qv and qv.count("check_route_status(status_bits[0])?") == 2
+assert "as u64 / 16 + 1" not in qv and qv.count("check_receipt(status_bits, expected)?") == 4
 assert "slots.min(128) >= self.min_slots" in qv
-print("mixed strides, sampler, pages, cache floor and both readback paths (source)")
+print("mixed strides, sampler, pages, cache floor and four readback paths (source)")
 
 def preprocess(shader, *defs):
     text = (vk / "shaders" / (shader + ".comp")).read_text()

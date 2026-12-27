@@ -18,11 +18,11 @@ impl<'a> Recorder<'a> {
         self.moe_topk_batch(logits, bias, ids, weights, n_exp, n_used, has_bias, norm_w, scale, 1);
     }
 
-    /// Binding 3 carries the session fault bits instead of per-expert scales.
+    /// Binding 3 carries fault bits and a completed-row counter instead of per-expert scales.
     #[allow(clippy::too_many_arguments)]
     pub fn polaris_route(&mut self, logits: &Buffer, ids: &Buffer, weights: &Buffer,
                          n_exp: u32, n_used: u32, status: &Buffer, batch: u32) {
-        assert!(n_used > 0 && n_used <= n_exp && n_exp <= 256 && status.size >= 4);
+        assert!(n_used > 0 && n_used <= n_exp && n_exp <= 256 && status.size >= 8);
         let pc = [n_exp, n_used, 1.0f32.to_bits(), 2];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_topk_softmax,
@@ -581,5 +581,32 @@ impl<'a> Recorder<'a> {
             batch,
             1,
         );
+    }
+}
+
+impl VkContext {
+    /// Plan the entire triplet before any producer writes to its output.
+    pub fn grouped_ready(&self, shapes: [(WType, u32); 3]) -> bool {
+        group_available(shapes, self.pipelines.qmmg.len())
+    }
+
+    pub fn id_ready(&self, ty: WType) -> bool {
+        qmmt_index(ty) < self.pipelines.qmvi.len()
+    }
+}
+
+fn group_available(shapes: [(WType, u32); 3], count: usize) -> bool {
+    shapes.into_iter().all(|(ty,k)| k != 0 && k.is_multiple_of(32) && qmmt_index(ty) < count)
+}
+
+#[test]
+fn pe_group() {
+    let a = [(WType::Q4K,256), (WType::Q8_0,64), (WType::F32,32)];
+    assert!(group_available(a,9));
+    assert!(!group_available(a,8));
+    for i in 0..3 {
+        let mut b = a;
+        b[i].1 = 31;
+        assert!(!group_available(b,25));
     }
 }

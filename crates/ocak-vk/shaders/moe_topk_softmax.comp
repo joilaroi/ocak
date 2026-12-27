@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -23,6 +24,8 @@ shared float wv[2][16];
 shared uint wi[2][16];
 shared uint sel_id[256];
 shared float sel_p[256];
+#include "pe_route.glsl"
+shared uint row_error;
 void main() {
     uint b = gl_WorkGroupID.y;
     uint e = gl_LocalInvocationID.x;
@@ -32,11 +35,7 @@ void main() {
     float v = -3.402823466e38;
     if (alive) {
         float lv = logits[lg_off + e];
-        // Mode 2 owns a sticky status word, never an expert scale array.
-        if (pc.use_escale == 2u && (isnan(lv) || isinf(lv))) {
-            atomicOr(aux[0], 1u);
-            lv = 0.0; // keep all lanes participating and indices bounded until abort
-        }
+        if (pc.use_escale == 2u) lv = pe_logit(lv);
         v = isnan(lv) ? -3.402823466e38 : lv;
     }
     uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
@@ -67,7 +66,7 @@ void main() {
         mi = min(mi, pc.n_exp - 1u);
         if (e == 0u) {
             if (k == 0u) max0 = mv;
-            ids[out_off + k] = mi;
+            if (pc.use_escale != 2u) ids[out_off + k] = mi;
             sel_id[k] = mi;
             sel_p[k] = (k == 0u) ? 1.0 : exp(mv - max0);
         }
@@ -75,18 +74,32 @@ void main() {
             alive = false;
         }
     }
+    if (e == 0u && pc.use_escale == 2u) {
+        row_error = 0u;
+        atomicAdd(aux[1], 1u);
+    }
     barrier();
+    float weight = 0.0;
     if (e < pc.n_used) {
         float wsum = 0.0;
         for (uint k = 0u; k < pc.n_used; k++) wsum += sel_p[k];
         uint id = sel_id[e];
         float es = (pc.use_escale == 1u && id < pc.n_exp) ? uintBitsToFloat(aux[id]) : 1.0;
-        float weight = sel_p[e] * (pc.scale / (wsum + 1e-20)) * es;
+        weight = sel_p[e] * (pc.scale / (wsum + 1e-20)) * es;
         if (pc.use_escale == 2u) {
-            if (id >= pc.n_exp || isnan(weight) || isinf(weight) || weight < 0.0) atomicOr(aux[0], 2u);
-            for (uint j = 0u; j < e; j++) {
-                if (sel_id[j] == id) atomicOr(aux[0], 4u);
-            }
+            bool duplicate = false;
+            for (uint j = 0u; j < e; j++) duplicate = duplicate || sel_id[j] == id;
+            uint bits = pe_fault(id, pc.n_exp, weight, duplicate);
+            if (bits != 0u) atomicOr(row_error, bits);
+        }
+    }
+    barrier();
+    if (e < pc.n_used) {
+        if (pc.use_escale == 2u) {
+            if (e == 0u && row_error != 0u) atomicOr(aux[0], row_error);
+            // Never feed duplicate/out-of-range addresses to the cache or grouped list.
+            ids[out_off + e] = row_error == 0u ? sel_id[e] : e;
+            if (row_error != 0u) weight = 0.0;
         }
         weights[out_off + e] = weight;
     }
