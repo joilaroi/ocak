@@ -962,16 +962,7 @@ impl Qwen4Exec {
 
     fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
-        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut probs: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
-        let sum: f32 = probs.iter().sum();
-        for p in &mut probs {
-            *p /= sum;
-        }
-        let mut idx: Vec<usize> = (0..self.n_expert).collect();
-        idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-        idx.truncate(self.n_used);
-        let wsum: f32 = idx.iter().map(|&e| probs[e]).sum();
+        let route = crate::router::top_softmax(logits, self.n_used, cfg!(feature = "polaris-fp32")).map_err(unsupported)?;
         let n = self.n_embd;
         let mut out = vec![0f32; n];
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
@@ -992,9 +983,9 @@ impl Qwen4Exec {
         } else {
             None
         };
-        let parts: Vec<Vec<f32>> = idx
+        let parts: Vec<Vec<f32>> = route
             .par_iter()
-            .map(|&e| {
+            .map(|&(e, w)| {
                 let mut gate = vec![0f32; rows_gu];
                 let mut up = vec![0f32; rows_gu];
                 let gw = &gate_all[e * rows_gu * rb_g..(e + 1) * rows_gu * rb_g];
@@ -1020,7 +1011,6 @@ impl Qwen4Exec {
                     k_d,
                     rows_d,
                 );
-                let w = probs[e] / wsum;
                 for v in &mut down {
                     *v *= w;
                 }
@@ -1042,22 +1032,15 @@ impl Qwen4Exec {
     fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
         let (ne, nu, e) = (self.n_expert, self.n_used, self.n_embd);
-        let mut wts = vec![0f32; n * nu];
+        let slots = n.checked_mul(nu).ok_or_else(|| unsupported("router slot count overflow"))?;
+        let elements = slots.checked_mul(e).ok_or_else(|| unsupported("router output size overflow"))?;
+        let mut wts = vec![0f32; slots];
         let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
         for t in 0..n {
             let lg = &logits[t * ne..(t + 1) * ne];
-            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut probs: Vec<f32> = lg.iter().map(|l| (l - mx).exp()).collect();
-            let sum: f32 = probs.iter().sum();
-            for p in &mut probs {
-                *p /= sum;
-            }
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-            idx.truncate(nu);
-            let wsum: f32 = idx.iter().map(|&x| probs[x]).sum();
-            for (slot, &ex) in idx.iter().enumerate() {
-                wts[t * nu + slot] = probs[ex] / wsum;
+            let route = crate::router::top_softmax(lg, nu, cfg!(feature = "polaris-fp32")).map_err(unsupported)?;
+            for (slot, (ex, weight)) in route.into_iter().enumerate() {
+                wts[t * nu + slot] = weight;
                 lists[ex].push((t, slot));
             }
         }
@@ -1122,7 +1105,7 @@ impl Qwen4Exec {
                 Ok((ex, d))
             })
             .collect::<Result<Vec<_>, EngineError>>()?;
-        let mut slot_out = vec![0f32; n * nu * e];
+        let mut slot_out = vec![0f32; elements];
         for (ex, d) in &done {
             for (i, &(t, slot)) in lists[*ex].iter().enumerate() {
                 let w = wts[t * nu + slot];
@@ -1315,7 +1298,7 @@ pub struct Qwen4Mem {
     pub dense: u64,
     /// All routed-expert tensors.
     pub experts: u64,
-    /// One layer's routed-expert tensors (also the size of the VRAM staging copies used for prefill).
+    /// Staging bytes per set. Polaris budgets independent maxima over all target layers.
     pub expert_layer: u64,
     /// Activation scratch of the batched kernels.
     pub scratch: u64,
@@ -1359,10 +1342,19 @@ pub(crate) fn main_layers(g: &GgufFile) -> Option<usize> {
 
 impl Qwen4Mem {
     pub fn from_gguf(g: &GgufFile, prefill_batch: usize) -> Option<Self> {
+        Self::estimate(g, prefill_batch, false)
+    }
+
+    pub(crate) fn for_vulkan(g: &GgufFile, prefill_batch: usize) -> Option<Self> {
+        Self::estimate(g, prefill_batch, cfg!(feature = "polaris-fp32"))
+    }
+
+    fn estimate(g: &GgufFile, prefill_batch: usize, independent_staging: bool) -> Option<Self> {
         let n_layer = main_layers(g)?;
         let interval = g.arch_u64("full_attention_interval").unwrap_or(4).max(1) as usize;
         let n_full = (0..n_layer).filter(|i| (i + 1).is_multiple_of(interval)).count() as u64;
         let (mut dense, mut experts, mut expert_layer) = (0u64, 0u64, 0u64);
+        let mut peaks = [0u64; 3];
         let mtp_pfx = if has_embedded_mtp(g) {
             format!("blk.{n_layer}.")
         } else {
@@ -1374,13 +1366,24 @@ impl Qwen4Mem {
                 // The MTP block a combined file carries after the main layers is sized by `mtp_memory`, not here.
                 n if n.starts_with(&mtp_pfx) => {}
                 n if n.ends_with("_exps.weight") => {
-                    experts += t.n_bytes;
-                    if n.starts_with("blk.0.") {
-                        expert_layer += t.n_bytes;
+                    experts = experts.checked_add(t.n_bytes)?;
+                    if independent_staging {
+                        let i = match n.rsplit_once('.')?.0.rsplit('.').next()? {
+                            "ffn_gate_exps" => 0,
+                            "ffn_up_exps" => 1,
+                            "ffn_down_exps" => 2,
+                            _ => return None,
+                        };
+                        peaks[i] = peaks[i].max(t.n_bytes);
+                    } else if n.starts_with("blk.0.") {
+                        expert_layer = expert_layer.checked_add(t.n_bytes)?;
                     }
                 }
-                _ => dense += t.n_bytes,
+                _ => dense = dense.checked_add(t.n_bytes)?,
             }
+        }
+        if independent_staging {
+            expert_layer = crate::placement_cost::stage_bytes(peaks)?;
         }
         let n_kv = g.arch_u64("attention.head_count_kv")? as usize;
         let hd = g.arch_u64("attention.key_length")? as usize;

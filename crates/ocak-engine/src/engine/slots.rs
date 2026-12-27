@@ -52,7 +52,7 @@ pub(super) fn invalidate_interleaved(slots: &mut [ActiveSlot], rows: &[usize], p
 }
 
 pub(crate) fn slot_mtp_enabled() -> bool {
-    !cfg!(feature = "polaris-fp32") && std::env::var_os("OCAK_DISABLE_MTP").is_none() && std::env::var("OCAK_SLOTS_MTP").map_or(true, |v| v != "0")
+    SLOTS_ENABLED && std::env::var_os("OCAK_DISABLE_MTP").is_none() && std::env::var("OCAK_SLOTS_MTP").map_or(true, |v| v != "0")
 }
 
 pub struct ActiveSlot {
@@ -164,9 +164,6 @@ impl NativeEngine {
     /// Everything `open_slot` does before the prompt is evaluated: tokenizing, trimming, prefix-cache match and
     /// page allocation. On error nothing stays allocated.
     fn prepare_slot(&mut self, req: &GenRequest) -> Result<PreparedSlot, EngineError> {
-        if cfg!(feature = "polaris-fp32") {
-            return Err(EngineError::Unsupported("Polaris FP32 supports solo generation only".into()));
-        }
         let _ = self.exec.set_rope_delta(0);
         if !req.images.is_empty() && self.cfg.is_hybrid {
             return Err(EngineError::Unsupported("image requests on hybrid models".into()));
@@ -299,6 +296,7 @@ impl NativeEngine {
     }
 
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
+        require_slots()?;
         let want_mtp = self.slot_mtp_ok(&req);
         let mut prep = self.prepare_slot(&req)?;
         let (rec_slot, swa_lease, cache_n, prompt_len) = (prep.rec_slot, prep.swa_lease, prep.cache_n, prep.prompt_len);
@@ -386,7 +384,7 @@ impl NativeEngine {
     /// Whether `req` has to run on the single-request path (`generate`): image requests on hybrid models, whose slot
     /// path is text-only.
     pub fn needs_solo(&self, req: &GenRequest) -> bool {
-        self.cfg.is_hybrid && !req.images.is_empty()
+        !SLOTS_ENABLED || (self.cfg.is_hybrid && !req.images.is_empty())
     }
 
     pub fn can_chunk_prefill(&self, req: &GenRequest) -> bool {
@@ -407,6 +405,7 @@ impl NativeEngine {
     /// Starts a slot whose prompt is evaluated in chunks by `advance_prefill`. Only valid when
     /// `can_chunk_prefill` is true.
     pub fn begin_slot_chunked(&mut self, req: GenRequest) -> Result<PendingSlot, EngineError> {
+        require_slots()?;
         debug_assert!(self.can_chunk_prefill(&req));
         let _ = self.exec.set_rope_delta(0);
         let prep = self.prepare_slot(&req)?;
@@ -430,6 +429,7 @@ impl NativeEngine {
     /// slot can be finished with `finish_slot`; this must happen before the executor runs anything else, as
     /// the last chunk's logits are still in it.
     pub fn advance_prefill(&mut self, p: &mut PendingSlot, max_tokens: usize) -> Result<bool, EngineError> {
+        require_slots()?;
         let prompt_len = p.prep.prompt_len;
         if p.next >= prompt_len {
             return Ok(true);
@@ -489,6 +489,7 @@ impl NativeEngine {
 
     /// Completes a pending slot whose prompt has been fully evaluated.
     pub fn finish_slot(&mut self, mut p: PendingSlot) -> Result<ActiveSlot, EngineError> {
+        require_slots()?;
         debug_assert!(p.next >= p.prep.prompt_len);
         self.hybrid_pending = false;
         p.prep.mtp_rows = std::mem::take(&mut p.mtp_tail);
@@ -624,6 +625,7 @@ impl NativeEngine {
     where
         F: FnMut(usize, u32, &str) -> bool,
     {
+        require_slots()?;
         let n_slots = slots.iter().filter(|s| !s.done).count();
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
         for (i, s) in slots.iter_mut().enumerate() {

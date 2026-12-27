@@ -35,6 +35,22 @@ mod memory;
 mod prefix;
 mod slots;
 
+// This profile owns a single sequence, even for an otherwise batchable backend.
+const SLOTS_ENABLED: bool = !cfg!(feature = "polaris-fp32");
+
+fn require_slots() -> Result<(), EngineError> {
+    if SLOTS_ENABLED {
+        Ok(())
+    } else {
+        Err(EngineError::Unsupported("Polaris FP32 supports solo generation only".into()))
+    }
+}
+
+#[test]
+fn profile_admission() {
+    assert_eq!(require_slots().is_ok(), !cfg!(feature = "polaris-fp32"));
+}
+
 use drafts::{draft_tokens_per_step, load_draft_model, load_foreign_mtp};
 use generate::{token_logprob, SoloState, LOOKUP_MAX_DRAFTS, LOOKUP_MAX_DRAFTS_ADAPTIVE, MAX_VERIFY_SPAN, SHORT_DFLASH_DRAFTS};
 use images::ImageSpan;
@@ -371,6 +387,10 @@ impl NativeEngine {
             DraftChoice::Off => false,
             DraftChoice::Model { .. } => true,
         };
+        let target_only = cfg!(feature = "polaris-fp32");
+        if target_only && wants_draft {
+            return Err(EngineError::Unsupported("Polaris FP32 cannot load a draft model".into()));
+        }
         if wants_draft && cfg.is_hybrid {
             eprintln!("ocak: draft model ignored: draft models are not supported on hybrid (recurrent) models yet");
         }
@@ -379,7 +399,7 @@ impl NativeEngine {
         } else {
             None
         };
-        let prompt_lookup_on = std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
+        let prompt_lookup_on = !target_only && std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
         let draft_cap = if draft.is_some() {
             match &draft_choice {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
@@ -392,7 +412,7 @@ impl NativeEngine {
         };
         // The executor sizes its verify buffers at construction: give it room for the drafts.
         #[cfg(feature = "vulkan")]
-        let has_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
+        let has_dflash = !target_only && draft.is_none() && crate::drafter::supported(&cfg, opts.backend) && crate::dflash::has_dflash_for(&model_path);
         #[cfg(not(feature = "vulkan"))]
         let has_dflash = false;
         #[cfg(feature = "vulkan")]
@@ -403,7 +423,9 @@ impl NativeEngine {
         #[cfg(not(feature = "vulkan"))]
         let self_drafts = 0usize;
         let mut draft_cap = draft_cap;
-        crate::exec::set_max_verify(if draft.is_some() {
+        crate::exec::set_max_verify(if target_only {
+            0
+        } else if draft.is_some() {
             draft_cap + 1
         } else if has_dflash {
             if cfg.is_hybrid {
@@ -588,7 +610,7 @@ impl NativeEngine {
             (p, leases)
         });
         let mtp_off = std::env::var_os("OCAK_DISABLE_MTP").is_some();
-        let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        let mut mtp = if !target_only && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             match crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx) {
                 // A mixture-of-experts head runs on Vulkan only, and a DFlash drafter drafts more tokens.
                 Ok(m) => m.filter(|m| !m.is_moe() || (matches!(opts.backend, BackendKind::Vulkan) && !has_dflash && !mtp_off)),
@@ -602,7 +624,7 @@ impl NativeEngine {
         };
         // Experimental: borrow the NextN MTP head from another GGUF of the same base model when
         // this file has none (e.g. a quant whose converter dropped blk.{n_layer}).
-        if mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        if !target_only && mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             if let Ok(path) = std::env::var("OCAK_MTP_FROM") {
                 match load_foreign_mtp(&path, &cfg, max_ctx) {
                     Ok(m) => {
@@ -673,7 +695,7 @@ impl NativeEngine {
                 mtp = None;
             }
         }
-        if mtp.is_none() {
+        if !target_only && mtp.is_none() {
             #[cfg(feature = "hip")]
             let room = {
                 // amdgpu evicts to GTT instead of failing an allocation, so check free VRAM first.
@@ -684,7 +706,7 @@ impl NativeEngine {
             let room = true;
             verify_cap = if room { exec.reserve_verify_state(draft_cap) } else { 0 };
         }
-        let mut native_mtp = mtp.is_none() && exec.native_mtp();
+        let mut native_mtp = !target_only && mtp.is_none() && exec.native_mtp();
         if native_mtp {
             let want = std::env::var("OCAK_MTP_DRAFTS")
                 .ok()
@@ -743,7 +765,7 @@ impl NativeEngine {
             park_clock: 0,
             verify_stop_rollbacks: 0,
             verify_cap,
-            prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
+            prompt_lookup: prompt_lookup_on,
             lookup_gate: LookupGate::default(),
             self_gate: Default::default(),
             draft,
@@ -787,7 +809,7 @@ impl NativeEngine {
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
     pub fn supports_multi_slot(&self) -> bool {
-        self.cfg.canvas.is_none() && (!self.cfg.is_hybrid || self.exec.supports_hybrid_slots())
+        SLOTS_ENABLED && self.cfg.canvas.is_none() && (!self.cfg.is_hybrid || self.exec.supports_hybrid_slots())
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent. So do dense ones if `req` can use drafts.
@@ -795,6 +817,7 @@ impl NativeEngine {
     /// When another request arrives, the running one moves to a slot between two tokens (`generate_yielding`).
     /// `OCAK_HYBRID_SOLO=0` sends every request through the slot path instead (no MTP / prompt lookup).
     pub fn slots_only_when_concurrent(&self, req: &GenRequest) -> bool {
+        if !SLOTS_ENABLED { return false; }
         static SOLO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let solo = *SOLO.get_or_init(|| !matches!(std::env::var("OCAK_HYBRID_SOLO").as_deref(), Ok("0" | "false")));
         // A draft model or a DFlash drafter also lives on the single-request path (they only exist in `generate`).

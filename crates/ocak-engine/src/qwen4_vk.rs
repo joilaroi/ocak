@@ -912,7 +912,7 @@ impl Qwen4VkExec {
         // included, so a lend never has to resize them.
         let pb_lend = if cfg!(feature = "polaris-fp32") { 0 } else { qwen4_pb_lend(pb) };
         let pb_pad = pb.max(pb_lend);
-        let plan = crate::qwen4_exec::Qwen4Mem::from_gguf(&g, pb);
+        let plan = crate::qwen4_exec::Qwen4Mem::for_vulkan(&g, pb);
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
         let direct_host = direct_host_experts(&ctx, tel.as_ref());
         let env_mb = |k: &str| -> Result<Option<u64>, EngineError> {
@@ -958,8 +958,26 @@ impl Qwen4VkExec {
         let vk_vram = ctx.vram_bytes();
         let vk_free = dgpu_free(&ctx);
         let ceiling = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")?;
+        let reserve = env_mb("POLARIS_VRAM_RESERVE_MIB")?.unwrap_or(0);
         let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match ceiling {
-            Some(v) if !cfg!(feature = "polaris-fp32") => Box::new(move |_| v),
+            _ if cfg!(feature = "polaris-fp32") => {
+                let p = plan.as_ref().ok_or_else(|| EngineError::Unsupported("missing target memory plan".into()))?;
+                if ctx.is_integrated() || tel.as_ref().is_some_and(|t| t.is_apu()) {
+                    return Err(EngineError::Unsupported("Polaris VRAM plan requires dedicated memory".into()));
+                }
+                let (free, margin) = match vk_free {
+                    Some(bytes) => (bytes, 512u64 << 20),
+                    None => (vk_vram, 1024u64 << 20),
+                };
+                let costs = [margin, crate::qwen4_exec::Qwen4Mem::vision_reserve(&g),
+                    p.dense, p.scratch, p.expert_layer, mtp_vram, reserve];
+                let available = crate::placement_cost::remaining(free, &costs, pe_pages(cap), p.page_bytes)
+                    .ok_or_else(|| EngineError::Unsupported(format!(
+                        "Polaris base exceeds budget or overflows: free={free} costs={costs:?} cap={cap} page={}", p.page_bytes
+                    )))?;
+                Box::new(move |c| if c == cap { available } else { 0 })
+            }
+            Some(v) => Box::new(move |_| v),
             _ => match (&plan, &tel) {
                 // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
                 // so GTT isn't double-counted and place GPU-accessible experts via `gtt_budget` below.
@@ -984,9 +1002,6 @@ impl Qwen4VkExec {
                     let page = p.page_bytes;
                     Box::new(move |c| free.saturating_sub(fixed).saturating_sub(pe_pages(c).saturating_mul(page)))
                 }
-                _ if cfg!(feature = "polaris-fp32") => {
-                    return Err(EngineError::Unsupported("no defensible VRAM budget".into()));
-                }
                 _ => Box::new(|_| 6500 << 20),
             },
         };
@@ -997,9 +1012,10 @@ impl Qwen4VkExec {
             _ => 0,
         };
         // Near max context the budget can be smaller than the set: then there is none and the experts keep what is left.
-        let reserve = env_mb("POLARIS_VRAM_RESERVE_MIB")?.unwrap_or(0);
         let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::new(move |c| {
-            budget_for(c).saturating_sub(reserve).min(ceiling.unwrap_or(u64::MAX))
+            let b = budget_for(c);
+            let net = if cfg!(feature = "polaris-fp32") { b } else { b.saturating_sub(reserve) };
+            net.min(ceiling.unwrap_or(u64::MAX))
         });
         type Room = Box<dyn Fn(usize) -> bool + Send + Sync>;
         let (budget_for, stage2_room): (Box<dyn Fn(usize) -> u64 + Send + Sync>, Room) = match (&plan, stage2_bytes) {
@@ -1406,7 +1422,7 @@ impl Qwen4VkExec {
 
     /// Activation scratch of prefill chunks of `p` tokens, as the load-time plan counts it.
     fn scratch_bytes(&self, p: usize) -> u64 {
-        crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, p).map_or(0, |m| m.scratch)
+        crate::qwen4_exec::Qwen4Mem::for_vulkan(&self.gguf, p).map_or(0, |m| m.scratch)
     }
 
     /// A prompt of `n` tokens that needs fewer chunks at `pb_lend` borrows the bigger chunk's scratch from the expert
@@ -1577,7 +1593,7 @@ impl Qwen4VkExec {
             Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
             None => dgpu_free(&self.ctx),
         };
-        if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::from_gguf(&self.gguf, self.pb), free_now) {
+        if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::for_vulkan(&self.gguf, self.pb), free_now) {
             let delta_pages = pe_pages(new_cap) - pe_pages(old_cap);
             let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
             let freed = self.replan_gain(self.plan_budget(new_cap));

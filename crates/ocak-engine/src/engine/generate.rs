@@ -192,6 +192,7 @@ impl NativeEngine {
     where
         F: FnMut(u32, &str) -> bool,
     {
+        require_slots()?;
         let _ = self.exec.set_rope_delta(0);
         if let Some(id) = slot.rec_slot.take() {
             let r = self.exec.slot_state_load(id);
@@ -741,7 +742,7 @@ impl NativeEngine {
 
         // Set when the run moves to a slot, with the recurrent-state slot of a hybrid model.
         let mut handed_over: Option<Option<usize>> = None;
-        let mut yield_now = yield_now;
+        let mut yield_now = if SLOTS_ENABLED { yield_now } else { None };
 
         'gen: while gen_tokens.len() < req.max_tokens && tokens.len() < self.max_ctx {
             // Not before the first token: the request that waits would only delay it.

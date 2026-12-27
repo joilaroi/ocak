@@ -46,13 +46,17 @@ def preprocess(shader, *defs):
                           capture_output=True, check=True).stdout
 
 build = (vk / "build.rs").read_text()
+from profile import check_profile, rust_jobs
+from artifacts import recipes
+macro = check_profile(build)
+expected_jobs = recipes(build)
 formats = re.findall(r'\("[a-z0-9_]+", "([A-Z0-9_]+)"\)', build.split("let tiled = [")[1].split("];")[0])
 assert len(formats) == 25
 cases = [("qmm_tiled", fmt, mode) for fmt in formats for mode in ("GROUPED", "UNGROUPED")]
 cases += [("attn_sparse",), ("attn_sparse", "KV_V4"), ("attn_sparse", "KV_K4", "KV_V4"),
           ("attn_sparse", "KV_K4", "KV_V2")]
 for case in cases:
-    out = preprocess(*case, "POLARIS_FP32")
+    out = preprocess(*case, macro)
     assert not re.search(r"float16_t|f16vec|PE_|spirv_instruction", out), case
     if case[0] == "qmm_tiled":
         assert "shared float ws[" in out and "shared float xs[" in out
@@ -60,3 +64,8 @@ for case in cases:
 assert "shared float16_t ws[" in preprocess("qmm_tiled", "Q4_K")
 assert "f16vec2" in preprocess("attn_sparse")
 print(f"{len(cases)} FP32 and 2 original shader expansions (cpp only)")
+rust_jobs(build, {(s, frozenset([*defs, macro])) for s, *defs in cases})
+assert {(Path(src).stem, frozenset(a[2:] for a in args)) for src, args in expected_jobs.values()} == {
+    (s, frozenset([*defs, macro])) for s, *defs in cases
+}
+print("102 expected output names (offline), 54 distinct recipes")

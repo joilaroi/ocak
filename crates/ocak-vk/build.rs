@@ -7,6 +7,83 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 fn main() {
     println!("cargo:rerun-if-changed=shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
+    let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();
+    let has_glslang = !has_glslc && !has_usr_glslc && Command::new("glslangValidator").arg("--version").output().is_ok();
+    if !has_glslc && !has_usr_glslc && !has_glslang {
+        panic!("neither `glslc` (shaderc) nor `glslangValidator` (glslang-tools) found in PATH");
+    }
+    let jobs = shader_jobs();
+    let compiler = if has_glslc {
+        Compiler::Glslc("glslc")
+    } else if has_usr_glslc {
+        Compiler::Glslc("/usr/bin/glslc")
+    } else {
+        Compiler::Glslang
+    };
+    let next = AtomicUsize::new(0);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
+    std::thread::scope(|sc| {
+        for _ in 0..threads {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((name, src, defs)) = jobs.get(i) else { break };
+                compile(&compiler, name, src, defs, &out_dir.join(format!("{name}.spv")));
+            });
+        }
+    });
+    let mut inventory = String::new();
+    for (name, src, defs) in &jobs {
+        inventory.push_str(&format!("{name}\t{src}\t{}\n", defs.join(" ")));
+    }
+    fs::write(out_dir.join("pe-jobs.tsv"), inventory).expect("shader build inventory");
+}
+
+enum Compiler {
+    Glslc(&'static str),
+    Glslang,
+}
+
+fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
+    let status = match c {
+        Compiler::Glslc(bin) => {
+            let st = Command::new(bin)
+                .args(["--target-env=vulkan1.3", "-O"])
+                .args(defs)
+                .args([src, "-o"])
+                .arg(dst)
+                .status()
+                .expect("failed to invoke glslc");
+            if st.success() {
+                st
+            } else {
+                // Older spirv-opt builds reject newer capabilities (e.g. the VALVE mixed-float dot
+                // in the *_f2 attention variants): fall back to an unoptimized module.
+                println!("cargo:warning=glslc -O failed on {name}; retrying without optimization");
+                Command::new(bin)
+                    .args(["--target-env=vulkan1.3"])
+                    .args(defs)
+                    .args([src, "-o"])
+                    .arg(dst)
+                    .status()
+                    .expect("failed to invoke glslc")
+            }
+        }
+        Compiler::Glslang => Command::new("glslangValidator")
+            .args(["-V", "--target-env", "vulkan1.3"])
+            .args(defs)
+            .arg("-o")
+            .arg(dst)
+            .arg(src)
+            .status()
+            .expect("failed to invoke glslangValidator"),
+    };
+    assert!(status.success(), "shader compilation failed on {src} ({name})");
+    let _ = fs::metadata(dst).expect("spv missing");
+}
+
+// Shared by the real compiler invocation and the standalone build contract.
+fn shader_jobs() -> Vec<(String, String, Vec<String>)> {
     let shaders = [
         "rms_norm",
         "add_rms_norm",
@@ -148,12 +225,6 @@ fn main() {
         "dflash_attn",
         "dflash_topk16",
     ];
-    let has_glslc = Command::new("glslc").arg("--version").output().is_ok();
-    let has_usr_glslc = !has_glslc && Command::new("/usr/bin/glslc").arg("--version").output().is_ok();
-    let has_glslang = !has_glslc && !has_usr_glslc && Command::new("glslangValidator").arg("--version").output().is_ok();
-    if !has_glslc && !has_usr_glslc && !has_glslang {
-        panic!("neither `glslc` (shaderc) nor `glslangValidator` (glslang-tools) found in PATH");
-    }
     // All modules are collected as jobs (output name, source, defines) and compiled in parallel.
     let mut jobs: Vec<(String, String, Vec<String>)> = Vec::new();
     for name in shaders {
@@ -693,70 +764,28 @@ fn main() {
             }
         }
     }
-    let compiler = if has_glslc {
-        Compiler::Glslc("glslc")
-    } else if has_usr_glslc {
-        Compiler::Glslc("/usr/bin/glslc")
-    } else {
-        Compiler::Glslang
-    };
-    let next = AtomicUsize::new(0);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(jobs.len().max(1));
-    std::thread::scope(|sc| {
-        for _ in 0..threads {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some((name, src, defs)) = jobs.get(i) else { break };
-                compile(&compiler, name, src, defs, &out_dir.join(format!("{name}.spv")));
-            });
+    jobs
+}
+
+#[test]
+fn profile_jobs() {
+    let mut names = std::collections::HashSet::new();
+    let mut counts = [0usize; 2];
+    for (name, src, defs) in shader_jobs() {
+        assert!(names.insert(name.clone()), "duplicate output {name}");
+        let target = match src.as_str() {
+            "shaders/qmm_tiled.comp" => Some(0),
+            "shaders/attn_sparse.comp" => Some(1),
+            _ => None,
+        };
+        let enabled = cfg!(feature = "polaris-fp32") && target.is_some();
+        assert_eq!(defs.iter().filter(|d| d.as_str() == "-DPOLARIS_FP32").count(), enabled as usize, "{name}");
+        if let Some(i) = target {
+            counts[i] += 1;
+            assert_eq!(defs.iter().any(|d| d == "-DPACK16"), !enabled && name.ends_with("_p16"));
+            assert_eq!(defs.iter().any(|d| d == "-DFDOT2"), !enabled && name.starts_with("attn_sparse_f2"));
+            println!("JOB\t{name}\t{src}\t{}", defs.join(" "));
         }
-    });
-    let mut inventory = String::new();
-    for (name, src, defs) in &jobs {
-        inventory.push_str(&format!("{name}\t{src}\t{}\n", defs.join(" ")));
     }
-    fs::write(out_dir.join("pe-jobs.tsv"), inventory).expect("shader build inventory");
-}
-
-enum Compiler {
-    Glslc(&'static str),
-    Glslang,
-}
-
-fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
-    let status = match c {
-        Compiler::Glslc(bin) => {
-            let st = Command::new(bin)
-                .args(["--target-env=vulkan1.3", "-O"])
-                .args(defs)
-                .args([src, "-o"])
-                .arg(dst)
-                .status()
-                .expect("failed to invoke glslc");
-            if st.success() {
-                st
-            } else {
-                // Older spirv-opt builds reject newer capabilities (e.g. the VALVE mixed-float dot
-                // in the *_f2 attention variants): fall back to an unoptimized module.
-                println!("cargo:warning=glslc -O failed on {name}; retrying without optimization");
-                Command::new(bin)
-                    .args(["--target-env=vulkan1.3"])
-                    .args(defs)
-                    .args([src, "-o"])
-                    .arg(dst)
-                    .status()
-                    .expect("failed to invoke glslc")
-            }
-        }
-        Compiler::Glslang => Command::new("glslangValidator")
-            .args(["-V", "--target-env", "vulkan1.3"])
-            .args(defs)
-            .arg("-o")
-            .arg(dst)
-            .arg(src)
-            .status()
-            .expect("failed to invoke glslangValidator"),
-    };
-    assert!(status.success(), "shader compilation failed on {src} ({name})");
-    let _ = fs::metadata(dst).expect("spv missing");
+    assert_eq!(counts, [94, 8]);
 }

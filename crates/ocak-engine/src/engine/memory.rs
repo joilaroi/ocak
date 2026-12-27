@@ -168,7 +168,7 @@ fn plan_memory_with(
         // The CPU executor keeps its own contiguous KV and the pager pages are bookkeeping only; the Vulkan one
         // holds the KV and indexer caches in VRAM next to the dense weights, so budget them like other models
         // (the routed experts take whatever VRAM is left, see `Qwen4VkExec::new`).
-        match (backend, crate::qwen4_exec::Qwen4Mem::from_gguf(g, crate::qwen4_vk_batch())) {
+        match (backend, crate::qwen4_exec::Qwen4Mem::for_vulkan(g, crate::qwen4_vk_batch())) {
             (BackendKind::Vulkan, Some(plan)) => {
                 weight_bytes = plan.min_resident() + crate::qwen4_exec::Qwen4Mem::vision_reserve(g);
                 vk_buffer_page_bytes = Some(plan.kv_buffer_page_bytes);
