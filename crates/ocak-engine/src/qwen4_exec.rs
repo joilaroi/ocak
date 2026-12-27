@@ -971,7 +971,7 @@ impl Qwen4Exec {
 
     fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
-        let route = crate::router::top_softmax(logits, self.n_used, cfg!(feature = "polaris-fp32")).map_err(unsupported)?;
+        let route = crate::router::conventional(logits, self.n_used).map_err(unsupported)?;
         let n = self.n_embd;
         let mut out = vec![0f32; n];
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
@@ -1047,7 +1047,7 @@ impl Qwen4Exec {
         let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
         for t in 0..n {
             let lg = &logits[t * ne..(t + 1) * ne];
-            let route = crate::router::top_softmax(lg, nu, cfg!(feature = "polaris-fp32")).map_err(unsupported)?;
+            let route = crate::router::conventional(lg, nu).map_err(unsupported)?;
             for (slot, (ex, weight)) in route.into_iter().enumerate() {
                 wts[t * nu + slot] = weight;
                 lists[ex].push((t, slot));

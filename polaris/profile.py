@@ -18,6 +18,8 @@ def require(ok, tag):
 def slots(core, api, gen):
     require('const SLOTS_ENABLED: bool = !cfg!(feature = "polaris-fp32");' in core, "profile")
     body = core.split("pub fn supports_multi_slot(&self) -> bool {")[1].split("}")[0].strip()
+    require(body=="advertise_slots(self.cfg.canvas.is_none(), self.cfg.is_hybrid, || self.exec.supports_hybrid_slots())", "adapter")
+    body=core.split("fn advertise_slots(")[1].split("{")[1].split("}")[0].strip().replace("backend()", "backend")
     # Translate only this closed Boolean grammar, never execute repository text.
     from itertools import product
     import ast
@@ -94,7 +96,7 @@ def check_profile(build):
         features = tomllib.loads(Path(f"crates/ocak-{name}/Cargo.toml").read_text())["features"]
         require(set(features["polaris-fp32"]) == edges, name)
     macro = flag(build)
-    mutation("advertisement", lambda: slots(core.replace("SLOTS_ENABLED && self.cfg.canvas", "self.cfg.canvas"), api, gen))
+    mutation("advertisement", lambda: slots(core.replace("SLOTS_ENABLED && plain", "plain"), api, gen))
     mutation("begin_slot_chunked", lambda: slots(core, api.replace("require_slots()?;\n        self.exec.check_ready()?;\n        debug_assert!", "debug_assert!"), gen))
     mutation("decode", lambda: slots(core, api, gen.replace("if SLOTS_ENABLED { yield_now } else { None }", "yield_now")))
     mutation("activation", lambda: flag(build.replace('defs.push("-DPOLARIS_FP32".into());', '')))

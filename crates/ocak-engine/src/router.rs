@@ -50,3 +50,14 @@ fn route_contract() {
         assert!((r.iter().map(|p| p.1).sum::<f32>() - 1.).abs() < 1e-6);
     }
 }
+
+pub(crate) fn conventional(x: &[f32], k: usize) -> Result<Vec<(usize,f32)>, &'static str> {
+    top_softmax(x, k, cfg!(feature = "polaris-fp32"))
+}
+
+#[test]
+fn pe_router_order() {
+    let ids = conventional(&[0., -200., -150.], 2).unwrap();
+    assert_eq!(ids[1].0, if cfg!(feature="polaris-fp32") { 2 } else { 1 });
+    assert!(conventional(&[1.,2.,f32::NAN], 1).is_err());
+}

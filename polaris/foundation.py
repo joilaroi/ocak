@@ -15,7 +15,7 @@ for guard in ("if target_only && wants_draft", "let has_dflash = !target_only &&
               "let prompt_lookup_on = !target_only &&", "if !target_only && mtp.is_none() {"):
     require(guard in core, guard)
 require(core.index("if target_only && wants_draft") < core.index("load_draft_model(&draft_choice"), "late draft")
-require(cpu.count("crate::router::top_softmax(") == 2, "CPU route")
+require(cpu.count("crate::router::conventional(") == 2, "CPU route")
 require("slots.checked_mul(e)" in cpu and "n.checked_mul(nu)" in cpu, "batch size")
 require("crate::placement_cost::stage_bytes(peaks)?" in cpu and "a.room()" in gpu,
         "staging")
@@ -38,7 +38,10 @@ if shutil.which("rustc"):
     with tempfile.TemporaryDirectory() as tmp:
         for unit in ["router", "placement_cost"]:
             exe = Path(tmp).resolve()/(unit+".exe")
-            subprocess.run(["rustc", "--edition=2021", "--test", engine/(unit+".rs"), "-o", exe], check=True)
+            # Test the arithmetic standalone without the Cargo-only serialization derive.
+            source = Path(tmp).resolve()/(unit+".rs")
+            source.write_text((engine/(unit+".rs")).read_text().replace("#[derive(serde::Serialize)]", ""))
+            subprocess.run(["rustc", "--edition=2021", "--test", source, "-o", exe], check=True)
             subprocess.run([exe], check=True)
 else:
     print("SKIP rustc: router, placement_cost")

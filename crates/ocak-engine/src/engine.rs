@@ -810,7 +810,7 @@ impl NativeEngine {
     /// Whether several requests can be decoded together (dense models; hybrid models when the
     /// executor keeps per-sequence recurrent state).
     pub fn supports_multi_slot(&self) -> bool {
-        SLOTS_ENABLED && self.cfg.canvas.is_none() && (!self.cfg.is_hybrid || self.exec.supports_hybrid_slots())
+        advertise_slots(self.cfg.canvas.is_none(), self.cfg.is_hybrid, || self.exec.supports_hybrid_slots())
     }
     /// Hybrid models run a lone request through `generate` (MTP, prompt lookup, ...) and only use
     /// slots when requests are actually concurrent. So do dense ones if `req` can use drafts.
@@ -1122,3 +1122,17 @@ impl NativeEngine {
 
 #[cfg(test)]
 mod tests;
+
+
+fn advertise_slots(plain: bool, hybrid: bool, backend: impl FnOnce() -> bool) -> bool {
+    SLOTS_ENABLED && plain && (!hybrid || backend())
+}
+
+#[test]
+fn pe_advertise() {
+    for bits in 0..8 {
+        let (plain,hybrid,backend) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+        let got = advertise_slots(plain,hybrid,|| backend);
+        assert_eq!(got, !cfg!(feature="polaris-fp32") && plain && (!hybrid || backend));
+    }
+}

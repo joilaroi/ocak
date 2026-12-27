@@ -4855,3 +4855,13 @@ fn pe_route_receipt() {
     assert!(check_receipt([u32::MAX;2],5).is_err(), "missing read");
     assert!(check_receipt([1,5],5).is_err(), "ignored fault");
 }
+
+#[test]
+fn pe_gpu_layout() {
+    let mut mat = Mat { info: ocak_gguf::TensorInfo { name:"test".into(), ne:[32,3,2,1], n_dims:3,
+        ty:ocak_gguf::GgmlType::Q4_0, offset:32, n_bytes:108 } };
+    assert!(validate_gpu_layout(&mat,&WType::Q4_0).is_ok());
+    assert!(validate_gpu_layout(&mat,&WType::Q8_0).is_err());
+    mat.info.n_bytes -= 1;
+    assert!(validate_gpu_layout(&mat,&WType::Q4_0).is_err());
+}
