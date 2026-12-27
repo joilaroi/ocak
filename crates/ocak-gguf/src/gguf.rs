@@ -101,6 +101,43 @@ pub struct TensorInfo {
     pub n_bytes: u64,
 }
 
+/// Contiguous GGUF storage. File offset is logical across shards, not a GPU offset.
+#[derive(Clone, Copy, Debug)]
+pub struct WeightLayout {
+    pub ty: GgmlType,
+    pub dims: [u64; 4],
+    pub block: (usize, usize),
+    pub offset: u64,
+    pub row: u64,
+    pub slice: u64,
+    pub bytes: u64,
+}
+
+impl WeightLayout {
+    pub fn word_aligned(&self, base: u64) -> bool {
+        (base | self.row | self.slice) & 3 == 0
+    }
+
+    pub fn fits_u32(&self, base: u64) -> bool {
+        self.dims.iter().all(|&d| d <= u32::MAX as u64) &&
+            base.checked_add(self.bytes).is_some_and(|end| end <= u32::MAX as u64)
+    }
+}
+
+impl TensorInfo {
+    pub fn checked_layout(&self) -> Option<WeightLayout> {
+        if !(1..=4).contains(&self.n_dims) || self.ne.contains(&0)
+            || self.ne[self.n_dims as usize..].iter().any(|&v| v != 1) { return None; }
+        let block = self.ty.block()?;
+        let row = self.ty.row_bytes(usize::try_from(self.ne[0]).ok()?)? as u64;
+        let slice = row.checked_mul(self.ne[1])?;
+        let bytes = slice.checked_mul(self.ne[2])?.checked_mul(self.ne[3])?;
+        self.offset.checked_add(bytes)?;
+        if bytes != self.n_bytes { return None; }
+        Some(WeightLayout { ty: self.ty, dims: self.ne, block, offset: self.offset, row, slice, bytes })
+    }
+}
+
 impl TensorInfo {
     pub fn n_elems(&self) -> u64 {
         self.ne.iter().product()
@@ -787,13 +824,16 @@ impl GgufFile {
 
     /// A tensor's bytes; empty when only the header is known (`from_headers`).
     pub fn tensor_data(&self, t: &TensorInfo) -> &[u8] {
-        // The part holding the tensor: the last one starting at or before its offset.
-        let sh = &self.shards[self.shards.partition_point(|sh| sh.base <= t.offset).saturating_sub(1)];
-        if sh.mmap.len() as u64 != sh.file_len {
-            return &[];
-        }
-        let s = (sh.data_offset + t.offset - sh.base) as usize;
-        &sh.mmap[s..s + t.n_bytes as usize]
+        self.checked_tensor_data(t).unwrap_or_default()
+    }
+
+    pub fn checked_tensor_data(&self, t: &TensorInfo) -> Option<&[u8]> {
+        let idx = self.shards.partition_point(|sh| sh.base <= t.offset).checked_sub(1)?;
+        let sh = self.shards.get(idx)?;
+        if sh.mmap.len() as u64 != sh.file_len { return None; }
+        let start = sh.data_offset.checked_add(t.offset.checked_sub(sh.base)?)?;
+        let end = start.checked_add(t.n_bytes)?;
+        sh.mmap.get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
     }
 
     /// Size of the model on disk: all the parts of a split model.
@@ -1309,4 +1349,21 @@ mod hardening_tests {
         assert_eq!(a.get_str("general.architecture"), b.get_str("general.architecture"));
         eprintln!("{} tensors identical across {} bytes", a.tensors.len(), b.file_len());
     }
+}
+
+#[test]
+fn pe_layout() {
+    let mut t = TensorInfo { name: "mixed".into(), ne:[32,3,2,1], n_dims:3, ty:GgmlType::Q4_0, offset:32, n_bytes:108 };
+    let layout = t.checked_layout().unwrap();
+    assert_eq!((layout.row, layout.slice), (18,54));
+    assert!(!layout.word_aligned(0));
+    assert!(!layout.fits_u32(u32::MAX as u64));
+    t.ne[0] = 31;
+    assert!(t.checked_layout().is_none());
+    t.ne[0] = 32;
+    t.offset = u64::MAX;
+    assert!(t.checked_layout().is_none());
+    t.offset = 0;
+    t.ne[2] = u64::MAX;
+    assert!(t.checked_layout().is_none());
 }

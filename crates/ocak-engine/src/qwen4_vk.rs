@@ -519,15 +519,12 @@ struct Inp {
 }
 
 fn validate_gpu_layout(m: &Mat, ty: &WType) -> Result<(), EngineError> {
-    let [k, rows, _, _] = m.info.ne;
-    if cfg!(feature = "polaris-fp32") {
-        let stride = m.info.ty.row_bytes(m.info.ne[0] as usize).unwrap_or(0);
-        if k > u32::MAX as u64 || rows > u32::MAX as u64 || stride == 0
-            || m.info.n_bytes > u32::MAX as u64
-            || stride as u64 != ty.row_bytes(k as u32) as u64
-        {
-            return Err(EngineError::Unsupported(format!("{}: GPU offset or stride incompatible", m.info.name)));
-        }
+    let layout = m.info.checked_layout().ok_or_else(|| EngineError::Unsupported(format!("invalid weight {}", m.info.name)))?;
+    if layout.dims[0] > u32::MAX as u64 || layout.dims[1] > u32::MAX as u64
+        || layout.row > u32::MAX as u64 || ty.ggml() != layout.ty
+        || (cfg!(feature = "polaris-fp32") && !layout.fits_u32(0))
+    {
+        return Err(EngineError::Unsupported(format!("{}: GPU offset or stride incompatible", m.info.name)));
     }
     Ok(())
 }
@@ -535,7 +532,7 @@ fn validate_gpu_layout(m: &Mat, ty: &WType) -> Result<(), EngineError> {
 fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
     validate_gpu_layout(m, &ty)?;
-    let raw = g.tensor_data(&m.info);
+    let raw = g.checked_tensor_data(&m.info).ok_or_else(|| EngineError::Gguf(format!("unmapped tensor {}", m.info.name)))?;
     let buf = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
     ctx.upload(&buf, 0, raw).map_err(be)?;
     let k = m.info.ne[0] as u32;
@@ -552,7 +549,7 @@ fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, Engin
 fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
     validate_gpu_layout(m, &ty)?;
-    let raw = g.tensor_data(&m.info);
+    let raw = g.checked_tensor_data(&m.info).ok_or_else(|| EngineError::Gguf(format!("unmapped tensor {}", m.info.name)))?;
     let buf = if gtt {
         ctx.create_gtt_buffer_from_slice(raw).map_err(be)?
     } else {

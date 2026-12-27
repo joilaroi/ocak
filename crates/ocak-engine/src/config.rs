@@ -511,7 +511,9 @@ impl ModelConfig {
             )));
         }
         let nextn = g.arch_u64("nextn_predict_layers").unwrap_or(0) as usize;
-        let n_layer_phys = block_count.saturating_sub(nextn);
+        // PEW-019, sonjek/e076e06. Reject before constructing layer maps.
+        let n_layer_phys = physical_layers(block_count, nextn)
+            .ok_or_else(|| EngineError::Unsupported(format!("{arch}: no target layers ({block_count}, nextn={nextn})")))?;
         let num_loops = if spec.looped {
             g.arch_u64("num_loops").unwrap_or(1).max(1) as usize
         } else {
@@ -1099,4 +1101,15 @@ impl ModelConfig {
         }
         Ok(cfg)
     }
+}
+
+fn physical_layers(blocks: usize, next: usize) -> Option<usize> {
+    blocks.checked_sub(next).filter(|&n| n > 0)
+}
+#[test]
+fn pe_layers() {
+    assert_eq!(physical_layers(0,0), None);
+    assert_eq!(physical_layers(1,1), None);
+    assert_eq!(physical_layers(1,2), None);
+    assert_eq!(physical_layers(2,1), Some(1));
 }

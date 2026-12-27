@@ -241,6 +241,9 @@ impl Qwen4Exec {
                 .tensor(name)
                 .ok_or_else(|| unsupported(format!("qwen4exp: missing tensor {name}")))?
                 .clone();
+            if info.checked_layout().is_none() || g.checked_tensor_data(&info).is_none() {
+                return Err(unsupported(format!("invalid mapped weight {name}")));
+            }
             if !gemv::supported(info.ty) {
                 return Err(unsupported(format!("qwen4exp: tensor {name} has type {}", info.ty.name())));
             }
@@ -479,6 +482,8 @@ impl Qwen4Exec {
         let p = format!("blk.{il}");
         let mat = |name: &str| -> Option<Mat> {
             let info = mg.tensor(name)?.clone();
+            info.checked_layout()?;
+            mg.checked_tensor_data(&info)?;
             gemv::supported(info.ty).then_some(Mat { info })
         };
         let vecf = |name: &str| -> Option<Vec<f32>> { mg.try_tensor_to_f32(mg.tensor(name)?).ok() };
@@ -1219,10 +1224,12 @@ impl Qwen4Exec {
             let t0 = std::time::Instant::now();
             let (cur, inject) = self.hc_mix(&self.layers[il].hc_attn, &res);
             let t1 = std::time::Instant::now();
+            check_finite(&cur, "mixer input")?;
             let block = match self.layers[il].mixer {
                 Mixer::Linear { .. } => self.linear_attn(il, &cur),
                 Mixer::Full { .. } => self.full_attn(il, &cur, pos),
             };
+            check_finite(&block, "mixer result")?;
             let t2 = std::time::Instant::now();
             self.hc_combine(&mut res, &block, &inject);
             let (cur, inject) = self.hc_mix(&self.layers[il].hc_ffn, &res);
@@ -1260,6 +1267,7 @@ impl Qwen4Exec {
             self.hc_combine(&mut res, &block, &inject);
         }
         let (cur, _) = self.hc_mix(&self.head, &res);
+        check_finite(&cur, "final hidden")?;
         self.hidden.copy_from_slice(&cur);
         if want_logits {
             if std::env::var("OCAK_QWEN4_PROF").is_ok() {
@@ -1589,7 +1597,7 @@ impl Qwen4Exec {
 
     /// `ffn_routed` for a chunk of `n` tokens (rows of `x` / `logits`), batched by expert.
     pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
-        if n == 0 || n.checked_mul(self.n_embd) != Some(x.len())
+        if il >= self.layers.len() || n == 0 || n.checked_mul(self.n_embd) != Some(x.len())
             || n.checked_mul(self.n_expert) != Some(logits.len())
         {
             return Err(unsupported("invalid routed batch"));

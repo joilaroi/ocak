@@ -369,7 +369,9 @@ fn download(agent: &ureq::Agent, token: Option<&str>, dest_dir: &Path, d: Downlo
     check_file_name(&name)?;
     std::fs::create_dir_all(dest_dir).with_context(|| format!("creating {}", dest_dir.display()))?;
     let dest = dest_dir.join(&name);
+    // PEW-019, sonjek/f4a942b. Preserve the existing file on disagreement.
     if dest.exists() && (size == 0 || dest.metadata()?.len() == size) {
+        verify_existing(&dest, sha.as_deref())?;
         eprintln!(
             "{} already exists ({}), nothing to do",
             dest.display(),
@@ -484,7 +486,7 @@ fn finish(part: &Path, src: &Path, dest: &Path, sha: Option<String>, digest: Opt
             Some(d) => d,
             None => sha256_file(part)?,
         };
-        if got != want {
+        if !got.eq_ignore_ascii_case(&want) {
             let _ = std::fs::remove_file(part);
             let _ = std::fs::remove_file(src);
             bail!("sha256 mismatch (got {got}, expected {want}); partial file removed");
@@ -599,4 +601,21 @@ mod tests {
         let dirs = [f("a/m-Q4_K_M-00001-of-00002.gguf"), f("b/m-Q4_K_M-00002-of-00002.gguf")];
         assert!(split_group(&dirs, &dirs[0]).is_none());
     }
+}
+
+fn verify_existing(path: &Path, expected: Option<&str>) -> Result<()> {
+    if let Some(expected) = expected {
+        if !sha256_file(path)?.eq_ignore_ascii_case(expected) {
+            bail!("SHA-256 mismatch for existing file {} (left unchanged)", path.display());
+        }
+    }
+    Ok(())
+}
+#[test]
+fn pe_existing_digest() {
+    let path = Path::new(file!());
+    let path = if path.exists() { path } else { Path::new("src/hf.rs") };
+    let hash = sha256_file(path).unwrap();
+    verify_existing(path, Some(&hash)).unwrap();
+    assert!(verify_existing(path, Some(&"0".repeat(64))).is_err());
 }
