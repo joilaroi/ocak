@@ -567,6 +567,9 @@ pub(crate) fn build_pipeline(
     if cfg!(feature = "polaris-fp32") && !polaris_module_allowed(&code) {
         return Err(VkError::Load(format!("{name}: malformed SPIR-V or Float16 in Polaris profile")));
     }
+    if cfg!(feature = "polaris-fp32") && !pe_interface(&code, n_bindings, required_sg) {
+        return Err(VkError::Load(format!("{name}: unsupported local size, subgroup or descriptor")));
+    }
     unsafe {
         let sm = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
         let bindings: Vec<vk::DescriptorSetLayoutBinding> = (0..n_bindings)
@@ -1751,3 +1754,50 @@ fn polaris_module_filter() {
 #[cfg(test)]
 #[path = "pe_pipelines.rs"]
 mod pe_pipelines;
+
+// Called after the structural walk, before vkCreateShaderModule.
+// glslc can encode a constant LocalSizeId for Vulkan 1.3. Never guess spec constants.
+fn pe_interface(code: &[u32], bindings: u32, required_sg: u32) -> bool {
+    if !matches!(required_sg, 0 | 64) { return false; }
+    let mut constants = std::collections::HashMap::<u32,u32>::new();
+    let mut local = None;
+    let mut tail = &code[5..];
+    while !tail.is_empty() {
+        let n = (tail[0] >> 16) as usize;
+        if n == 0 || n > tail.len() { return false; }
+        let a = &tail[1..n];
+        match (tail[0] & 65535, a) {
+            (71,[_,33,b]) if *b >= bindings => return false,
+            (71,[_,34,set]) if *set != 0 => return false,
+            (43,[_,id,value]) => { constants.insert(*id,*value); }
+            (16,[_,17,x,y,z]) | (331,[_,38,x,y,z]) => {
+                if local.replace((n == 6 && (tail[0] & 65535) == 331,[*x,*y,*z])).is_some() { return false; }
+            }
+            _ => {}
+        }
+        tail = &tail[n..];
+    }
+    let Some((ids, dimensions)) = local else { return false };
+    let mut lanes = 1u32;
+    for d in dimensions {
+        let v = if ids { constants.get(&d).copied().unwrap_or(0) } else { d };
+        if v == 0 || v > 512 / lanes { return false; }
+        lanes *= v;
+    }
+    true
+}
+
+#[test]
+fn pe_interface_limits() {
+    let mut code = vec![0x07230203,0,0,0,0,0x60010,1,17,256,2,1,0x40047,2,33,3];
+    assert!(pe_interface(&code,4,0));
+    assert!(!pe_interface(&code,3,0));
+    assert!(!pe_interface(&code,4,32));
+    code[8] = 257;
+    assert!(!pe_interface(&code,4,64));
+    code[5] = 0x6014b;
+    code[7] = 38;
+    assert!(!pe_interface(&code,4,0));
+    for (id,v) in [(257,256),(2,2),(1,1)] { code.extend([0x4002b,9,id,v]); }
+    assert!(pe_interface(&code,4,64));
+}
