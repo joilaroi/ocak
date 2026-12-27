@@ -2,6 +2,28 @@
 import hashlib, os, shutil, subprocess as sp, sys, tempfile
 from pathlib import Path
 import numpy as np
+from inventory import inspect, workgroup_payload
+
+def captured(out):
+    files=sorted(out.glob("*.mods"))
+    if len(files)!=8: raise RuntimeError("missing captures")
+    for f in files:
+        data=f.read_bytes()
+        offset=0
+        count=0
+        while offset<len(data):
+            size=int.from_bytes(data[offset:offset+4],"little")
+            offset+=4
+            module=data[offset:offset+size]
+            if not size or len(module)!=size: raise RuntimeError("bad capture")
+            offset+=size
+            count+=1
+            meta=inspect(module)
+            lds=workgroup_payload(module)
+            if meta["filtered"] or lds is None or lds>32768:
+                raise AssertionError(f"{f.name} module {count} payload={lds} {meta}")
+        print(f.name,"checked",count)
+
 from oracle import CASES, build, inputs, oracle, E
 
 def fixtures(d):
@@ -53,6 +75,7 @@ def run(root, work, profile, suite, q8=0):
         if "test result: FAILED" not in r.stdout:
             raise RuntimeError("build or harness failure")
         raise AssertionError("test failed: "+suite)
+    if suite=="aud_carregamento" and profile: captured(out)
     if suite=="aud_strides":
         compare(out,expected,q8)
 

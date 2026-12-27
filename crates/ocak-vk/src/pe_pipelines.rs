@@ -1,5 +1,5 @@
-// Adapted from Sonnet PE-AUD-02, test-only CPU dispatch stubs.
-// Harness de auditoria (NÃO faz parte do candidato). Executa Pipelines::create real com um
+// Adapted from Claude PE-AUD-02, test-only CPU dispatch stubs.
+// Harness de auditoria adaptado. Executa Pipelines::create real com um
 // ash::Device cujas funções são stubs em CPU: sem driver, sem GPU, sem dispositivo.
 use super::*;
 use ash::vk::{self, Handle};

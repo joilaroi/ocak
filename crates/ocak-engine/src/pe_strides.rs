@@ -1,5 +1,5 @@
-// Adapted from Sonnet PE-AUD-02. Fixture data generated offline.
-// Harness de auditoria (não faz parte do candidato). Carrega o GGUF sintético e chama ffn_routed_batch.
+// Adapted from Claude PE-AUD-02. Fixture data generated offline.
+// Harness de auditoria adaptado. Carrega o GGUF sintético e chama ffn_routed_batch.
 use super::*;
 #[test]
 #[ignore = "needs synthetic GGUF from polaris/host.py"]

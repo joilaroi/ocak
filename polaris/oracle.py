@@ -1,4 +1,4 @@
-# Adapted from Sonnet PE-AUD-02. Source retained in the audit package.
+# Adapted from Claude PE-AUD-02. Source retained in the audit package.
 """gen DIR | cmp DIR RESULT_DIR : GGUF sintético qwen4exp (1 camada) e oráculo independente do FFN routed (NumPy, f64)."""
 import sys,struct,numpy as np,pathlib
 E,NE,NU,FF=64,8,3,32
