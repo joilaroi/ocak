@@ -3506,7 +3506,7 @@ impl Qwen4VkExec {
         self.check_ready()?;
         if cfg!(feature = "polaris-fp32") && (!self.rows.is_empty() || self.vbt != 0
             || inputs.is_empty() || inputs.len() > self.pb
-            || pos0.checked_add(inputs.len()).is_none_or(|end| end > self.max_ctx)
+            || pos0.checked_add(inputs.len()).is_none_or(|end| end > self.cap)
             || std::env::var_os("OCAK_QWEN4_LAYERS").is_some())
         {
             return Err(EngineError::Unsupported("Polaris requires one full target sequence within capacity".into()));
