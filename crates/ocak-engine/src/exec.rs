@@ -354,6 +354,10 @@ pub trait Executor: Send {
     fn import_linear_state(&mut self, _data: &[u8]) -> Result<bool, EngineError> {
         Ok(false)
     }
+    fn import_linear_prefix(&mut self, data: &[u8], _prefix: &[u32]) -> Result<bool, EngineError> {
+        self.check_ready()?;
+        self.import_linear_state(data)
+    }
     /// Optional shared Vulkan context + lm_head weight for GPU-accelerated MTP drafting.
     #[cfg(feature = "vulkan")]
     fn mtp_gpu_shared(

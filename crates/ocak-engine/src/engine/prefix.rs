@@ -521,6 +521,7 @@ impl NativeEngine {
     }
 
     pub(super) fn match_prefix_for_prompt(&mut self, tokens: &[u32]) -> Result<(usize, Vec<u32>), EngineError> {
+        self.exec.check_ready()?;
         let hybrid = self.cfg.is_hybrid;
         if hybrid && !self.rec_ok {
             self.swap_in_parked(tokens)?;
@@ -534,7 +535,7 @@ impl NativeEngine {
                 // sequence; it does extend the previous prompt, whose end-of-prefill state was kept.
                 if let Some((st, blob)) = &snap {
                     let n = st.iter().zip(tokens).take(limit).take_while(|(a, b)| a == b).count();
-                    if n > 0 && n == st.len() && self.exec.import_linear_state(blob)? {
+                    if n > 0 && n == st.len() && n <= lcp && self.exec.import_linear_prefix(blob, st)? {
                         if turn_snap_arch(&self.cfg.arch) {
                             self.linear_snap = snap;
                         }

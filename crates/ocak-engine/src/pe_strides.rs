@@ -46,3 +46,29 @@ fn pe_cpu_rebuild() {
         }
     }
 }
+
+#[test]
+#[ignore = "needs synthetic GGUF from polaris/host.py"]
+fn pe_cpu_branch() {
+    let path = std::env::var("AUD_IN").unwrap() + "/gateQ8_upQ4.gguf";
+    let make = || Qwen4Exec::new(Arc::new(GgufFile::open(&path).unwrap()), 64).unwrap();
+    let mut ex = make();
+    for (i,t) in [1,2].into_iter().enumerate() { ex.step(t,i,true).unwrap(); }
+    let prefix = ex.state_clone();
+    for tail in [[3,4],[5,6],[3,4]] {
+        let mut copy = prefix.clone();
+        ex.swap_state(&mut copy);
+        let mut fresh = make();
+        for (i,t) in [1,2].into_iter().chain(tail).enumerate() {
+            fresh.step(t,i,true).unwrap();
+            if i>=2 {
+                ex.step(t,i,true).unwrap();
+                assert_eq!(fresh.logits,ex.logits);
+            }
+        }
+    }
+    ex.reset_recurrent().unwrap();
+    assert!(ex.cpu_snapshot().0.is_empty());
+    assert!(ex.st.kv_k.iter().all(Vec::is_empty));
+    assert!(ex.st.kv_v.iter().all(Vec::is_empty));
+}

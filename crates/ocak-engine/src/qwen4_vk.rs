@@ -1307,7 +1307,7 @@ impl Qwen4VkExec {
         };
         let mut ex = Self {
             admission,
-            route_status: zeros(&ctx, 8)?,
+            route_status: zeros(&ctx, 2)?,
             invalid: false,
             cpu,
             ctx,
@@ -3506,7 +3506,7 @@ impl Qwen4VkExec {
         self.check_ready()?;
         if cfg!(feature = "polaris-fp32") && (!self.rows.is_empty() || self.vbt != 0
             || inputs.is_empty() || inputs.len() > self.pb
-            || pos0.checked_add(inputs.len()).is_none_or(|end| end > self.cap)
+            || pos0.checked_add(inputs.len()).is_none_or(|end| end > self.max_ctx)
             || std::env::var_os("OCAK_QWEN4_LAYERS").is_some())
         {
             return Err(EngineError::Unsupported("Polaris requires one full target sequence within capacity".into()));
@@ -4017,6 +4017,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.check_ready()?;
         if cfg!(feature = "polaris-fp32") {
             return Ok(false);
         }
@@ -4045,6 +4046,7 @@ impl Executor for Qwen4VkExec {
     // fresh set it was allocated with becomes the working one), `load` / `save` around a single-slot step swap its
     // set in and back out.
     fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.check_ready()?;
         let mut set = self
             .slots
             .get_mut(id)
@@ -4060,6 +4062,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        self.check_ready()?;
         if len == 0 || len > self.cap {
             return Ok(false);
         }
@@ -4080,15 +4083,24 @@ impl Executor for Qwen4VkExec {
     }
 
     fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.check_ready()?;
         let Some((len, set)) = self.parked.get_mut(id).and_then(Option::take) else {
             return Ok(false);
         };
-        self.ensure_cap(len + 1)?;
-        self.copy_seq(&set, false)?;
-        let mut cpu = set.cpu;
-        self.cpu.swap_state(&mut cpu);
-        self.pending_mtp_warm.clear();
-        Ok(true)
+        self.invalid = true;
+        let result = (|| -> Result<_, EngineError> {
+            self.ensure_cap(len + 1)?;
+            self.copy_seq(&set, false)?;
+            let mut cpu = set.cpu;
+            self.cpu.swap_state(&mut cpu);
+            self.pending_mtp_warm.clear();
+            Ok(true)
+        })();
+        self.invalid = result.is_err();
+        if result.is_err() {
+            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
+        }
+        result.map_err(EngineError::partial)
     }
 
     fn drop_parked(&mut self, id: usize) {
@@ -4121,6 +4133,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        self.check_ready()?;
         if steps.is_empty() || steps.iter().any(|s| !matches!(self.slots.get(s.rec_slot), Some(Some(_)))) {
             return Ok(None);
         }
@@ -4266,41 +4279,51 @@ impl Executor for Qwen4VkExec {
     /// State after verified token `k` (0-based): DeltaNet conv/SSM from the snapshots, the PLE history rebuilt from the
     /// chunk's normalized vectors. Nothing to do when `k` is the last verified token.
     fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+        self.check_ready()?;
         let bt = self.vout.1.len();
-        if k + 1 >= bt {
+        if k >= bt { return Err(EngineError::Admission("rollback outside verification".into())); }
+        if k + 1 == bt {
             return Ok(());
         }
         let Some(v) = self.ver.as_ref() else {
             return Err(EngineError::Unsupported("no verify state".into()));
         };
         // The CPU history still holds the rejected verify tokens; an export before the next forward must not see them.
-        self.cpu.cpu_drop_last(bt - k - 1);
-        let mut rec = self.ctx.try_begin().map_err(be)?;
-        let mut li = 0;
-        for l in &self.layers {
-            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
-                let (cs, ss) = (conv_state.size(), ssm_state.size());
-                rec.copy_buf_region(&v.snaps[li].0, k as u64 * cs, conv_state, 0, cs);
-                rec.copy_buf_region(&v.snaps[li].1, k as u64 * ss, ssm_state, 0, ss);
-                li += 1;
+        self.invalid = true;
+        let result = (|| -> Result<_, EngineError> {
+            self.cpu.cpu_drop_last(bt - k - 1);
+            let mut rec = self.ctx.try_begin().map_err(be)?;
+            let mut li = 0;
+            for l in &self.layers {
+                if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                    let (cs, ss) = (conv_state.size(), ssm_state.size());
+                    rec.copy_buf_region(&v.snaps[li].0, k as u64 * cs, conv_state, 0, cs);
+                    rec.copy_buf_region(&v.snaps[li].1, k as u64 * ss, ssm_state, 0, ss);
+                    li += 1;
+                }
             }
-        }
-        if self.ple_layer.is_some() {
-            let (n, streams, _, _, _, _) = self.cpu.dims();
-            let rb = (n * streams * 4) as u64;
-            let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as u64;
-            let m = k as u64 + 1; // chunk rows kept
-            let b = &self.b;
-            if m >= hl {
-                rec.copy_buf_region(&b.ple_nrm, (m - hl) * rb, &b.ple_hist, 0, hl * rb);
-            } else {
-                let keep = (hl - m) * rb;
-                rec.copy_buf_region(&v.ple_snap, m * rb, &b.ple_tmp, 0, keep);
-                rec.copy_buf_region(&b.ple_tmp, 0, &b.ple_hist, 0, keep);
-                rec.copy_buf_region(&b.ple_nrm, 0, &b.ple_hist, keep, m * rb);
+            if self.ple_layer.is_some() {
+                let (n, streams, _, _, _, _) = self.cpu.dims();
+                let rb = (n * streams * 4) as u64;
+                let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as u64;
+                let m = k as u64 + 1; // chunk rows kept
+                let b = &self.b;
+                if m >= hl {
+                    rec.copy_buf_region(&b.ple_nrm, (m - hl) * rb, &b.ple_hist, 0, hl * rb);
+                } else {
+                    let keep = (hl - m) * rb;
+                    rec.copy_buf_region(&v.ple_snap, m * rb, &b.ple_tmp, 0, keep);
+                    rec.copy_buf_region(&b.ple_tmp, 0, &b.ple_hist, 0, keep);
+                    rec.copy_buf_region(&b.ple_nrm, 0, &b.ple_hist, keep, m * rb);
+                }
             }
+            rec.finish_and_wait().map_err(be)
+        })();
+        self.invalid = result.is_err();
+        if result.is_err() {
+            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
         }
-        rec.finish_and_wait().map_err(be)
+        result.map_err(EngineError::partial)
     }
 
     fn native_mtp(&self) -> bool {
@@ -4438,6 +4461,7 @@ impl Executor for Qwen4VkExec {
 
     /// Whole-sequence state for prefix reuse: token history, PLE conv history, DeltaNet conv/SSM states.
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        self.check_ready()?;
         let (toks, _) = self.cpu.cpu_snapshot();
         let (n, streams, _, _, _, _) = self.cpu.dims();
         let hl = ((self.ple_conv.0 - 1) * self.ple_conv.1) as usize;
@@ -4464,58 +4488,52 @@ impl Executor for Qwen4VkExec {
         Ok(Some(out))
     }
 
+    fn import_linear_prefix(&mut self, data: &[u8], prefix: &[u32]) -> Result<bool, EngineError> {
+        self.check_ready()?;
+        if !matches_prefix(data, prefix) { return Ok(false); }
+        self.import_linear_state(data)
+    }
+
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
-        self.pending_mtp_warm.clear();
-        let rd = |at: usize| u64::from_le_bytes(data[at..at + 8].try_into().unwrap()) as usize;
-        if data.len() < 16 {
+        self.check_ready()?;
+        let (n, streams, _, _, _, _) = self.cpu.dims();
+        let history = if self.ple_layer.is_some() {
+            let (kernel,dilation) = self.ple_conv;
+            (kernel as usize).checked_sub(1).and_then(|k| k.checked_mul(dilation as usize))
+                .and_then(|k| k.checked_mul(streams)).and_then(|k| k.checked_mul(n))
+        } else { Some(0) };
+        let need = self.layers.iter().try_fold(0usize, |acc,l| match &l.mixer {
+            GMixer::Linear { conv_state, ssm_state, .. } =>
+                acc.checked_add(usize::try_from(conv_state.size()).ok()?)?.checked_add(usize::try_from(ssm_state.size()).ok()?),
+            _ => Some(acc),
+        });
+        let (Some(history),Some(need)) = (history,need) else { return Ok(false) };
+        let Some((toks,hist,mut at)) = decode_snapshot(data, self.cap, self.n_vocab, history, need) else {
             return Ok(false);
-        }
-        let n_toks = rd(0);
-        let mut at = 8;
-        if data.len() < at + n_toks * 4 + 8 {
-            return Ok(false);
-        }
-        let toks: Vec<u32> = data[at..at + n_toks * 4]
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        at += n_toks * 4;
-        let n_hist = rd(at);
-        at += 8;
-        if data.len() < at + n_hist * 4 {
-            return Ok(false);
-        }
-        let hist: Vec<f32> = data[at..at + n_hist * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
-            .collect();
-        at += n_hist * 4;
-        // Check the device-state size before touching anything.
-        let need: usize = self
-            .layers
-            .iter()
-            .map(|l| match &l.mixer {
-                GMixer::Linear { conv_state, ssm_state, .. } => (conv_state.size() + ssm_state.size()) as usize,
-                _ => 0,
-            })
-            .sum();
-        if data.len() != at + need {
-            return Ok(false);
-        }
-        for l in &self.layers {
-            if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
-                for st in [conv_state, ssm_state] {
-                    let sz = st.size() as usize;
-                    self.ctx.upload(st, 0, &data[at..at + sz]).map_err(be)?;
-                    at += sz;
+        };
+        self.invalid = true;
+        let result = (|| -> Result<_, EngineError> {
+            self.pending_mtp_warm.clear();
+            for l in &self.layers {
+                if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
+                    for st in [conv_state, ssm_state] {
+                        let sz = st.size() as usize;
+                        self.ctx.upload(st, 0, &data[at..at + sz]).map_err(be)?;
+                        at += sz;
+                    }
                 }
             }
+            if !hist.is_empty() {
+                self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
+            }
+            self.cpu.cpu_restore(toks, &[]);
+            Ok(true)
+        })();
+        self.invalid = result.is_err();
+        if result.is_err() {
+            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
         }
-        if !hist.is_empty() {
-            self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
-        }
-        self.cpu.cpu_restore(toks, &[]);
-        Ok(true)
+        result.map_err(EngineError::partial)
     }
 
     fn logits(&self) -> &[f32] {
@@ -4864,4 +4882,49 @@ fn pe_gpu_layout() {
     assert!(validate_gpu_layout(&mat,&WType::Q8_0).is_err());
     mat.info.n_bytes -= 1;
     assert!(validate_gpu_layout(&mat,&WType::Q4_0).is_err());
+}
+
+fn matches_prefix(data: &[u8], prefix: &[u32]) -> bool {
+    data.get(..8) == Some((prefix.len() as u64).to_le_bytes().as_slice())
+        && data[8..].chunks_exact(4).take(prefix.len())
+            .map(|w| u32::from_le_bytes(w.try_into().unwrap())).eq(prefix.iter().copied())
+}
+
+// The serialized linear state omits attention KV, which must still be live for this exact prefix.
+fn decode_snapshot(data: &[u8], cap: usize, vocab: usize, history: usize, tail: usize)
+    -> Option<(Vec<u32>, Vec<f32>, usize)> {
+    let count = |bytes: &[u8]| usize::try_from(u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?)).ok();
+    let n = count(data)?;
+    if n > cap || n > i32::MAX as usize || tail % 4 != 0 { return None; }
+    let off = n.checked_mul(4)?.checked_add(8)?;
+    if count(data.get(off..)?)? != history { return None; }
+    let start = off.checked_add(8)?;
+    let end = history.checked_mul(4)?.checked_add(start)?;
+    if end.checked_add(tail)? != data.len() { return None; }
+    let tokens: Vec<_> = data[8..off].chunks_exact(4).map(|w| u32::from_le_bytes(w.try_into().unwrap())).collect();
+    if tokens.iter().any(|&t| t as usize >= vocab) { return None; }
+    let values = data[start..].chunks_exact(4).map(|w| f32::from_le_bytes(w.try_into().unwrap()));
+    if !values.clone().all(f32::is_finite) { return None; }
+    Some((tokens,values.take(history).collect(),end))
+}
+
+#[test]
+fn pe_snapshot() {
+    let mut b = 2u64.to_le_bytes().to_vec();
+    for x in [1u32,2] { b.extend(x.to_le_bytes()); }
+    b.extend(1u64.to_le_bytes());
+    b.extend(0.5f32.to_le_bytes());
+    b.extend(1f32.to_le_bytes());
+    assert!(matches_prefix(&b,&[1,2]));
+    assert!(!matches_prefix(&b,&[1,3]));
+    assert_eq!(decode_snapshot(&b,2,3,1,4).unwrap(),(vec![1,2],vec![0.5],28));
+    for len in 0..b.len() { assert!(decode_snapshot(&b[..len],2,3,1,4).is_none()); }
+    for (cap,vocab,h,t) in [(1,3,1,4),(2,2,1,4),(2,3,0,4),(2,3,1,8)] {
+        assert!(decode_snapshot(&b,cap,vocab,h,t).is_none());
+    }
+    for at in [0,16,24,28] {
+        let mut bad = b.clone();
+        bad[at..at+4].fill(255);
+        assert!(decode_snapshot(&bad,2,3,1,4).is_none());
+    }
 }
