@@ -27,6 +27,8 @@ use ash::vk;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkError {
+    #[error("invalid copy submission: {0}")]
+    InvalidCopy(&'static str),
     #[error("vulkan load error: {0}")]
     Load(String),
     #[error("vulkan error: {0:?}")]

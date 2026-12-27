@@ -120,7 +120,10 @@ impl VkContext {
                     let _ = dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(q.main_sem).value(value));
                 }
                 let csems = [q.copy_sem];
-                let cv = [q.copy_val.load(Ordering::Acquire)];
+                let cv = {
+                    let _ring = q.ring.lock().unwrap_or_else(|e| e.into_inner());
+                    [q.copy_val.load(Ordering::Acquire)]
+                };
                 let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&csems).values(&cv), u64::MAX);
             }
         }
@@ -147,7 +150,23 @@ impl VkContext {
     /// `copy_async` with the shader copy's workgroup count given (0 = driver copy). `ocak hw --measure` uses it to
     /// time host-memory reads at full width, which is the rate kernels reading host-resident weights get.
     pub fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
-        let q = self.copyq.as_ref().expect("copy queue");
+        let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("queue unavailable"))?;
+        if wait_main > q.main_val.load(Ordering::Acquire) {
+            return Err(VkError::InvalidCopy("unreserved dependency"));
+        }
+        // No command or timeline mutation before the whole batch passes.
+        for (i, &(s, d, n)) in copies.iter().enumerate() {
+            if n == 0 { continue; }
+            if !std::ptr::eq(self, s.ctx.as_ref()) || !std::ptr::eq(self, d.ctx.as_ref())
+                || n > s.size().min(d.size()) || n % 4 != 0 {
+                return Err(VkError::InvalidCopy("context or extent"));
+            }
+            if copies.iter().enumerate().any(|(j, &(src, dst, size))| {
+                size != 0 && (src.buf == d.buf || (i != j && dst.buf == d.buf))
+            }) {
+                return Err(VkError::InvalidCopy("aliased staging buffers"));
+            }
+        }
         let dev = &self.device;
         unsafe {
             let mut ring = q.ring.lock().unwrap_or_else(|e| e.into_inner());
@@ -210,7 +229,10 @@ impl VkContext {
                 }
             }
             dev.end_command_buffer(cmd)?;
-            let val = q.copy_val.fetch_add(1, Ordering::Relaxed) + 1;
+            // Only the ring owner submits. Never publish a point before acceptance:
+            // a concurrent drain could otherwise wait forever on a rejected submission.
+            let val = q.copy_val.load(Ordering::Relaxed).checked_add(1)
+                .ok_or(VkError::InvalidCopy("timeline exhausted"))?;
             let waits = [q.main_sem];
             let wait_vals = [wait_main];
             let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -227,11 +249,8 @@ impl VkContext {
                 .command_buffers(&bufs)
                 .signal_semaphores(&sigs)
                 .push_next(&mut ts);
-            if let Err(e) = dev.queue_submit(q.queue, &[si], fence) {
-                // Nothing will signal `val`: give it back (the ring lock serializes this with other copies).
-                q.copy_val.fetch_sub(1, Ordering::Relaxed);
-                return Err(e.into());
-            }
+            dev.queue_submit(q.queue, &[si], fence)?;
+            q.copy_val.store(val, Ordering::Release);
             Ok(val)
         }
     }
