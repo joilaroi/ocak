@@ -14,9 +14,12 @@ pub fn amd_telemetry(ctx: &VkContext) -> Option<GpuTelemetry> {
     if ctx.vendor_id() != AMD {
         return None;
     }
-    ocak_sysfs::amdgpu::discover_amd_gpu()
-        .map(|d| d.telemetry())
-        .filter(|t| t.vram_total_bytes > 0)
+    let selected = ctx.pci_address()?;
+    let card = ocak_sysfs::amdgpu::discover_amd_gpu()?;
+    let path = card.device_path.canonicalize().ok()?;
+    if path.file_name()?.to_str()? != selected.as_str() { return None; }
+    let tel = card.telemetry();
+    (tel.vram_total_bytes > 0).then_some(tel)
 }
 
 /// Free GPU-usable memory now: the amdgpu figure on AMD (VRAM + GTT clamped by available RAM on an APU), otherwise the

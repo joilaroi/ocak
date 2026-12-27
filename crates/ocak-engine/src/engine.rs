@@ -835,6 +835,8 @@ impl NativeEngine {
         false
     }
 
+    pub fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.exec.admission() }
+
     pub fn backend_name(&self) -> &str {
         &self.backend_name
     }

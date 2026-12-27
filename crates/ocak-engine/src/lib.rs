@@ -35,7 +35,7 @@ pub mod nemotron_h_exec;
 #[cfg(feature = "vulkan")]
 pub mod nemotron_h_vk;
 mod nn;
-mod placement_cost;
+pub mod placement_cost;
 mod router;
 pub mod qwen4_exec;
 #[cfg(feature = "hip")]
@@ -230,9 +230,5 @@ pub(crate) fn qwen4_vk_batch() -> usize {
     });
     #[cfg(not(feature = "vulkan"))]
     let vram: Option<u64> = None;
-    qwen4_vk_batch_for(vram.unwrap_or_else(|| {
-        ocak_sysfs::amdgpu::discover_amd_gpu()
-            .map(|d| d.telemetry().vram_total_bytes)
-            .unwrap_or(0)
-    }))
+    qwen4_vk_batch_for(vram.unwrap_or(0))
 }

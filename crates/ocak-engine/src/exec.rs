@@ -96,6 +96,7 @@ pub struct HipMtpShared {
 
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
+    fn admission(&self) -> Option<&crate::placement_cost::Admission> { None }
     fn check_ready(&self) -> Result<(), EngineError> { Ok(()) }
     fn name(&self) -> String;
     /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.

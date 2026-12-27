@@ -23,3 +23,91 @@ fn staging_and_admission() {
     assert_eq!(remaining(301, &[240, 24], 18, 2), Some(1));
     assert_eq!(remaining(u64::MAX, &[], 2, u64::MAX), None);
 }
+
+/// Bytes only. None is unknown, not zero. No inference about physical residency.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "vulkan", derive(serde::Serialize))]
+pub struct Admission {
+    pub uuid: [u8; 16],
+    pub heap: Option<usize>,
+    pub total: u64,
+    pub budget: Option<u64>,
+    pub usage: Option<u64>,
+    pub physical_free: Option<u64>,
+    pub margin: u64,
+    pub reserve: u64,
+    pub weights: u64,
+    pub scratch: u64,
+    pub staging: u64,
+    pub kv: u64,
+    pub other: u64,
+    pub transient: u64,
+    pub expert_limit: u64,
+    pub planned_experts: u64,
+    pub planned_host: u64,
+}
+
+impl Admission {
+    pub fn available(&self) -> Option<u64> {
+        let driver = match (self.budget, self.usage) {
+            (Some(b), Some(u)) => b.min(self.total).saturating_sub(u),
+            (None, None) => self.total,
+            _ => return None,
+        };
+        Some(driver.min(self.physical_free.unwrap_or(self.total)))
+    }
+
+    pub fn room(&self) -> Option<u64> {
+        remaining(self.available()?, &[self.margin, self.reserve, self.weights, self.scratch,
+            self.staging, self.other, self.transient], 1, self.kv)
+    }
+}
+
+/// A policy may propose movements, never routes. No implicit links or zero-copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Domain { Host, Storage, Device([u8; 16]) }
+
+#[derive(Clone, Debug)]
+pub struct Movement {
+    pub generation: u64,
+    pub source: Domain,
+    pub destination: Domain,
+    pub bytes: u64,
+    pub ready_after: u64,
+    pub estimated_ns: Option<u64>,
+}
+
+pub trait ResidencyPolicy {
+    fn propose(&self, plan: &Admission, generation: u64, active: &[u32]) -> Vec<Movement>;
+}
+
+/// Reserve simultaneous destinations without counting an in-flight eviction as free.
+pub fn admit_moves(plan: &Admission, generation: u64, fence: u64, links: &[(Domain,Domain)], moves: &[Movement]) -> Option<u64> {
+    let mut room = plan.room()?.checked_sub(plan.planned_experts)?;
+    for m in moves {
+        if m.generation != generation || m.ready_after > fence || m.bytes == 0 ||
+            m.source == m.destination || !links.contains(&(m.source, m.destination)) ||
+            m.destination != Domain::Device(plan.uuid) { return None; }
+        room = room.checked_sub(m.bytes)?;
+    }
+    Some(room)
+}
+
+#[test]
+fn pe_heap_contract() {
+    let mut a = Admission { uuid:[1;16],heap:Some(0),total:8192,budget:Some(6000),usage:Some(3000),
+        physical_free:Some(4096),margin:512,reserve:256,weights:1000,scratch:100,staging:500,
+        kv:400,other:0,transient:32,expert_limit:200,planned_experts:100,planned_host:0 };
+    assert_eq!(a.available(),Some(3000));
+    assert_eq!(a.room(),Some(200));
+    let link = (Domain::Host, Domain::Device(a.uuid));
+    let m = Movement {generation:2,source:link.0,destination:link.1,bytes:100,ready_after:3,estimated_ns:None};
+    let one = std::slice::from_ref(&m);
+    assert_eq!(admit_moves(&a,2,3,&[link],one),Some(0));
+    assert_eq!(admit_moves(&a,1,3,&[link],one),None);
+    assert_eq!(admit_moves(&a,2,2,&[link],one),None);
+    assert_eq!(admit_moves(&a,2,3,&[],one),None);
+    assert_eq!(admit_moves(&a,2,3,&[link],&[m.clone(),m]),None);
+    a.staging = u64::MAX;
+    assert_eq!(a.room(),None);
+}

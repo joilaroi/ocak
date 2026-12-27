@@ -425,6 +425,7 @@ struct RowScratch {
 }
 
 pub struct Qwen4VkExec {
+    admission: Option<crate::placement_cost::Admission>,
     route_status: Option<Buffer>,
     invalid: bool,
     cpu: Qwen4Exec,
@@ -959,22 +960,28 @@ impl Qwen4VkExec {
         let vk_free = dgpu_free(&ctx);
         let ceiling = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")?;
         let reserve = env_mb("POLARIS_VRAM_RESERVE_MIB")?.unwrap_or(0);
+        let mut admission = None;
         let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match ceiling {
             _ if cfg!(feature = "polaris-fp32") => {
                 let p = plan.as_ref().ok_or_else(|| EngineError::Unsupported("missing target memory plan".into()))?;
                 if ctx.is_integrated() || tel.as_ref().is_some_and(|t| t.is_apu()) {
                     return Err(EngineError::Unsupported("Polaris VRAM plan requires dedicated memory".into()));
                 }
-                let (free, margin) = match vk_free {
-                    Some(bytes) => (bytes, 512u64 << 20),
-                    None => (vk_vram, 1024u64 << 20),
+                let heap = ctx.local_heap_budget();
+                let physical_free = tel.as_ref().map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes));
+                let mut a = crate::placement_cost::Admission {
+                    uuid: ctx.physical_uuid(), heap: heap.map(|h| h.0), total: heap.map_or(vk_vram, |h| h.1),
+                    budget: heap.map(|h| h.2), usage: heap.map(|h| h.3), physical_free,
+                    margin: if heap.is_some() || physical_free.is_some() { 512 << 20 } else { 1024 << 20 },
+                    reserve, weights: p.dense, scratch: p.scratch, staging: p.expert_layer,
+                    kv: pe_pages(cap).checked_mul(p.page_bytes).ok_or_else(|| EngineError::Admission("KV overflow".into()))?,
+                    other: crate::qwen4_exec::Qwen4Mem::vision_reserve(&g).checked_add(mtp_vram)
+                        .ok_or_else(|| EngineError::Admission("fixed cost overflow".into()))?,
+                    transient: 0, expert_limit: 0, planned_experts: 0, planned_host: 0,
                 };
-                let costs = [margin, crate::qwen4_exec::Qwen4Mem::vision_reserve(&g),
-                    p.dense, p.scratch, p.expert_layer, mtp_vram, reserve];
-                let available = crate::placement_cost::remaining(free, &costs, pe_pages(cap), p.page_bytes)
-                    .ok_or_else(|| EngineError::Unsupported(format!(
-                        "Polaris base exceeds budget or overflows: free={free} costs={costs:?} cap={cap} page={}", p.page_bytes
-                    )))?;
+                let available = a.room().ok_or_else(|| EngineError::Admission(format!("insufficient heap: {a:?}")))?;
+                a.expert_limit = available;
+                admission = Some(a);
                 Box::new(move |c| if c == cap { available } else { 0 })
             }
             Some(v) => Box::new(move |_| v),
@@ -1094,6 +1101,25 @@ impl Qwen4VkExec {
         }
         let n_host = pi.host_set.iter().filter(|&&x| x).count();
         let (place, cached_plan) = pi.plan(vram_budget);
+        if let Some(a) = admission.as_mut() {
+            let fail = || EngineError::Admission("expert placement exceeds device or host budget".into());
+            a.expert_limit = vram_budget;
+            if room2 { a.transient = stage2_bytes; }
+            for (p, &bytes) in place.iter().zip(&pi.lbytes) {
+                let held = match *p {
+                    Place::Resident => bytes,
+                    Place::Host(slots) => {
+                        a.planned_host = a.planned_host.checked_add(bytes).ok_or_else(fail)?;
+                        (bytes / n_exp_total as u64).checked_mul(slots as u64).ok_or_else(fail)?
+                    }
+                    Place::Cpu => 0,
+                };
+                a.planned_experts = a.planned_experts.checked_add(held).ok_or_else(fail)?;
+            }
+            if a.planned_experts > vram_budget || a.planned_host > gtt_budget || a.room().is_none_or(|b| b < a.planned_experts) {
+                return Err(fail());
+            }
+        }
         eprintln!(
             "ocak: qwen4exp expert budgets: VRAM {} MiB, host-visible {} MiB; {n_host} of {n_l} layers fit host memory",
             vram_budget >> 20,
@@ -1283,6 +1309,7 @@ impl Qwen4VkExec {
             Err(_) => None,
         };
         let mut ex = Self {
+            admission,
             route_status: if cfg!(feature = "polaris-fp32") { Some(zeros(&ctx, 4)?) } else { None },
             invalid: false,
             cpu,
@@ -3926,6 +3953,7 @@ impl Qwen4VkExec {
 }
 
 impl Executor for Qwen4VkExec {
+    fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.admission.as_ref() }
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let n = self.cpu.n_expert_used().0;
         let mut t = crate::expert_cache::CacheTotals::default();

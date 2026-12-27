@@ -434,6 +434,11 @@ struct EligibleDev {
 /// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
 /// only has to be supported, not enabled). `None` without the extension or a budget.
 unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<u64> {
+    let (_, total, budget, used) = device_local_budget(instance, pd)?;
+    Some(budget.min(total).saturating_sub(used))
+}
+
+unsafe fn device_local_budget(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(usize,u64,u64,u64)> {
     let exts = instance.enumerate_device_extension_properties(pd).ok()?;
     if !exts
         .iter()
@@ -450,7 +455,7 @@ unsafe fn device_local_free(instance: &ash::Instance, pd: vk::PhysicalDevice) ->
         .enumerate()
         .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .max_by_key(|(_, h)| h.size)?;
-    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+    (budget.heap_budget[i] > 0).then(|| (i, mp.memory_heaps[i].size, budget.heap_budget[i], budget.heap_usage[i]))
 }
 
 unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<EligibleDev>, Vec<String>), VkError> {
@@ -1617,4 +1622,32 @@ fn pe_precision_policy() {
     assert_eq!(allow_pack16(0x1002), !pe, "PACK16");
     assert!(!allow_pack16(0x10de));
     assert_eq!(allow_mixed_dot(), !pe, "mixed dot");
+}
+
+impl VkContext {
+    /// Physical UUID (not the pipeline cache UUID). Always query the selected handle.
+    pub fn physical_uuid(&self) -> [u8; 16] {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        unsafe { self.instance.get_physical_device_properties2(self._phys, &mut props); }
+        id.device_uuid
+    }
+
+    /// Heap index, physical capacity, driver budget, reported process usage.
+    pub fn local_heap_budget(&self) -> Option<(usize, u64, u64, u64)> {
+        unsafe { device_local_budget(&self.instance, self._phys) }
+    }
+
+    pub fn pci_address(&self) -> Option<String> {
+        unsafe {
+            let exts = self.instance.enumerate_device_extension_properties(self._phys).ok()?;
+            if !exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_bytes() == b"VK_EXT_pci_bus_info") {
+                return None;
+            }
+            let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+            self.instance.get_physical_device_properties2(self._phys, &mut props);
+            Some(format!("{:04x}:{:02x}:{:02x}.{}", pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function))
+        }
+    }
 }

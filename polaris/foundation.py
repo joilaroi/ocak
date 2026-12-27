@@ -17,7 +17,7 @@ for guard in ("if target_only && wants_draft", "let has_dflash = !target_only &&
 require(core.index("if target_only && wants_draft") < core.index("load_draft_model(&draft_choice"), "late draft")
 require(cpu.count("crate::router::top_softmax(") == 2, "CPU route")
 require("slots.checked_mul(e)" in cpu and "n.checked_mul(nu)" in cpu, "batch size")
-require("crate::placement_cost::stage_bytes(peaks)?" in cpu and "crate::placement_cost::remaining(" in gpu,
+require("crate::placement_cost::stage_bytes(peaks)?" in cpu and "a.room()" in gpu,
         "staging")
 require("Qwen4Mem::for_vulkan" in (engine/"engine/memory.rs").read_text(), "planner")
 require("Qwen4Mem::from_gguf" in (engine/"qwen4_hip.rs").read_text(), "HIP isolation")

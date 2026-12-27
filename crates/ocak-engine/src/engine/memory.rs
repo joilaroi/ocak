@@ -222,7 +222,7 @@ fn plan_memory_with(
         let (global, swa) = kv_page_bytes_split(cfg, kv_q8, kv_pair_words, &plan.layer_swa);
         // Room for the rings once the requested context has its pages, and (dense Vulkan models, see
         // `VkExec`'s placement) without pushing layers to host memory.
-        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes)) {
+        if let (Some(free), Some(budget)) = (free_vram, vram_kv_budget(free_vram, weight_bytes, backend)) {
             let pages = (max_ctx.div_ceil(PAGE_TOKENS) as u64 + 16) * global;
             let mut room = budget.saturating_sub(pages);
             if matches!(backend, BackendKind::Vulkan) && cfg.moe.is_none() {
@@ -274,7 +274,7 @@ fn plan_memory_with(
         let budget = if host_budget {
             host_kv_budget()
         } else {
-            vram_kv_budget(free_vram, weight_bytes)
+            vram_kv_budget(free_vram, weight_bytes, backend)
         };
         if let Some(budget) = budget {
             let budget = budget.saturating_sub(budget_offset);
@@ -442,11 +442,6 @@ pub(super) fn placement_free_vram(backend: BackendKind) -> Option<u64> {
     if matches!(backend, BackendKind::Vulkan) {
         let devs = ocak_vk::VkContext::list_devices().ok()?;
         let d = devs.get(ocak_vk::VkContext::selected_device_index(&devs).ok()?)?;
-        if d.vendor_id == 0x1002 {
-            if let Some(f) = vram_total_free() {
-                return Some(f);
-            }
-        }
         let free = d.vram_free.unwrap_or_else(|| d.vram_bytes.saturating_sub(768 << 20));
         // An integrated GPU's heap is system RAM.
         return Some(if d.discrete { free } else { crate::gpu_mem::clamp_to_host(free) });
@@ -650,8 +645,14 @@ fn cap_kv_pages_for_vulkan_fixed(n_pages: usize, max_ctx: usize, page_bytes: u64
 }
 
 /// KV budget: the free GPU memory at load (`placement_free_vram`) less the weights and a margin (512 MiB on an AMD APU).
-fn vram_kv_budget(free: Option<u64>, weight_bytes: u64) -> Option<u64> {
-    let apu = ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu());
+fn vram_kv_budget(free: Option<u64>, weight_bytes: u64, backend: BackendKind) -> Option<u64> {
+    let apu = if matches!(backend, BackendKind::Vulkan) {
+        let devices = crate::list_gpu_devices();
+        crate::resolve_gpu_index(&devices, crate::preferred_gpu().as_deref()).ok()
+            .and_then(|i| devices.iter().find(|d| d.index == i)).is_some_and(|d| !d.discrete)
+    } else {
+        ocak_sysfs::amdgpu::discover_amd_gpu().is_some_and(|d| d.telemetry().is_apu())
+    };
     let margin = if apu { 512 << 20 } else { 768 << 20 };
     Some(free?.saturating_sub(weight_bytes).saturating_sub(margin))
 }
