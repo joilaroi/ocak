@@ -779,11 +779,13 @@ mod tests {
         let unused = p.alloc_page().unwrap();
         p.insert_prefix(&a, &[old]);
         p.insert_prefix(&b, &[other]);
-        p.release(&[old, other, unused]);
+        p.release(&[old, unused]);
         let m = p.match_prefix(&a);
         p.release(&m.pages);
         let node = p.pages[old as usize].node_id.unwrap();
-        p.insert_prefix(&a, &[other]); // already bound
+        p.insert_prefix(&a, &[other]); // already bound and still referenced
+        assert_eq!(p.nodes[node].page, old);
+        p.release(&[other]);
         p.insert_prefix(&a, &[unused]); // unowned
         assert_eq!(p.nodes[node].page, old);
         assert_eq!(p.evict_prot.len(), 1);
