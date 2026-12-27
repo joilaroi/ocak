@@ -231,6 +231,23 @@ impl RadixPager {
         self.free_nodes.push(nid);
     }
 
+    /// Lets the node use `copy`, a page in use that was computed for the same tokens, when nobody uses the node's own page,
+    /// which becomes free. Otherwise it would stay taken as long as `copy`'s sequence runs: a node with children cannot be
+    /// evicted, and the sequence's next pages become its children.
+    fn adopt_copy(&mut self, nid: usize, copy: PageId) {
+        let old = self.nodes[nid].page;
+        let c = &self.pages[copy as usize];
+        if copy == old || self.pages[old as usize].refcount > 0 || c.refcount == 0 || c.node_id.is_some() {
+            return;
+        }
+        let hits = self.pages[old as usize].hits;
+        self.pages[copy as usize].hits = hits;
+        self.pages[copy as usize].node_id = Some(nid);
+        self.nodes[nid].page = copy;
+        self.pages[old as usize].node_id = None;
+        self.free_list.push(old);
+    }
+
     pub fn insert_prefix(&mut self, tokens: &[u32], pages: &[PageId]) {
         let full = (tokens.len() / PAGE_TOKENS).min(pages.len());
         let mut cur: Option<usize> = None;
@@ -242,6 +259,7 @@ impl RadixPager {
             };
             if let Some(nid) = existing {
                 let t = self.tick();
+                self.adopt_copy(nid, pages[i]);
                 let pid = self.nodes[nid].page;
                 self.pages[pid as usize].last_access = t;
                 self.sync_evictable(nid);
@@ -749,6 +767,74 @@ mod tests {
 
     fn seq(base: u32, len: usize) -> Vec<u32> {
         (0..len as u32).map(|i| base + i).collect()
+    }
+
+    #[test]
+    fn recompute_preserves_owner_tier_and_exact_free_list() {
+        let mut p = RadixPager::new(4);
+        let a = seq(5, PAGE_TOKENS);
+        let b = seq(100, PAGE_TOKENS);
+        let old = p.alloc_page().unwrap();
+        let other = p.alloc_page().unwrap();
+        let unused = p.alloc_page().unwrap();
+        p.insert_prefix(&a, &[old]);
+        p.insert_prefix(&b, &[other]);
+        p.release(&[old, other, unused]);
+        let m = p.match_prefix(&a);
+        p.release(&m.pages);
+        let node = p.pages[old as usize].node_id.unwrap();
+        p.insert_prefix(&a, &[other]); // already bound
+        p.insert_prefix(&a, &[unused]); // unowned
+        assert_eq!(p.nodes[node].page, old);
+        assert_eq!(p.evict_prot.len(), 1);
+        let copy = p.alloc_page().unwrap();
+        p.insert_prefix(&a, &[copy]);
+        p.insert_prefix(&a, &[copy]);
+        assert!(p.evict_prot.is_empty());
+        assert_eq!(p.pages[copy as usize].hits, 1);
+        assert_eq!(p.free_list.iter().filter(|&&id| id == old).count(), 1);
+        assert_eq!(p.alloc_page(), Some(old));
+        p.release(&[copy, old]);
+        assert_eq!(p.evict_prot.len(), 1);
+        let ids: BTreeSet<_> = (0..4).map(|_| p.alloc_page().unwrap()).collect();
+        assert_eq!(ids.len(), 4);
+        assert_eq!(p.alloc_page(), None);
+    }
+
+    #[test]
+    fn a_recomputed_prefix_does_not_take_pages_twice() {
+        // 6 pages. A 4-page sequence is cached; the next one resumes after its first page and computes the others again.
+        let mut p = RadixPager::new(6);
+        let t = seq(100, 4 * PAGE_TOKENS);
+        let first: Vec<_> = (0..4).map(|_| p.alloc_page().unwrap()).collect();
+        p.insert_prefix(&t, &first);
+        p.release(&first);
+        let m = p.match_prefix(&t);
+        p.release(&m.pages[1..]);
+        let mut pages = m.pages[..1].to_vec();
+        while pages.len() < 4 {
+            pages.push(p.alloc_page().unwrap());
+        }
+        p.insert_prefix(&t, &pages);
+        // Room for two pages more, and the tree points at the pages in use.
+        for i in 4..6u32 {
+            pages.push(p.alloc_page().expect("free page"));
+            let longer: Vec<u32> = t.iter().copied().chain(seq(900, (i as usize - 3) * PAGE_TOKENS)).collect();
+            p.insert_prefix(&longer, &pages);
+        }
+        assert!(p.alloc_page().is_none());
+        let m = p.match_prefix(&t);
+        assert_eq!(m.pages, pages[..4]);
+        p.release(&m.pages);
+        p.release(&pages);
+        // A page that another sequence uses stays in the tree.
+        let held = p.match_prefix(&t);
+        let mut other: Vec<_> = (0..2).map(|_| p.alloc_page().unwrap()).collect();
+        p.insert_prefix(&t[..2 * PAGE_TOKENS], &other);
+        assert_eq!(p.match_prefix(&t).pages, held.pages);
+        p.release(&other);
+        other.clear();
+        assert_eq!(p.free_pages(), 2);
     }
 
     #[test]
