@@ -83,7 +83,7 @@ pub trait ResidencyPolicy {
 
 /// Reserve simultaneous destinations without counting an in-flight eviction as free.
 pub fn admit_moves(plan: &Admission, generation: u64, fence: u64, links: &[(Domain,Domain)], moves: &[Movement]) -> Option<u64> {
-    let mut room = plan.room()?.checked_sub(plan.planned_experts)?;
+    let mut room = plan.room()?.min(plan.expert_limit).checked_sub(plan.planned_experts)?;
     for m in moves {
         if m.generation != generation || m.ready_after > fence || m.bytes == 0 ||
             m.source == m.destination || !links.contains(&(m.source, m.destination)) ||
@@ -110,4 +110,50 @@ fn pe_heap_contract() {
     assert_eq!(admit_moves(&a,2,3,&[link],&[m.clone(),m]),None);
     a.staging = u64::MAX;
     assert_eq!(a.room(),None);
+}
+
+/// Resolve state and payload share the same device budget. Physical allocation
+/// granularity and driver overhead are separate from these logical bytes.
+pub fn cache_bytes(experts: usize, slots: usize, payload: u64) -> Option<u64> {
+    if experts == 0 || payload == 0 || slots > experts.min(128) {
+        return None;
+    }
+    if slots == 0 {
+        return Some(0);
+    }
+    let table = (experts as u64).checked_add(4 + 2 * slots as u64)?.checked_mul(4)?;
+    payload.checked_mul(slots as u64)?.checked_add(table)
+}
+
+pub fn uniform_slots(room: u64, layers: usize, experts: usize, largest: u64) -> usize {
+    if layers == 0 || largest == 0 {
+        return 0;
+    }
+    let fixed = cache_bytes(experts, 1, largest).and_then(|b| b.checked_sub(largest + 8));
+    let Some(left) = fixed.and_then(|f| (room / layers as u64).checked_sub(f)) else { return 0 };
+    (left / (largest + 8)).min(experts.min(128) as u64) as usize
+}
+
+/// Validate a complete gate/up/down transfer before recording its first tensor.
+pub fn stage_triplet(strides: [u64; 3], count: u64, src: [u64; 3], dst: [u64; 3]) -> Option<[u64; 3]> {
+    let mut bytes = [0; 3];
+    for i in 0..3 {
+        let n = strides[i].checked_mul(count)?;
+        if n == 0 || n % 4 != 0 || n > src[i].min(dst[i]) {
+            return None;
+        }
+        bytes[i] = n;
+    }
+    Some(bytes)
+}
+
+#[test]
+fn placement_edges() {
+    assert_eq!(cache_bytes(256, 8, 10), Some(1184));
+    assert_eq!(uniform_slots(2367, 2, 256, 10), 7);
+    assert_eq!(uniform_slots(2368, 2, 256, 10), 8);
+    assert_eq!(uniform_slots(u64::MAX, 1, 16, u64::MAX), 0);
+    assert_eq!(stage_triplet([8, 4, 12], 3, [24, 12, 36], [24, 12, 36]), Some([24, 12, 36]));
+    assert_eq!(stage_triplet([8, 4, 12], 3, [24, 12, 36], [24, 12, 35]), None);
+    assert_eq!(stage_triplet([4, 4, u64::MAX], 4, [u64::MAX; 3], [u64::MAX; 3]), None);
 }

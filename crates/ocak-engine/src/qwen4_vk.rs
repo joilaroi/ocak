@@ -733,6 +733,14 @@ enum Place {
     Cpu,
 }
 
+fn transfer_sizes(e: &GExp, st: &[Buffer; 3], count: u64) -> Result<[u64; 3], EngineError> {
+    crate::placement_cost::stage_triplet(
+        [e.g_slice, e.u_slice, e.d_slice], count,
+        [e.gate.buf.size(), e.up.buf.size(), e.down.buf.size()],
+        [st[0].size(), st[1].size(), st[2].size()],
+    ).ok_or_else(|| EngineError::Backend("invalid staging extent".into()))
+}
+
 /// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
 /// optional VRAM cache otherwise.
 fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_total: usize) -> Result<Option<GExp>, EngineError> {
@@ -781,6 +789,7 @@ struct PlanInputs {
     /// Layers that live in host memory (the largest ones that fit the host-visible budget).
     host_set: Vec<bool>,
     max_expert_bytes: u64,
+    experts: usize,
     gtt_budget: u64,
     cache_off: bool,
     min_slots: usize,
@@ -816,6 +825,7 @@ impl PlanInputs {
             lbytes,
             host_set,
             max_expert_bytes,
+            experts: n_exp_total,
             gtt_budget,
             cache_off: std::env::var("OCAK_EXPERT_CACHE").is_ok_and(|v| v == "0"),
             min_slots,
@@ -833,11 +843,7 @@ impl PlanInputs {
         let resident_bytes: u64 = (0..n_l).filter(|&i| !self.host_set[i]).map(|i| self.lbytes[i]).sum();
         let cached_plan = {
             let left = vram_budget.saturating_sub(resident_bytes);
-            let slots = if n_host > 0 {
-                (left / (n_host as u64 * self.max_expert_bytes.max(1))) as usize
-            } else {
-                0
-            };
+            let slots = crate::placement_cost::uniform_slots(left, n_host, self.experts, self.max_expert_bytes);
             (!self.cache_off && vram_budget < self.lbytes.iter().sum::<u64>() && resident_bytes <= vram_budget && slots.min(128) >= self.min_slots)
                 .then(|| slots.min(128))
         };
@@ -1084,14 +1090,20 @@ impl Qwen4VkExec {
             return Err(EngineError::Unsupported("unsupported GPU router geometry".into()));
         }
         let n_l = layers_w.len();
-        let mut pi = PlanInputs::new(
-            layers_w
-                .iter()
-                .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
-                .collect(),
-            n_exp_total,
-            gtt_budget,
-        );
+        let mut sizes = Vec::with_capacity(n_l);
+        let mut total = 0u64;
+        for l in layers_w.iter() {
+            let f = &l.ffn;
+            let parts = [f.gate_exps.info.n_bytes, f.up_exps.info.n_bytes, f.down_exps.info.n_bytes];
+            if parts.iter().any(|&v| v == 0 || v % n_exp_total as u64 != 0) {
+                return Err(EngineError::Admission("invalid expert extent".into()));
+            }
+            let bytes = parts.into_iter().try_fold(0u64, u64::checked_add)
+                .ok_or_else(|| EngineError::Admission("expert layer overflow".into()))?;
+            total = total.checked_add(bytes).ok_or_else(|| EngineError::Admission("expert model overflow".into()))?;
+            sizes.push(bytes);
+        }
+        let mut pi = PlanInputs::new(sizes, n_exp_total, gtt_budget);
         pi.min_slots = pi.min_slots.max(fanout);
         if cfg!(feature = "polaris-fp32") {
             eprintln!("PE-A02 cap={cap} pages={n_pages} vram_experts={vram_budget} gtt_experts={gtt_budget} reserve={reserve} min_slots={}", pi.min_slots);
@@ -1107,7 +1119,7 @@ impl Qwen4VkExec {
                     Place::Resident => bytes,
                     Place::Host(slots) => {
                         a.planned_host = a.planned_host.checked_add(bytes).ok_or_else(fail)?;
-                        (bytes / n_exp_total as u64).checked_mul(slots as u64).ok_or_else(fail)?
+                        crate::placement_cost::cache_bytes(n_exp_total, slots, bytes / n_exp_total as u64).ok_or_else(fail)?
                     }
                     Place::Cpu => 0,
                 };
@@ -3304,8 +3316,9 @@ impl Qwen4VkExec {
             let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
-                    rec.copy_buf_bytes(&e.gate.buf, &st[0], e.g_slice * n_exp as u64);
-                    rec.copy_buf_bytes(&e.up.buf, &st[1], e.u_slice * n_exp as u64);
+                    let bytes = transfer_sizes(e, st, u64::from(n_exp))?;
+                    rec.copy_buf_bytes(&e.gate.buf, &st[0], bytes[0]);
+                    rec.copy_buf_bytes(&e.up.buf, &st[1], bytes[1]);
                     (&st[0], &st[1], &st[2])
                 }
                 _ => (&e.gate.buf, &e.up.buf, &e.down.buf),
@@ -3671,6 +3684,11 @@ impl Qwen4VkExec {
             _ => Vec::new(),
         };
         let stage_sets: [Option<&[Buffer; 3]>; 2] = [self.stage.as_ref(), self.stage2.as_ref()];
+        // Validate the entire ring before reserving any timeline point.
+        let extents = host.iter().enumerate().map(|(k, &il)| {
+            transfer_sizes(self.layers[il].exp.as_ref().expect("host layer"),
+                stage_sets[k % 2].expect("staging set"), n_exp as u64)
+        }).collect::<Result<Vec<_>, _>>()?;
         let base = if host.is_empty() {
             0
         } else {
@@ -3680,12 +3698,12 @@ impl Qwen4VkExec {
         let issue = |k: usize, wait_main: u64| -> Result<u64, EngineError> {
             let e = self.layers[host[k]].exp.as_ref().expect("host layer");
             let st = stage_sets[k % 2].expect("staging set");
-            let ne = n_exp as u64;
+            let [gate, up, down] = extents[k];
             ctx.copy_async(
                 &[
-                    (&e.gate.buf, &st[0], e.g_slice * ne),
-                    (&e.up.buf, &st[1], e.u_slice * ne),
-                    (&e.down.buf, &st[2], e.d_slice * ne),
+                    (&e.gate.buf, &st[0], gate),
+                    (&e.up.buf, &st[1], up),
+                    (&e.down.buf, &st[2], down),
                 ],
                 wait_main,
             )
@@ -4838,9 +4856,9 @@ fn polaris_pages_and_slots() {
     let mut p = PlanInputs::new(vec![2560], 256, 2560);
     p.cache_off = false;
     p.min_slots = 8;
-    assert_eq!(p.plan(79).1, None);
-    assert_eq!(p.plan(80).1, Some(8));
-    assert_eq!(p.plan(2000).1, Some(128));
+    assert_eq!(p.plan(1183).1, None);
+    assert_eq!(p.plan(1184).1, Some(8));
+    assert_eq!(p.plan(2000).1, Some(53));
     p.min_slots = 129;
     assert_eq!(p.plan(2000).1, None);
 }
