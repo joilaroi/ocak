@@ -808,7 +808,7 @@ impl InklingExec {
                 let _ = (b_gu, b_dn);
                 if ex.gu_stride % 16 == 0 && ex.dn_stride % 16 == 0 {
                     let n = cache_slots;
-                    let st_words = 1 + n_expert + 2 * n + 2;
+                    let st_words = 1 + n_expert + 2 * n + 3;
                     if let (Ok(gu), Ok(dn), Ok(state)) = (
                         c.create_device_buffer((n * ex.gu_stride) as u64),
                         c.create_device_buffer((n * ex.dn_stride) as u64),
@@ -2911,7 +2911,7 @@ impl Executor for InklingExec {
         let mut any = false;
         for ca in self.phys.iter().filter_map(|p| p.exps.cache.as_ref()) {
             let bytes = (ca.gu.size() + ca.dn.size()) / ca.slots.max(1) as u64;
-            t.add(crate::expert_cache::read_counters(c, &ca.state, self.n_expert, ca.slots), bytes);
+            t.account(crate::expert_cache::read_counters(c, &ca.state, self.n_expert, ca.slots), bytes);
             any = true;
         }
         any.then_some(t)
@@ -3085,16 +3085,16 @@ impl InklingExec {
         let (mut core, mut outer) = ([0u64; 2], [0u64; 2]);
         for (i, p) in self.phys.iter().enumerate() {
             let Some(cache) = &p.exps.cache else { continue };
-            let mut v = [0u32; 2];
+            let mut v = [0u32; 3];
             let off = ((1 + self.n_expert + 2 * cache.slots as usize) * 4) as u64;
-            let _ = c.download(&cache.state, off, bytemuck::cast_slice_mut(&mut v));
+            if c.download(&cache.state, off, bytemuck::cast_slice_mut(&mut v)).is_err() || v.contains(&u32::MAX) { return; }
             let t = if (self.core_start..self.core_end).contains(&i) {
                 &mut core
             } else {
                 &mut outer
             };
             t[0] += v[0] as u64;
-            t[1] += v[1] as u64;
+            t[1] += v[1] as u64 + v[2] as u64;
         }
         let rate = |t: [u64; 2]| 100.0 * t[0] as f64 / (t[0] + t[1]).max(1) as f64;
         eprintln!(

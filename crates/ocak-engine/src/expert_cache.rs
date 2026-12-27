@@ -10,35 +10,60 @@ use ocak_vk::{Buffer, Recorder, VkContext};
 #[cfg(any(feature = "vulkan", feature = "hip"))]
 use std::sync::Arc;
 
-/// Running totals of a model's expert caches since load: lookups that hit, lookups that missed, and the expert bytes
-/// the misses copied in from host memory (over PCIe on a discrete GPU).
+/// Lifetime of the current caches only. Logical payload, never bus telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CacheTotals {
     pub hits: u64,
     pub misses: u64,
+    pub deduplicated: u64,
     pub fill_bytes: u64,
+    pub incomplete: bool,
 }
 
 impl CacheTotals {
-    /// Adds one layer's (hits, misses) for experts of `expert_bytes`.
-    pub fn add(&mut self, (hits, misses): (u64, u64), expert_bytes: u64) {
-        self.hits += hits;
-        self.misses += misses;
-        self.fill_bytes += misses * expert_bytes;
+    pub fn account(&mut self, counts: Option<[u32; 3]>, bytes: u64) {
+        let Some([h, m, d]) = counts.filter(|v| !v.contains(&u32::MAX)) else {
+            self.incomplete = true;
+            return;
+        };
+        let next = || Some(Self {
+            hits: self.hits.checked_add(h.into())?,
+            misses: self.misses.checked_add(m.into())?,
+            deduplicated: self.deduplicated.checked_add(d.into())?,
+            fill_bytes: self.fill_bytes.checked_add(bytes.checked_mul(m.into())?)?,
+            incomplete: self.incomplete,
+        });
+        if let Some(t) = next() {
+            *self = t;
+        } else {
+            self.incomplete = true;
+        }
     }
 }
 
-/// Word offset of the (hits, misses) counters in a cache's state buffer (after the id map and the slot lists).
+#[test]
+fn separate_prior_hits_from_collapsed_fills() {
+    let mut t = CacheTotals::default();
+    t.account(Some([2, 1, 3]), 64);
+    assert_eq!((t.hits, t.misses, t.deduplicated, t.fill_bytes), (2, 1, 3, 64));
+    for v in [None, Some([0, u32::MAX, 0]), Some([1, 2, 3])] {
+        let mut a = t;
+        a.account(v, u64::MAX);
+        assert!(a.incomplete);
+        assert_eq!(a.hits, 2);
+    }
+}
+
+#[cfg(any(feature = "hip", feature = "vulkan"))]
 fn counter_offset(n_expert: usize, slots: u32) -> usize {
     (1 + n_expert + 2 * slots as usize) * 4
 }
 
-/// (hits, misses) read from a Vulkan cache state buffer.
 #[cfg(feature = "vulkan")]
-pub fn read_counters(ctx: &VkContext, state: &Buffer, n_expert: usize, slots: u32) -> (u64, u64) {
-    let mut c = [0u32; 2];
-    let _ = ctx.download(state, counter_offset(n_expert, slots) as u64, bytemuck::cast_slice_mut(&mut c));
-    (c[0] as u64, c[1] as u64)
+pub fn read_counters(ctx: &VkContext, state: &Buffer, n_expert: usize, slots: u32) -> Option<[u32; 3]> {
+    let mut c = [0u32; 3];
+    ctx.download(state, counter_offset(n_expert, slots) as u64, bytemuck::cast_slice_mut(&mut c)).ok()?;
+    Some(c)
 }
 
 /// Most expert ids one `resolve` call can map for the decode-sized paths (tokens x experts used per token).
@@ -153,14 +178,15 @@ impl ExpertCache {
     /// None when VRAM runs out.
     pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
         let slots = slots.min(MAX_SLOTS);
-        if slice_bytes.iter().any(|b| b % 16 != 0) {
+        if slots == 0 || slots > 128 || n_expert == 0 || n_expert > u32::MAX as usize - 260 ||
+            slice_bytes.is_empty() || slice_bytes.iter().any(|&b| b == 0 || b % 16 != 0 || b > (usize::MAX / slots) as u64) {
             return None;
         }
         let bufs = slice_bytes
             .iter()
             .map(|&b| ctx.create_device_buffer(b * slots as u64).ok())
             .collect::<Option<Vec<_>>>()?;
-        let words = 1 + n_expert + 2 * slots + 2;
+        let words = 1 + n_expert + 2 * slots + 3;
         let state = ctx.create_device_buffer((words * 4) as u64).ok()?;
         ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
         Some(Self {
@@ -171,7 +197,7 @@ impl ExpertCache {
     }
 
     /// Running (hits, misses) of this layer's lookups (diagnostics; reads the GPU state).
-    pub fn stats(&self, ctx: &Arc<VkContext>, n_expert: usize) -> (u64, u64) {
+    pub fn stats(&self, ctx: &Arc<VkContext>, n_expert: usize) -> Option<[u32; 3]> {
         read_counters(ctx, &self.state, n_expert, self.slots)
     }
 
@@ -182,7 +208,7 @@ impl ExpertCache {
 
     /// Adds this layer's counters to `t`.
     pub fn add_to(&self, t: &mut CacheTotals, ctx: &Arc<VkContext>, n_expert: usize) {
-        t.add(self.stats(ctx, n_expert), self.expert_bytes());
+        t.account(self.stats(ctx, n_expert), self.expert_bytes());
     }
 
     /// Records the lookup and copies for `count` routed ids (`ids`): afterwards `slot_ids` holds each id's slot and
@@ -314,27 +340,30 @@ pub struct HipExpertCache {
 impl HipExpertCache {
     /// Adds this layer's (hits, misses) and fill bytes to `t` (reads the GPU state).
     pub fn add_to(&self, t: &mut CacheTotals, n_expert: usize) {
-        let mut c = [0u32; 2];
+        let mut c = [0u32; 3];
         if self
             .state
             .download_at(counter_offset(n_expert, self.slots), bytemuck::cast_slice_mut(&mut c))
             .is_ok()
         {
             let bytes = self.bufs.iter().map(|b| b.size() as u64).sum::<u64>() / self.slots.max(1) as u64;
-            t.add((c[0] as u64, c[1] as u64), bytes);
+            t.account(Some(c), bytes);
+        } else {
+            t.incomplete = true;
         }
     }
 
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). None when VRAM runs out.
     pub fn new(ctx: &Arc<ocak_hip::HipContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
-        if slice_bytes.iter().any(|b| b % 16 != 0) {
+        if slots == 0 || slots > 128 || n_expert == 0 || n_expert > u32::MAX as usize - 260 ||
+            slice_bytes.is_empty() || slice_bytes.iter().any(|&b| b == 0 || b % 16 != 0 || b > (usize::MAX / slots) as u64) {
             return None;
         }
         let bufs = slice_bytes
             .iter()
             .map(|&b| ctx.alloc_buffer(b as usize * slots).ok())
             .collect::<Option<Vec<_>>>()?;
-        let state = ctx.alloc_buffer((1 + n_expert + 2 * slots + 2) * 4).ok()?;
+        let state = ctx.alloc_buffer((1 + n_expert + 2 * slots + 3) * 4).ok()?;
         state.zero().ok()?;
         Some(Self {
             bufs,

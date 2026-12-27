@@ -269,7 +269,7 @@ void moe_group_u32(
 // Expert cache (see ocak-vk/shaders/moe_cache_resolve.comp): maps routed expert ids to slots of a small VRAM
 // cache holding a subset of a layer's experts, LRU-evicting the rest.
 //   state[0] = use counter, state[1 .. 1+E) = table (slot + 1, 0 = absent), then owner (expert + 1) and stamp per
-//   slot, then running (hits, misses) totals. misses[0] = number of misses, then (expert, slot) pairs.
+//   slot, then running (prior hits, distinct fills, duplicate misses) totals. misses[0] = number of misses, then (expert, slot) pairs.
 extern "C" __global__ __launch_bounds__(128)
 void moe_cache_resolve(
     const u32* __restrict__ ids,
@@ -301,11 +301,12 @@ void moe_cache_resolve(
     }
     __threadfence_block();
     lds_barrier();
-    u32 nm = 0u;
+    u32 nm = 0u, duplicates = 0u;
     for (u32 i = 0u; i < n_used; i++) {
         if (pending[i] == 0u) continue;
         u32 again = state[tbl + ids[i]];
         if (again != 0u) {
+            duplicates++;
             if (tid == 0u) slot_ids[i] = again - 1u;
             continue;
         }
@@ -344,8 +345,10 @@ void moe_cache_resolve(
     if (tid == 0u) {
         misses[0] = nm;
         state[0] = clk;
-        state[stp + n_slots] += n_used - nm;
-        state[stp + n_slots + 1u] += nm;
+        u32 base = stp + n_slots;
+        state[base] += min(n_used - nm - duplicates, ~state[base]);
+        state[base + 1u] += min(nm, ~state[base + 1u]);
+        state[base + 2u] += min(duplicates, ~state[base + 2u]);
     }
 }
 
@@ -3681,7 +3684,7 @@ impl HipMoeOps {
     }
 
     /// Maps the routed `ids` (`n_used` of them) to slots of an expert cache; see `moe_cache_resolve` in the kernel
-    /// source for the `state` layout (`1 + n_expert + 2 * n_slots + 2` u32s). `misses` needs `1 + 2 * n_used` u32s.
+    /// source for the `state` layout (`1 + n_expert + 2 * n_slots + 3` u32s). `misses` needs `1 + 2 * n_used` u32s.
     pub fn moe_cache_resolve(
         &self,
         stream: &HipStream,
@@ -3693,7 +3696,10 @@ impl HipMoeOps {
         n_expert: u32,
         n_slots: u32,
     ) -> Result<(), HipError> {
-        if n_used > 32 || n_slots < n_used || n_slots > 128 {
+        let words = 4 + u64::from(n_expert) + 2 * u64::from(n_slots);
+        if n_used > 32 || n_slots < n_used || n_slots > 128 || words > u32::MAX as u64
+            || (state.size() as u64) < 4 * words || ids.size() < 4 * n_used as usize
+            || slot_ids.size() < 4 * n_used as usize || misses.size() < 4 * (1 + 2 * n_used as usize) {
             return Err(HipError::InvalidArg(format!("moe_cache_resolve n_used={n_used} n_slots={n_slots}")));
         }
         let (mut ip, mut sp, mut op, mut mp) = (

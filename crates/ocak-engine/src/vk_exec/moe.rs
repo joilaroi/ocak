@@ -13,7 +13,8 @@ impl VkExec {
         let mut per_layer = Vec::new();
         for (i, l) in self.layers.iter().enumerate() {
             if let Some(cache) = l.moe.as_ref().and_then(|mo| mo.cache.as_ref()) {
-                let (h, ms) = cache.stats(&self.ctx, m.n_expert);
+                let Some([h, m, d]) = cache.stats(&self.ctx, m.n_expert).filter(|v| !v.contains(&u32::MAX)) else { return };
+                let (h, ms) = (u64::from(h), u64::from(m) + u64::from(d));
                 hits += h;
                 misses += ms;
                 layers += 1;

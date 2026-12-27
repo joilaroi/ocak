@@ -3906,9 +3906,12 @@ impl Qwen4VkExec {
                     let (mut hits, mut misses) = (0u64, 0u64);
                     for l in &self.layers {
                         if let Some(c) = l.exp.as_ref().and_then(|e| e.cache.as_ref()) {
-                            let (h, m) = c.stats(&self.ctx, n_exp_cfg);
-                            hits += h;
-                            misses += m;
+                            let Some([prior, fills, dup]) = c.stats(&self.ctx, n_exp_cfg).filter(|v| !v.contains(&u32::MAX)) else {
+                                (hits, misses) = (0, 0);
+                                break;
+                            };
+                            hits += u64::from(prior);
+                            misses += u64::from(fills) + u64::from(dup);
                         }
                     }
                     if hits + misses > 0 {

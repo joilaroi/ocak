@@ -3251,7 +3251,7 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
     let src_dn = c.create_gtt_buffer_from_slice(bytemuck::cast_slice(&src_dn_data)).unwrap();
     let dst_gu = c.create_device_buffer((n_slots * gu_words * 4) as u64).unwrap();
     let dst_dn = c.create_device_buffer((n_slots * dn_words * 4) as u64).unwrap();
-    let state_words = 1 + n_exp + 2 * n_slots;
+    let state_words = 1 + n_exp + 2 * n_slots + 3;
     let state = c.create_device_buffer((state_words * 4) as u64).unwrap();
     c.upload(&state, 0, bytemuck::cast_slice(&vec![0u32; state_words])).unwrap();
     let bids = c.create_device_buffer((n_used * 4) as u64).unwrap();
@@ -3266,7 +3266,8 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
         seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
         (seed >> 33) as usize
     };
-    let mut total_miss = 0;
+    let mut total_miss = 0u32;
+    let mut expected = [0u32; 3];
     for step in 0..300 {
         // Skewed routing so there are plenty of hits and misses.
         let mut ids: Vec<usize> = Vec::new();
@@ -3294,6 +3295,8 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
                 stamp[s] = (stamp[s].max(clock) + 4).min(clock + 16);
             }
         }
+        expected[0] += (n_used - pending.len()) as u32;
+        let before = total_miss;
         for &i in &pending {
             if let Some(s) = table[ids[i]] {
                 want[i] = s;
@@ -3326,6 +3329,12 @@ fn expert_cache_case(n_exp: usize, n_used: usize, n_slots: usize, dups: bool) {
             n_used as u32,
         );
         rec.finish_and_wait().unwrap();
+        expected[1] = total_miss;
+        expected[2] += pending.len() as u32 - (total_miss - before);
+        let mut counts = [0u32; 3];
+        let off = 4 * (1 + n_exp + 2 * n_slots);
+        c.download(&state, off as u64, bytemuck::cast_slice_mut(&mut counts)).unwrap();
+        assert_eq!(counts, expected, "cache counters step {step}");
         let mut got = vec![0u32; n_used];
         c.download(&bslots, 0, bytemuck::cast_slice_mut(&mut got)).unwrap();
         let mut gu = vec![0u32; n_slots * gu_words];

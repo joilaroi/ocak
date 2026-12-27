@@ -256,10 +256,11 @@ loopback address (protection against DNS rebinding); cross-origin browser reques
   GPU load and RAM, a GPU-load history, the tokens per second of the last request, the loaded model's backend, KV format
   and allocated context, and every model with whether it is on the GPU, asleep in RAM or only on disk). `NO_COLOR`
   turns colours off; piped output prints plain frames. For an MoE model whose experts partly live in host memory it shows the VRAM expert cache: hit
-  rate since load, MiB copied in from host memory (over PCIe on a discrete GPU), and MiB per generated token of the
-  last request seen while watching. `/v1/ocak/status` has the same counters under `active.expert_cache` (`hits`,
-  `misses`, `fill_bytes`; refreshed between requests). Qwen4 IQ4_XS on a 12 GB RX 6700 XT, short chat, warm cache:
-  93% hits, ~25-35 MiB per token.
+  rate for current allocations and logical fill MiB. In PE-A04, active.expert_cache.hits counts references
+  resident before resolve. misses counts distinct fills, deduplicated counts repeated cold requests.
+  Divide hits by the sum of all three. fill_bytes is logical payload. Cache replacement can reset counters.
+  A failed or saturated sample is omitted. Rebuild shaders and host together (three counter words).
+  Historical measurements under the previous counting rule are not comparable.
 
 ## Power management
 

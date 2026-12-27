@@ -1379,9 +1379,12 @@ impl NemoChonkVkExec {
                         ..
                     } = &l.ffn
                     {
-                        let (a, b) = c.stats(&self.ctx, self.cfg.n_expert);
-                        h += a;
-                        m += b;
+                        let Some([prior, fills, dup]) = c.stats(&self.ctx, self.cfg.n_expert).filter(|v| !v.contains(&u32::MAX)) else {
+                            (h, m) = (0, 0);
+                            break;
+                        };
+                        h += u64::from(prior);
+                        m += u64::from(fills) + u64::from(dup);
                     }
                 }
                 if h + m > 0 {

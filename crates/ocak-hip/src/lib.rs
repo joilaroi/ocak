@@ -972,7 +972,7 @@ mod tests {
             let src_b = ctx.host_mapped_buffer_from_slice(&src_b_data).unwrap();
             let dst_a = ctx.alloc_buffer(n_slots * aw * 4).unwrap();
             let dst_b = ctx.alloc_buffer(n_slots * bw * 4).unwrap();
-            let state = ctx.alloc_buffer((1 + n_exp + 2 * n_slots + 2) * 4).unwrap();
+            let state = ctx.alloc_buffer((1 + n_exp + 2 * n_slots + 3) * 4).unwrap();
             state.zero().unwrap();
             let bids = ctx.alloc_buffer(n_used * 4).unwrap();
             let bslots = ctx.alloc_buffer(n_used * 4).unwrap();
@@ -984,7 +984,8 @@ mod tests {
                 seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
                 (seed >> 33) as usize
             };
-            let mut total_miss = 0;
+            let mut total_miss = 0u32;
+            let mut expected = [0u32; 3];
             for step in 0..200 {
                 let mut ids: Vec<usize> = Vec::new();
                 while ids.len() < n_used {
@@ -1005,6 +1006,8 @@ mod tests {
                         None => pending.push(i),
                     }
                 }
+                expected[0] += (n_used - pending.len()) as u32;
+                let before = total_miss;
                 for &i in &pending {
                     if let Some(s) = table[ids[i]] {
                         want[i] = s;
@@ -1037,6 +1040,12 @@ mod tests {
                 )
                 .unwrap();
                 stream.synchronize().unwrap();
+                expected[1] = total_miss;
+                expected[2] += pending.len() as u32 - (total_miss - before);
+                let mut counts = [0u32; 3];
+                let off = 4 * (1 + n_exp + 2 * n_slots);
+                state.download_at(off, bytemuck::cast_slice_mut(&mut counts)).unwrap();
+                assert_eq!(counts, expected, "cache counters step {step}");
                 let mut got = vec![0u32; n_used];
                 bslots.download(bytemuck::cast_slice_mut(&mut got)).unwrap();
                 let mut a = vec![0u32; n_slots * aw];

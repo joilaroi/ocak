@@ -6,7 +6,7 @@
 //   state[1 .. 1+E)               = table: slot + 1 of expert e, 0 when not resident
 //   state[1+E .. 1+E+S)           = owner: expert + 1 held by slot s, 0 when empty
 //   state[1+E+S .. 1+E+2S)        = stamp: clock of the slot's last use
-//   state[1+E+2S], state[1+E+2S+1] = running totals of hits and misses (diagnostics)
+//   state[1+E+2S .. +3) = saturating prior hits, distinct fills, duplicate misses
 //   misses[0]                     = number of misses, then (expert, slot) pairs to copy in
 // Single workgroup of 128 threads (S <= 128, n_used <= 128; the small-batch callers pass at most 32, the batched
 // multi-slot decode up to 128 = 16 tokens x 8 experts). Slots used by this call are never evicted by it, so S must
@@ -52,7 +52,7 @@ void main() {
         uint t = state[tbl + my_e];
         if (t != 0u) {
             uint s = t - 1u;
-            touched[s] = 1u;
+            atomicOr(touched[s], 1u);
             slot_ids[pc.id_off + tid] = s;
         } else {
             pending[tid] = 1u;
@@ -75,7 +75,7 @@ void main() {
             for (uint j = 0u; j < tid; j++) {
                 if (req_ids[j] == my_e) {
                     pending[tid] = 2u;
-                    atomicOr(has_dup, 1u);
+                    atomicAdd(has_dup, 1u);
                     break;
                 }
             }
@@ -127,8 +127,10 @@ void main() {
     if (tid == 0u) {
         misses[0] = nm;
         state[0] = clk;
-        // Running totals for diagnostics: lookups served from the cache, and misses.
-        state[stp + pc.n_slots] += pc.n_used - nm;
-        state[stp + pc.n_slots + 1u] += nm;
+        // Duplicates of a cold lookup are not previous residents.
+        uint base = stp + pc.n_slots;
+        state[base] += min(pc.n_used - nm - has_dup, ~state[base]);
+        state[base + 1u] += min(nm, ~state[base + 1u]);
+        state[base + 2u] += min(has_dup, ~state[base + 2u]);
     }
 }

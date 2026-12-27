@@ -266,7 +266,7 @@ impl<'a> Recorder<'a> {
     }
 
     /// Maps one layer use's routed `ids` to slots of that layer's expert cache (LRU, see moe_cache_resolve.comp
-    /// for the `state` layout, which needs `1 + n_expert + 2 * n_slots + 2` u32s) and lists the misses in `misses`
+    /// for the `state` layout, which needs `1 + n_expert + 2 * n_slots + 3` u32s) and lists the misses in `misses`
     /// (`1 + 2 * n_used` u32s).
     pub fn moe_cache_resolve(
         &mut self,
@@ -295,6 +295,11 @@ impl<'a> Recorder<'a> {
         n_slots: u32,
     ) {
         assert!((n_used as usize..=128).contains(&(n_slots as usize)) && n_used <= 128);
+        let words = 4 + u64::from(n_expert) + 2 * u64::from(n_slots);
+        let end = u64::from(id_off) + u64::from(n_used);
+        assert!(words <= u32::MAX as u64 && state.size() >= 4 * words);
+        assert!(end <= u32::MAX as u64 && 4 * end <= ids.size().min(slot_ids.size()));
+        assert!(misses.size() >= 4 * (1 + 2 * u64::from(n_used)));
         let pc = [n_used, n_expert, n_slots, id_off];
         self.dispatch_raw(
             &self.ctx.pipelines.moe_cache_resolve,

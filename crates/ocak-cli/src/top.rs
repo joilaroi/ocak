@@ -140,11 +140,12 @@ impl History {
         let c = &v["active"]["expert_cache"];
         if let Some(f) = c["fill_bytes"].as_u64() {
             let (eh, em) = (c["hits"].as_u64().unwrap_or(0), c["misses"].as_u64().unwrap_or(0));
-            if eh + em > 0 {
+            let em = em.saturating_add(c["deduplicated"].as_u64().unwrap_or(0));
+            if eh.saturating_add(em) > 0 {
                 if self.expert_hit.len() == HISTORY {
                     self.expert_hit.pop_front();
                 }
-                self.expert_hit.push_back(eh as f64 / (eh + em) as f64);
+                self.expert_hit.push_back(eh as f64 / eh.saturating_add(em) as f64);
             }
             // While generating, the cache figures are the last idle snapshot: compare only idle ones.
             if !generating {
@@ -508,7 +509,8 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
                 c["misses"].as_u64().unwrap_or(0),
                 c["fill_bytes"].as_f64().unwrap_or(0.0),
             );
-            let frac = hits as f64 / (hits + miss).max(1) as f64;
+            let total = hits.saturating_add(miss).saturating_add(c["deduplicated"].as_u64().unwrap_or(0));
+            let frac = hits as f64 / total.max(1) as f64;
             let spark = if !h.expert_hit.is_empty() {
                 format!("  {}{}{}", p.cyan, sparkline(&h.expert_hit, 16), p.reset)
             } else {
@@ -516,7 +518,7 @@ fn render(out: &mut String, addr: &str, v: &Value, h: &History, now: Instant, w:
             };
             let _ = writeln!(
                 out,
-                "  Experts  {}  {}{:.1}%{} hit in VRAM · {} pulled from RAM{}{}",
+                "  Experts  {}  {}{:.1}%{} hit in VRAM · {} logical fill{}{}",
                 bar(frac, bw, p.good(frac), p),
                 p.bold,
                 frac * 100.0,

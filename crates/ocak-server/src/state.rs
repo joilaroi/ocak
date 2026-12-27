@@ -1134,6 +1134,7 @@ pub(crate) fn engine_status(id: &str, e: &NativeEngine) -> ActiveEngineStatus {
         expert_cache: e.expert_cache_totals().map(|t| ExpertCacheStatus {
             hits: t.hits,
             misses: t.misses,
+            deduplicated: t.deduplicated,
             fill_bytes: t.fill_bytes,
         }),
         generating: false,
@@ -1279,7 +1280,9 @@ pub struct ExpertCacheStatus {
     pub hits: u64,
     /// Lookups that copied the expert in from host memory.
     pub misses: u64,
-    /// Bytes those copies moved (over PCIe on a discrete GPU).
+    /// Cold references served by another fill in the same resolve.
+    pub deduplicated: u64,
+    /// Logical expert payload, not measured PCIe traffic.
     pub fill_bytes: u64,
 }
 
