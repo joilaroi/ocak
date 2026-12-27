@@ -3,6 +3,7 @@
 //! is reached). The routed experts live in VRAM for as many layers as fit, the rest in host-visible GTT memory that
 //! the GPU reads over PCIe; layers that fit in neither fall back to the CPU (`Qwen4Exec`, which is also the
 //! numerical reference and does the PLE n-gram gather).
+use crate::residency::{Capture, Closure, Frame, Layer as RouteLayer, stride as route_stride};
 use crate::exec::{EngineError, Executor, Out, SlotStep};
 use crate::qwen4_exec::{Hc, Mat, Mixer, Qwen4Exec};
 use ocak_gguf::GgufFile;
@@ -425,6 +426,7 @@ struct RowScratch {
 }
 
 pub struct Qwen4VkExec {
+    capture: Option<(Capture, Closure, Buffer)>,
     admission: Option<crate::placement_cost::Admission>,
     route_status: Buffer,
     invalid: bool,
@@ -1318,6 +1320,7 @@ impl Qwen4VkExec {
             Err(_) => None,
         };
         let mut ex = Self {
+            capture: None,
             admission,
             route_status: zeros(&ctx, 2)?,
             invalid: false,
@@ -3282,7 +3285,7 @@ impl Qwen4VkExec {
         sh: Option<&GLayer>,
         pre: Option<&[Buffer; 3]>,
         multi: bool,
-    ) -> Result<(), EngineError> {
+    ) -> Result<&'static str, EngineError> {
         let b = &self.b;
         debug_assert!(sh.is_none() || bt <= 4);
         let (n_exp, n_used) = self.cpu.n_expert_used();
@@ -3311,8 +3314,11 @@ impl Qwen4VkExec {
         }
         // Batched multi-slot decode rows are decode-sized: they always take the cache path below, never the
         // expert-grouped prefill path (which would copy every host-resident expert to VRAM).
+        let path;
         if grouped {
             let stage = self.stage.as_ref().filter(|_| self.copies_experts(e, bt));
+            path = if pre.is_some() { "async" } else if stage.is_some() { "stage" }
+                else if e.in_gtt { "host_grouped" } else { "resident_grouped" };
             let (wg, wu, wd) = match (pre.or(stage), e.in_gtt) {
                 (Some(st), true) if pre.is_some() => (&st[0], &st[1], &st[2]),
                 (Some(st), true) => {
@@ -3374,6 +3380,8 @@ impl Qwen4VkExec {
             if let Some(l) = sh {
                 Self::mm(rec, &l.down_sh, 0, l.down_sh.m, &b.sh_mid, &b.sh_out, bt);
             }
+            path = if cached.is_some() { "cache" } else if !e.in_gtt { "resident" }
+                else if e.cache.is_some() { "over_limit" } else { "host" };
             let mut sh_done = false;
             if let Some(c) = cached {
                 let srcs = [&e.gate.buf, &e.up.buf, &e.down.buf];
@@ -3475,7 +3483,7 @@ impl Qwen4VkExec {
         rec.barrier();
         rec.add_scaled_id_tokens(&b.moe_up, 0, &b.e_tmp, 0, &b.top_w, ne, 0, n_used, true, bt);
         rec.barrier();
-        Ok(())
+        Ok(path)
     }
 
     /// Runs `tokens` (at most `PB`) starting at position `pos0` through all layers; the logits and the final hidden
@@ -3714,6 +3722,10 @@ impl Qwen4VkExec {
             cvals.push(issue(k, 0)?);
         }
         let mut host_k = 0usize;
+        let fanout = self.cpu.n_expert_used().1;
+        let count = tokens.len() * fanout;
+        let pitch = route_stride(count).ok_or_else(|| EngineError::Backend("trace geometry".into()))?;
+        let mut captured = Vec::new();
         // True while the previous layer's routed experts came from the CPU and still have to be folded in.
         let mut pending_cpu = false;
         let (nn, st) = (n as u32, streams as u32);
@@ -3784,7 +3796,25 @@ impl Qwen4VkExec {
                     } else {
                         None
                     };
-                    self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi)?;
+                    let path = self.rec_routed(&mut rec, e, bt, il, fused.then_some(l), pre, multi)?;
+                    if let Some((_, _, buf)) = &self.capture {
+                        let off = (il * pitch * 4) as u64;
+                        let len = (4 * count) as u64;
+                        rec.copy_buf_region(&self.b.top_ids, 0, buf, off, len);
+                        if path == "cache" {
+                            rec.copy_buf_region(&self.b.cache_ids, 0, buf, off + len, len);
+                            rec.copy_buf_region(&self.b.cache_misses, 0, buf, off + 2 * len, 4 + 2 * len);
+                        }
+                        let dependency = pre.map(|_| {
+                            let k = host_k as u64;
+                            [k % 2, if k < 2 { 0 } else { base + k - 1 }, cvals[host_k], base + k + 1]
+                        });
+                        captured.push(RouteLayer {
+                            layer: il, path, slots: e.cache.as_ref().map_or(0, |c| c.slots),
+                            slices: [e.g_slice, e.u_slice, e.d_slice], dependency,
+                            ids: Vec::new(), mapped: Vec::new(), fills: Vec::new(),
+                        });
+                    }
                     expected = expected.checked_add(bt).ok_or_else(|| EngineError::Backend("route count overflow".into()))?;
                     if pre.is_some() {
                         if host_k + 2 < host.len() {
@@ -3860,6 +3890,7 @@ impl Qwen4VkExec {
             self.vout = (lg, am, rows);
             return Ok(());
         }
+        let mut evidence = Vec::<u32>::new();
         let mut collected_rows: Option<(usize, Vec<f32>)> = None;
         if let Some(from) = self.collect_from.filter(|&f| f < bt as usize) {
             // Prefill tail for the MTP drafter: copy the residual rows `from..bt` into `e_tmp` (dead after the
@@ -3898,6 +3929,14 @@ impl Qwen4VkExec {
                 reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
             reads.push((&self.route_status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
+            if let Some((_, _, buf)) = &self.capture {
+                let words = captured.len() * pitch;
+                let used: u64 = reads.iter().map(|r| (r.2.len() as u64).next_multiple_of(16)).sum();
+                if words > 0 && (words as u64 * 4).next_multiple_of(16) <= rec.inline_read_capacity().saturating_sub(used) {
+                    evidence.resize(words, 0);
+                    reads.push((buf, 0, bytemuck::cast_slice_mut(&mut evidence)));
+                }
+            }
             rec.finish_and_read(&mut reads).map_err(be)?;
             check_receipt(status_bits, expected)?;
             crate::qwen4_exec::check_finite(&self.logits[..self.n_vocab], "GPU head")?;
@@ -3971,21 +4010,62 @@ impl Qwen4VkExec {
                 reads.push((&self.b.e_tmp, 0, bytemuck::cast_slice_mut(rows)));
             }
             reads.push((&self.route_status, 0, bytemuck::cast_slice_mut(&mut status_bits)));
-            if reads.is_empty() {
-                rec.finish_and_wait().map_err(be)?;
-            } else {
-                rec.finish_and_read(&mut reads).map_err(be)?;
+            if let Some((_, _, buf)) = &self.capture {
+                let words = captured.len() * pitch;
+                let used: u64 = reads.iter().map(|r| (r.2.len() as u64).next_multiple_of(16)).sum();
+                if words > 0 && (words as u64 * 4).next_multiple_of(16) <= rec.inline_read_capacity().saturating_sub(used) {
+                    evidence.resize(words, 0);
+                    reads.push((buf, 0, bytemuck::cast_slice_mut(&mut evidence)));
+                }
             }
+            rec.finish_and_read(&mut reads).map_err(be)?;
             check_receipt(status_bits, expected)?;
             if let Some((_, rows)) = collected_rows.take() {
                 self.collected = rows;
             }
+        }
+        if let Some((cfg, end, _)) = &mut self.capture {
+            let frame = (|| {
+                if evidence.is_empty() || n_layers != self.layers.len() { return None; }
+                for (layer, raw) in captured.iter_mut().zip(evidence.chunks_exact(pitch)) {
+                    layer.decode(raw, count, n_exp)?;
+                }
+                Some(Frame {
+                    schema: "pe.routes/1", key: cfg.key.clone(), generation: cfg.generation,
+                    uuid: ctx.physical_uuid(), heap: self.admission.as_ref()?.heap,
+                    ordinal: end.attempted, position: pos0, rows: tokens.len(), fanout, experts: n_exp,
+                    head: want_logits, layers: captured,
+                })
+            })();
+            end.publish(&cfg.tx, frame);
         }
         Ok(())
     }
 }
 
 impl Executor for Qwen4VkExec {
+    fn begin_capture(&mut self, cfg: Capture) -> Result<(), EngineError> {
+        self.check_ready()?;
+        let reject = || EngineError::Admission("route capture needs fixed GPU layers and explicit headroom".into());
+        let plan = self.admission.as_ref().ok_or_else(reject)?;
+        if self.capture.is_some() || self.trace.is_some() || self.layers.iter().any(|l| l.exp.is_none())
+            || plan.uuid == [0;16] || self.pb == 0 || !cfg!(feature = "polaris-fp32") {
+            return Err(reject());
+        }
+        let count = self.pb.checked_mul(self.cpu.n_expert_used().1).ok_or_else(reject)?;
+        let words = route_stride(count).and_then(|v| v.checked_mul(self.layers.len())).ok_or_else(reject)?;
+        let bytes = words.checked_mul(4).ok_or_else(reject)?.max(16) as u64;
+        let free = plan.room().and_then(|n| n.checked_sub(plan.planned_experts)).ok_or_else(reject)?;
+        if bytes > free.min(cfg.max_device_bytes) { return Err(reject()); }
+        let buf = zeros(&self.ctx, words)?;
+        self.capture = Some((cfg, Closure { allocation: bytes, ..Closure::default() }, buf));
+        Ok(())
+    }
+
+    fn end_capture(&mut self) -> Option<Closure> {
+        self.capture.take().map(|(_, end, _)| end)
+    }
+
     fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.admission.as_ref() }
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let n = self.cpu.n_expert_used().0;

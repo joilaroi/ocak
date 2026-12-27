@@ -36,6 +36,7 @@ pub mod nemotron_h_exec;
 pub mod nemotron_h_vk;
 mod nn;
 pub mod placement_cost;
+pub mod residency;
 mod router;
 pub mod qwen4_exec;
 #[cfg(feature = "hip")]

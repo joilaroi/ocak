@@ -96,6 +96,10 @@ pub struct HipMtpShared {
 
 /// One-token-at-a-time transformer/hybrid forward pass with paged KV + recurrent states.
 pub trait Executor: Send {
+    fn begin_capture(&mut self, _: crate::residency::Capture) -> Result<(), EngineError> {
+        Err(EngineError::Unsupported("route capture unavailable".into()))
+    }
+    fn end_capture(&mut self) -> Option<crate::residency::Closure> { None }
     fn admission(&self) -> Option<&crate::placement_cost::Admission> { None }
     fn check_ready(&self) -> Result<(), EngineError> { Ok(()) }
     fn name(&self) -> String;

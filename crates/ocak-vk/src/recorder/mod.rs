@@ -376,6 +376,10 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    pub fn inline_read_capacity(&self) -> u64 {
+        self.exec.staging_cap
+    }
+
     /// finish_and_wait plus device -> host reads recorded at the end of the same command buffer
     /// (one submit instead of one per `download`). Falls back to separate downloads when the
     /// reads do not fit the staging buffer.

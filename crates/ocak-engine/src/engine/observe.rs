@@ -63,6 +63,19 @@ fn outcome(result: &Result<GenResult, EngineError>) -> &'static str {
 }
 
 impl NativeEngine {
+    /// Capture one request. Preserve the tail count even for a rejected or failed generation.
+    /// No elapsed time in this diagnostic mode is eligible for performance comparison.
+    pub fn generate_with_routes<F: FnMut(u32, &str) -> bool>(
+        &mut self, req: &GenRequest, capture: crate::residency::Capture, observer: &mut HostObserver, callback: F,
+    ) -> (Result<GenResult, EngineError>, Option<crate::residency::Closure>) {
+        let key = capture.key.clone();
+        if let Err(e) = self.exec.begin_capture(capture) {
+            return (Err(e), None);
+        }
+        let result = self.generate_observed(req, key, observer, callback);
+        (result, self.exec.end_capture())
+    }
+
     /// Caller supplies provenance. Times include callback time, exclude publication to the observer.
     pub fn generate_observed<F: FnMut(u32, &str) -> bool>(
         &mut self, req: &GenRequest, key: RunKey, observer: &mut HostObserver, mut callback: F,
