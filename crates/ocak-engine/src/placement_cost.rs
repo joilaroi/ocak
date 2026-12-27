@@ -26,7 +26,7 @@ fn staging_and_admission() {
 
 /// Bytes only. None is unknown, not zero. No inference about physical residency.
 #[derive(Clone, Debug)]
-#[cfg_attr(feature = "vulkan", derive(serde::Serialize))]
+#[derive(serde::Serialize)]
 pub struct Admission {
     pub uuid: [u8; 16],
     pub heap: Option<usize>,

@@ -28,6 +28,7 @@ macro_rules! note {
 mod canvas;
 mod drafts;
 mod generate;
+pub mod observe;
 mod images;
 mod json;
 mod kv_file;
