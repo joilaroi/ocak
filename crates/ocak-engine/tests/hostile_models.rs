@@ -1249,3 +1249,22 @@ fn pe_writer_failure_is_counted_even_at_shutdown() {
         assert_eq!(report.failure.is_some(), mode != 0);
     }
 }
+
+#[test]
+fn pe_capture_rejection_has_a_terminal_without_execution() {
+    use ocak_engine::engine::observe::{HostObserver, RunKey};
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+        session:2, epoch:4, request:3 };
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let mut observer = HostObserver::new(tx);
+    let capture = ocak_engine::residency::Capture { key, generation:1, max_device_bytes:1,
+        tx:std::sync::mpsc::sync_channel(1).0 };
+    let (result, closure) = e.generate_with_routes(&req, capture, &mut observer, |_, _| panic!("executed"));
+    assert!(matches!(result, Err(ocak_engine::EngineError::Unsupported(_))));
+    assert!(closure.is_none());
+    let t = rx.try_recv().unwrap();
+    assert_eq!((t.callbacks, t.key.request), (0, 3));
+    assert!(rx.try_recv().is_err());
+    assert!(!e.needs_replacement());
+}

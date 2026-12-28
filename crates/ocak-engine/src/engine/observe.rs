@@ -104,34 +104,49 @@ impl NativeEngine {
     pub fn generate_with_routes<F: FnMut(u32, &str) -> bool>(
         &mut self, req: &GenRequest, capture: crate::residency::Capture, observer: &mut HostObserver, callback: F,
     ) -> (Result<GenResult, EngineError>, Option<crate::residency::Closure>) {
-        if let Err(e) = self.check_session() { return (Err(e), None); }
         let key = capture.key.clone();
-        if let Err(e) = self.exec.begin_capture(capture) {
-            return (Err(e), None);
-        }
-        let result = self.generate_observed(req, key, observer, callback);
-        (result, self.exec.end_capture())
+        self.observed_call(req, key, observer, callback, Some(capture))
     }
 
     /// Caller supplies provenance. Times include callback time, exclude publication to the observer.
     pub fn generate_observed<F: FnMut(u32, &str) -> bool>(
-        &mut self, req: &GenRequest, key: RunKey, observer: &mut HostObserver, mut callback: F,
+        &mut self, req: &GenRequest, key: RunKey, observer: &mut HostObserver, callback: F,
     ) -> Result<GenResult, EngineError> {
-        observer.admit(&key, &self.slot_owner)?;
+        self.observed_call(req, key, observer, callback, None).0
+    }
+
+    fn observed_call<F: FnMut(u32, &str) -> bool>(
+        &mut self, req: &GenRequest, key: RunKey, observer: &mut HostObserver, mut callback: F,
+        capture: Option<crate::residency::Capture>,
+    ) -> (Result<GenResult, EngineError>, Option<crate::residency::Closure>) {
+        if let Err(e) = observer.admit(&key, &self.slot_owner) { return (Err(e), None); }
+        let requested = capture.is_some();
         let load_plan = self.admission().cloned();
         let before = self.exec.kv_capacity();
         let (mut calls, mut bytes, mut first) = (0u64, 0u64, None);
-        let start = Instant::now();
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.generate(req, |id, text| {
-            first.get_or_insert_with(|| start.elapsed().as_nanos());
-            calls = calls.saturating_add(1);
-            bytes = bytes.saturating_add(text.len() as u64);
-            callback(id, text)
-        }))).unwrap_or_else(|payload| {
-            self.retired = true;
-            std::panic::resume_unwind(payload)
-        });
+        let mut started = false;
+        let mut start = Instant::now();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.check_session()?;
+            if let Some(cfg) = capture {
+                self.exec.begin_capture(cfg)?;
+                started = true;
+            }
+            start = Instant::now();
+            self.generate(req, |id, text| {
+                first.get_or_insert_with(|| start.elapsed().as_nanos());
+                calls = calls.saturating_add(1);
+                bytes = bytes.saturating_add(text.len() as u64);
+                callback(id, text)
+            })
+        }));
         let elapsed = start.elapsed().as_nanos();
+        if result.is_err() { self.retired = true; }
+        let closure = if started || (requested && result.is_err()) {
+            self.exec.end_capture()
+        } else { None };
+        let result = result.unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        if result.as_ref().is_err_and(|e| e.requires_reload()) { self.retired = true; }
         let ok = result.as_ref().ok();
         observer.publish(HostTerminal {
             key, backend: self.backend_name().to_owned(), polaris: cfg!(feature="polaris-fp32"),
@@ -140,7 +155,7 @@ impl NativeEngine {
             timings: ok.map(|r| r.timings), load_plan, kv_capacity_before: before,
             kv_capacity_after: ok.and_then(|_| self.exec.kv_capacity()), prior_drops: 0,
         });
-        result
+        (result, closure)
     }
 }
 
