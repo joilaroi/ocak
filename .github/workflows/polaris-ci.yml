@@ -1,0 +1,30 @@
+name: Polaris CI experimental
+on:
+  push:
+    branches: ['pe/ci']
+permissions:
+  contents: read
+concurrency:
+  group: polaris-ci-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        profile: [normal, polaris-fp32]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          persist-credentials: false
+      - name: Dependencies
+        run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools libvulkan-dev
+      - name: Rust control toolchain
+        run: rustup toolchain install 1.97.0 --profile minimal
+      - name: Compile and inspect
+        env:
+          PE_PROFILE: ${{ matrix.profile }}
+        run: bash ci/polaris-check.sh
