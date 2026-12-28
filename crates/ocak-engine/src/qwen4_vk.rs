@@ -3560,10 +3560,10 @@ impl Qwen4VkExec {
         self.invalid = true;
         let result = self.run_inputs_inner(inputs, pos0, want_logits);
         self.invalid = result.is_err();
-        if result.is_err() {
-            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
-        }
-        result.map_err(EngineError::partial)
+        result.map_err(|cause| match self.ctx.drain_failed_work() {
+            Ok(()) => cause.partial(),
+            Err(cleanup) => cause.with_cleanup(be(cleanup)),
+        })
     }
 
     fn run_inputs_inner(&mut self, inputs: &[Inp], pos0: usize, want_logits: bool) -> Result<(), EngineError> {
@@ -4209,10 +4209,10 @@ impl Executor for Qwen4VkExec {
             Ok(true)
         })();
         self.invalid = result.is_err();
-        if result.is_err() {
-            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
-        }
-        result.map_err(EngineError::partial)
+        result.map_err(|cause| match self.ctx.drain_failed_work() {
+            Ok(()) => cause.partial(),
+            Err(cleanup) => cause.with_cleanup(be(cleanup)),
+        })
     }
 
     fn drop_parked(&mut self, id: usize) {
@@ -4432,10 +4432,10 @@ impl Executor for Qwen4VkExec {
             rec.finish_and_wait().map_err(be)
         })();
         self.invalid = result.is_err();
-        if result.is_err() {
-            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
-        }
-        result.map_err(EngineError::partial)
+        result.map_err(|cause| match self.ctx.drain_failed_work() {
+            Ok(()) => cause.partial(),
+            Err(cleanup) => cause.with_cleanup(be(cleanup)),
+        })
     }
 
     fn native_mtp(&self) -> bool {
@@ -4447,10 +4447,10 @@ impl Executor for Qwen4VkExec {
         self.invalid = true;
         let result = self.mtp_draft_step(h, token, pos);
         self.invalid = result.is_err();
-        if result.is_err() {
-            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
-        }
-        result.map_err(EngineError::partial)
+        result.map_err(|cause| match self.ctx.drain_failed_work() {
+            Ok(()) => cause.partial(),
+            Err(cleanup) => cause.with_cleanup(be(cleanup)),
+        })
     }
 
     fn mtp_warm(&mut self, hs: &[Vec<f32>], tokens: &[u32], pos0: usize) -> Result<usize, EngineError> {
@@ -4642,10 +4642,10 @@ impl Executor for Qwen4VkExec {
             Ok(true)
         })();
         self.invalid = result.is_err();
-        if result.is_err() {
-            self.ctx.drain_failed_work().map_err(be).map_err(EngineError::partial)?;
-        }
-        result.map_err(EngineError::partial)
+        result.map_err(|cause| match self.ctx.drain_failed_work() {
+            Ok(()) => cause.partial(),
+            Err(cleanup) => cause.with_cleanup(be(cleanup)),
+        })
     }
 
     fn logits(&self) -> &[f32] {
