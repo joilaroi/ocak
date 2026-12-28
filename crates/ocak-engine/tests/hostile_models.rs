@@ -1212,3 +1212,40 @@ fn pe_foreign_slots_and_pending_logits_are_exclusive_cpu() {
     let [last] = live;
     assert_eq!(a.close_slot(last).finish_reason, FinishReason::Cancelled);
 }
+
+#[path = "../../../polaris/host_sink_accounted.rs"]
+mod host_sink_accounted;
+
+#[test]
+fn pe_writer_failure_is_counted_even_at_shutdown() {
+    use ocak_engine::engine::observe::RunKey;
+    struct Writer(u8, usize);
+    impl std::io::Write for Writer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 1 && self.1 != 0 { return Err(std::io::Error::other("disk")); }
+            if self.0 == 3 { panic!("writer"); }
+            self.1 += 1;
+            Ok(if self.0 == 1 { data.len().min(2) } else { data.len() })
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.0 == 2 { Err(std::io::Error::other("flush")) } else { Ok(()) }
+        }
+    }
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.max_tokens = 4;
+    for mode in 0..=3 {
+        let mut sink = host_sink_accounted::attach_accounted(4, Writer(mode, 0)).unwrap();
+        let mut key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+            session:1, epoch:10, request:1 };
+        let r = e.generate_observed(&req, key.clone(), sink.observer(), |_, _| false).unwrap();
+        assert_eq!(r.finish_reason, FinishReason::Cancelled);
+        key.request += 1;
+        assert!(e.generate_observed(&req, key.clone(), sink.observer(), |_, _| panic!("stale")).is_err());
+        key.epoch += 1;
+        e.generate_observed(&req, key, sink.observer(), |_, _| true).unwrap();
+        let report = sink.finish();
+        assert_eq!((report.attempted, report.rejected_keys), (2, 1));
+        assert_eq!(report.unconfirmed, if mode == 0 { 0 } else { 2 });
+        assert_eq!(report.failure.is_some(), mode != 0);
+    }
+}
