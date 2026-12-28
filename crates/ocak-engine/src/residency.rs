@@ -65,17 +65,33 @@ impl Layer {
         if raw.len() != stride(n)? || n == 0 || raw[..n].iter().any(|&v| v as usize >= experts) {
             return None;
         }
-        self.ids = raw[..n].to_vec();
+        let ids = &raw[..n];
+        let mut mapped = Vec::new();
+        let mut fills = Vec::new();
         if self.path == "cache" {
             let count = raw[2*n] as usize;
-            if count > n || n > self.slots as usize { return None; }
-            self.mapped = raw[n..2*n].to_vec();
-            if self.mapped.iter().any(|&s| s >= self.slots) { return None; }
-            for pair in raw[2*n+1..2*n+1+2*count].chunks_exact(2) {
-                if pair[1] >= self.slots || pair[0] as usize >= experts { return None; }
-                self.fills.push([pair[0], pair[1]]);
+            if count > n || n > 32 || n > self.slots as usize || self.slots > 128
+                || self.slots as usize > experts { return None; }
+            let slots = &raw[n..2*n];
+            // Bounded by the 32-entry cache contract. No heap table indexed by a raw id.
+            for (i, &slot) in slots.iter().enumerate() {
+                if slot >= self.slots || (0..i).any(|j| (ids[j] == ids[i]) != (slots[j] == slot)) {
+                    return None;
+                }
             }
+            let mut first = 0;
+            for pair in raw[2*n+1..2*n+1+2*count].chunks_exact(2) {
+                let pos = ids.iter().position(|&id| id == pair[0])?;
+                if pos < first || slots[pos] != pair[1] { return None; }
+                first = pos + 1;
+                fills.push([pair[0], pair[1]]);
+            }
+            mapped.extend_from_slice(slots);
         }
+        // Never mix an earlier decode with a partially validated observation.
+        self.ids = ids.to_vec();
+        self.mapped = mapped;
+        self.fills = fills;
         Some(())
     }
 }
@@ -320,4 +336,23 @@ fn no_early_reuse() {
     w.retire(use_point,7).unwrap();
     w.evict(now).unwrap();
     assert_eq!(w.remaining(),(100,80));
+}
+
+#[test]
+fn pe_route_bijection_and_atomic_decode() {
+    let mut layer = Layer { layer:0, path:"cache", slots:2, slices:[4;3], dependency:None,
+        ids:vec![], mapped:vec![], fills:vec![] };
+    layer.decode(&[3,3,1,1,1,3,1,0,0],2,4).unwrap();
+    for bad in [
+        [1,2,0,0,0,0,0,0,0], [1,1,0,1,0,0,0,0,0],
+        [1,2,0,1,1,1,1,0,0], [1,2,0,1,1,3,1,0,0],
+        [1,2,0,1,2,1,0,1,0], [1,2,0,1,2,2,1,1,0],
+    ] {
+        assert!(layer.decode(&bad,2,4).is_none());
+        assert_eq!(layer.ids, [3,3]);
+        assert_eq!(layer.mapped, [1,1]);
+        assert_eq!(layer.fills, [[3,1]]);
+    }
+    layer.decode(&[2,1,1,0,1,1,0,0,0],2,4).unwrap();
+    assert_eq!(layer.fills, [[1,0]]);
 }

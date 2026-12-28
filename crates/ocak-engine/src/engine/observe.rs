@@ -32,6 +32,18 @@ pub struct HostTerminal {
     pub prior_drops: u64,
 }
 
+impl RunKey {
+    fn valid(&self) -> bool {
+        fn label(s: &str) -> bool {
+            (1..=128).contains(&s.len()) && s.as_bytes()[0].is_ascii_alphanumeric()
+                && s.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+        }
+        label(&self.run) && label(&self.build) && self.model_sha256.len() == 64
+            && self.model_sha256.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && self.model_sha256.bytes().any(|c| c != b'0')
+    }
+}
+
 pub struct HostObserver {
     tx: SyncSender<HostTerminal>,
     dropped: u64,
@@ -62,7 +74,7 @@ impl HostObserver {
                 && k.session == prev.session && self.expected_epoch() == Some(k.epoch)
                 && (self.closed || (instance.ptr_eq(&local) && !self.requests.contains(&k.request)))
         });
-        if !coherent || self.attempted >= 100_000 {
+        if !k.valid() || !coherent || self.attempted >= 100_000 {
             self.rejected_keys = self.rejected_keys.saturating_add(1);
             return Err(EngineError::Admission("invalid observer scope, epoch or request".into()));
         }
@@ -258,4 +270,25 @@ fn pe_epoch_closes_even_if_the_terminal_drops() {
     observer.admit(&key, &other).unwrap();
     send(&mut observer, &key, "device_lost");
     assert_eq!(observer.rejected_keys(), 3);
+}
+
+#[test]
+fn pe_bad_provenance_never_advances_epoch() {
+    let (tx, _rx) = std::sync::mpsc::sync_channel(1);
+    let mut observer = HostObserver::new(tx);
+    let owner = std::sync::Arc::new(());
+    let mut k = RunKey { run:"dev".into(), build:"a-1".into(), model_sha256:"0".repeat(64),
+        session:0, request:0, epoch:0 };
+    for bad in ["0".repeat(64), "A".repeat(64), "a".repeat(63), "g".repeat(64)] {
+        k.model_sha256 = bad;
+        assert!(observer.admit(&k, &owner).is_err());
+    }
+    k.model_sha256 = "a".repeat(64);
+    for bad in [String::new(), "a".repeat(129), "-abc".into(), "abc/".into()] {
+        k.build = bad;
+        assert!(observer.admit(&k, &owner).is_err());
+    }
+    assert_eq!((observer.attempted(), observer.rejected_keys(), observer.expected_epoch()), (0,8,None));
+    k.build = "a".repeat(128);
+    observer.admit(&k, &owner).unwrap();
 }

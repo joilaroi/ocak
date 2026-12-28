@@ -4004,9 +4004,14 @@ impl Qwen4VkExec {
         }
         if let Some((cfg, end, _)) = &mut self.capture {
             let frame = (|| {
-                if evidence.is_empty() || n_layers != self.layers.len() { return None; }
+                if evidence.is_empty() || n_layers != self.layers.len() || fanout == 0
+                    || fanout > n_exp || n_exp > 256 || captured.len().checked_mul(pitch)? != evidence.len()
+                    || tokens.len().checked_mul(fanout)? != count { return None; }
                 for (layer, raw) in captured.iter_mut().zip(evidence.chunks_exact(pitch)) {
                     layer.decode(raw, count, n_exp)?;
+                    for row in layer.ids.chunks_exact(fanout) {
+                        if row.iter().enumerate().any(|(i,id)| row[..i].contains(id)) { return None; }
+                    }
                 }
                 Some(Frame {
                     schema: "pe.routes/1", key: cfg.key.clone(), generation: cfg.generation,
