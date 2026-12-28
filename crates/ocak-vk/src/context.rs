@@ -1375,9 +1375,15 @@ impl VkContext {
         if out.is_empty() {
             return Ok(());
         }
-        assert!(src_off.saturating_add(out.len() as u64) <= src.size, "vk download out of bounds");
+        self.check_span(src, src_off, out.len())?;
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec)?;
+        self.download_locked(&exec, src, src_off, out)
+    }
+
+    /// The batch owner holds exec across every chunk and every output.
+    pub(crate) fn download_locked(&self, exec: &ExecState, src: &Buffer, src_off: u64, out: &mut [u8]) -> Result<(), VkError> {
+        self.check_span(src, src_off, out.len())?;
         let mut off = 0usize;
         while off < out.len() {
             let chunk = (out.len() - off).min(exec.staging_cap as usize);
@@ -1389,11 +1395,11 @@ impl VkContext {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
                 let pre_bar = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
                 self.device.cmd_pipeline_barrier(
                     exec.cmd_buf,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &pre_bar,
@@ -1418,7 +1424,7 @@ impl VkContext {
                     &[],
                 );
                 self.device.end_command_buffer(exec.cmd_buf)?;
-                self.submit_wait(&exec)?;
+                self.submit_wait(exec)?;
                 std::ptr::copy_nonoverlapping(exec.staging_ptr, out.as_mut_ptr().add(off), chunk);
             }
             off += chunk;

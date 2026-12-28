@@ -412,12 +412,31 @@ impl<'a> Recorder<'a> {
     /// (one submit instead of one per `download`). Falls back to separate downloads when the
     /// reads do not fit the staging buffer.
     pub fn finish_and_read(mut self, reads: &mut [(&Buffer, u64, &mut [u8])]) -> Result<(), VkError> {
-        let total: u64 = reads.iter().map(|r| (r.2.len() as u64).next_multiple_of(16)).sum();
         let ctx = self.ctx;
+        let mut total = 0u64;
+        for (src, off, out) in reads.iter() {
+            ctx.check_span(src, *off, out.len())?;
+            total = read_extent(total, out.len() as u64).ok_or(VkError::InvalidCopy("readback overflow"))?;
+        }
         if total > self.exec.staging_cap {
-            self.finish_and_wait()?;
-            for r in reads.iter_mut() {
-                ctx.download(r.0, r.1, r.2)?;
+            // Reserve before submission. No partial host results and no
+            // unlocked interval between logits, route receipt and counters.
+            let size = usize::try_from(total).map_err(|_| VkError::InvalidCopy("readback too large"))?;
+            let mut temp = Vec::new();
+            temp.try_reserve_exact(size).map_err(|_| VkError::InvalidCopy("readback allocation"))?;
+            temp.resize(size, 0u8);
+            self.end_submit()?;
+            let mut cursor = 0;
+            for (src, off, out) in reads.iter() {
+                let end = cursor + out.len();
+                ctx.download_locked(&self.exec, src, *off, &mut temp[cursor..end])?;
+                cursor = end;
+            }
+            cursor = 0;
+            for (_, _, out) in reads.iter_mut() {
+                let end = cursor + out.len();
+                out.copy_from_slice(&temp[cursor..end]);
+                cursor = end;
             }
             return Ok(());
         }
@@ -439,7 +458,6 @@ impl<'a> Recorder<'a> {
             let mut so = 0u64;
             for r in reads.iter() {
                 if !r.2.is_empty() {
-                    assert!(r.1 + r.2.len() as u64 <= r.0.size, "vk read out of bounds");
                     let region = [vk::BufferCopy::default().src_offset(r.1).dst_offset(so).size(r.2.len() as u64)];
                     ctx.device
                         .cmd_copy_buffer(self.exec.cmd_buf, r.0.buf, self.exec.staging_buf, &region);
@@ -516,4 +534,17 @@ impl<'a> Recorder<'a> {
         }
         Ok(())
     }
+}
+
+fn read_extent(total: u64, bytes: u64) -> Option<u64> {
+    total.checked_add(bytes.checked_add(15)? & !15)
+}
+
+#[test]
+fn pe_readback_extent_has_two_overflow_boundaries() {
+    assert_eq!(read_extent(32, 0), Some(32));
+    assert_eq!(read_extent(32, 1), Some(48));
+    assert_eq!(read_extent(32, 16), Some(48));
+    assert_eq!(read_extent(0, u64::MAX), None);
+    assert_eq!(read_extent(u64::MAX - 15, 1), None);
 }
