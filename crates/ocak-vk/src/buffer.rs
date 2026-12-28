@@ -97,7 +97,7 @@ impl SharedBuffer {
     }
     /// The 32-bit word at `off`, read only after host visibility and completion.
     pub fn word(&self, off: usize) -> u32 {
-        assert!(off + 4 <= self.len && off.is_multiple_of(4));
+        assert!(off.checked_add(4).is_some_and(|end| end <= self.len) && off.is_multiple_of(4));
         // SAFETY: in range and aligned; AtomicU32 has u32's layout.
         unsafe { &*(self.ptr.add(off) as *const std::sync::atomic::AtomicU32) }.load(Ordering::Acquire)
     }

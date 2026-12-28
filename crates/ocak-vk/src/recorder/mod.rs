@@ -349,6 +349,7 @@ impl<'a> Recorder<'a> {
     /// Only for a host dependency on the current split. A mapped word alone
     /// does not prove execution completion or the previous read of the output.
     pub fn split_for_host(&mut self) -> Result<(), VkError> {
+        self.ensure_recording()?;
         if !self.can_split() { return Err(VkError::InvalidCopy("host split unavailable")); }
         self.expose_faults();
         self.split()?;
@@ -491,6 +492,7 @@ impl<'a> Recorder<'a> {
     /// (one submit instead of one per `download`). Falls back to separate downloads when the
     /// reads do not fit the staging buffer.
     pub fn finish_and_read(mut self, reads: &mut [(&Buffer, u64, &mut [u8])]) -> Result<(), VkError> {
+        self.ensure_recording()?;
         let ctx = self.ctx;
         let mut total = 0u64;
         for (src, off, out) in reads.iter() {

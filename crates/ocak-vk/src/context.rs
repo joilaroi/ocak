@@ -1227,6 +1227,9 @@ impl VkContext {
     pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
         self.check_health()?;
         let size = bytes.max(16);
+        if size > isize::MAX as u64 {
+            return Err(VkError::InvalidCopy("shared mapping exceeds Rust slice limit"));
+        }
         let (buf, mem) = unsafe {
             alloc_raw_buffer(
                 &self.device,
@@ -1318,13 +1321,16 @@ impl VkContext {
                     .dst_offset(dst_off + off as u64)
                     .size(chunk as u64)];
                 self.device.cmd_copy_buffer(cb, exec.staging_buf, dst.buf, &region);
+                // A later upload may overlap this range even when it uses
+                // the other staging half. Queue order alone is not a WAW barrier.
                 let bar = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ)];
                 self.device.cmd_pipeline_barrier(
                     cb,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &bar,
                     &[],
