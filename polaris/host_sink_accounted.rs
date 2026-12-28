@@ -1,18 +1,36 @@
-// Optional host adapter, outside the inference crate. Compatible with the integrated
-// Monitor host_sink.rs wire record. This is a separate implementation proposal.
+// Local reconciliation of A05 and Polaris Monitor INT1 (Sonnet, 2026-12-28).
+// Host adapter only. No transport receipt, durable-write or qualification claim.
 use ocak_engine::engine::observe::{HostObserver, HostTerminal};
 use std::io::{self, Write};
-use std::sync::mpsc::sync_channel;
-use std::thread::{self, JoinHandle};
+use std::sync::atomic::{AtomicU64, Ordering::SeqCst};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
+use std::sync::Arc;
+use std::time::Duration;
 
-#[derive(Default, Debug)]
-struct Worker {
-    received: u64,
-    lines: u64,
-    flushed: bool,
-    failed: Option<String>,
+#[derive(Default)]
+struct Counters {
+    received: AtomicU64,
+    written: AtomicU64,
+    rejected: AtomicU64,
+    discarded: AtomicU64,
 }
 
+// Writer-side INT1 field names. Counts are lower bounds on abnormal exit.
+#[derive(Debug, serde::Serialize)]
+pub struct Closing {
+    pub producer_dropped: u64,
+    pub received: u64,
+    pub written: u64,
+    pub rejected: u64,
+    pub discarded: u64,
+    pub finished: bool,
+    pub flushed: bool,
+    pub error: Option<String>,
+    pub complete: bool,
+}
+
+// A05 projection. Confirmed means all complete lines through a clean flush.
+// unconfirmed includes absent terminals and is conservative on timeout.
 #[derive(Debug, serde::Serialize)]
 pub struct Accounting {
     pub attempted: u64,
@@ -25,44 +43,75 @@ pub struct Accounting {
     pub failure: Option<String>,
 }
 
+#[derive(Debug, serde::Serialize)]
+pub struct Receipt {
+    pub producer: Accounting,
+    pub writer: Closing,
+    pub status: &'static str,
+}
+
+#[must_use = "retain through shutdown and persist the closing receipt"]
 pub struct Attached {
     observer: HostObserver,
-    worker: JoinHandle<Worker>,
+    done: Receiver<(bool, Option<String>)>,
+    counters: Arc<Counters>,
 }
 
 impl Attached {
     pub fn observer(&mut self) -> &mut HostObserver { &mut self.observer }
 
-    /// The sender is consumed first. Flush is a Write receipt only, not
-    /// durable storage, external publication or acknowledgement by a client.
+    /// Compatibility with A05. Production owners should pass a budget and
+    /// retain BOTH projections. Shutdown must run outside the inference lock.
     pub fn finish(self) -> Accounting {
+        self.finish_within(Duration::from_secs(5)).producer
+    }
+
+    pub fn finish_within(self, deadline: Duration) -> Receipt {
         let attempted = self.observer.attempted();
         let rejected_keys = self.observer.rejected_keys();
         let channel_drops = self.observer.dropped();
         drop(self.observer);
-        let mut w = self.worker.join().unwrap_or_else(|_| Worker {
-            failed: Some("writer panicked, all records uncertain".into()), ..Default::default()
-        });
-        let confirmed = if w.flushed { w.lines } else { 0 };
-        if w.received.checked_add(channel_drops) != Some(attempted) || confirmed > w.received {
-            w.failed.get_or_insert_with(|| "terminal delivery gap".into());
+        let (status, finished, flushed, error) = match self.done.recv_timeout(deadline) {
+            Ok((ok, err)) => ("finished", true, ok, err),
+            Err(RecvTimeoutError::Timeout) => ("timeout", false, false, None),
+            Err(RecvTimeoutError::Disconnected) => ("disconnected", false, false, None),
+        };
+        // Child counts first: a concurrent writer can only increase received.
+        let written = self.counters.written.load(SeqCst);
+        let rejected = self.counters.rejected.load(SeqCst);
+        let discarded = self.counters.discarded.load(SeqCst);
+        let received = self.counters.received.load(SeqCst);
+        let conserved = received.checked_add(channel_drops) == Some(attempted)
+            && written.checked_add(rejected).and_then(|v| v.checked_add(discarded)) == Some(received);
+        let confirmed = if finished && flushed && error.is_none() { written } else { 0 };
+        let complete = conserved && attempted > 0 && confirmed == attempted
+            && rejected_keys == 0 && channel_drops == 0 && rejected == 0 && discarded == 0;
+        // Preserve the A05 distinction between writer failure and preflight
+        // rejection: the latter alone blocks complete through rejected_keys.
+        let failure = if conserved && finished && flushed && error.is_none()
+            && rejected == 0 && discarded == 0 { None } else {
+            Some(error.clone().unwrap_or_else(|| if !finished { status.into() }
+                else { "missing, rejected or unconfirmed terminal".into() }))
+        };
+        Receipt {
+            status,
+            producer: Accounting { attempted, rejected_keys, channel_drops, received, complete_lines: written,
+                confirmed, unconfirmed:attempted.saturating_sub(confirmed), failure },
+            writer: Closing { producer_dropped:channel_drops, received, written, rejected, discarded,
+                finished, flushed, error, complete },
         }
-        Accounting { attempted, rejected_keys, channel_drops, received:w.received, complete_lines:w.lines,
-            confirmed, unconfirmed:attempted.saturating_sub(confirmed), failure:w.failed }
     }
 }
 
-fn line<W: Write>(w: &mut W, t: &HostTerminal) -> io::Result<()> {
+fn encode(t: &HostTerminal) -> Option<Vec<u8>> {
     if let Some(t) = &t.timings {
         if [t.prompt_ms, t.predicted_ms, t.prompt_per_second, t.predicted_per_second]
-            .iter().any(|x| !x.is_finite() || *x < 0.0) {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid timing"));
-        }
+            .iter().any(|x| !x.is_finite() || *x < 0.0) { return None; }
     }
-    let mut row = serde_json::to_vec(t).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if row.len() > 524288 { return Err(io::Error::new(io::ErrorKind::InvalidData, "terminal too large")); }
+    let mut row = serde_json::to_vec(t).ok()?;
+    if row.len() > 524288 { return None; }
     row.push(b'\n');
-    w.write_all(&row)
+    Some(row)
 }
 
 pub fn attach_accounted<W: Write + Send + 'static>(slots: usize, mut writer: W) -> io::Result<Attached> {
@@ -70,23 +119,36 @@ pub fn attach_accounted<W: Write + Send + 'static>(slots: usize, mut writer: W) 
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bounded channel required"));
     }
     let (tx, rx) = sync_channel::<HostTerminal>(slots);
-    let worker = thread::Builder::new().name("pmon-host".into()).spawn(move || {
-        let mut report = Worker::default();
+    let (notify, done) = sync_channel(1);
+    let counters = Arc::new(Counters::default());
+    let c = Arc::clone(&counters);
+    std::thread::Builder::new().name("pmon-host".into()).spawn(move || {
+        let mut error = None;
         for t in rx {
-            report.received += 1;
-            // Do not append behind a partial JSON line. Continue counting
-            // queued terminals so a broken writer never looks like a clean tail.
-            if report.failed.is_some() { continue; }
-            match line(&mut writer, &t) {
-                Ok(()) => report.lines += 1,
-                Err(err) => report.failed = Some(err.to_string()),
+            c.received.fetch_add(1, SeqCst);
+            if error.is_some() {
+                c.discarded.fetch_add(1, SeqCst);
+                continue;
+            }
+            let Some(row) = encode(&t) else {
+                c.rejected.fetch_add(1, SeqCst);
+                continue;
+            };
+            match writer.write_all(&row) {
+                Ok(()) => { c.written.fetch_add(1, SeqCst); }
+                Err(e) => {
+                    // A partial line cannot be followed by another record.
+                    error = Some(format!("write: {:?}", e.kind()));
+                    c.discarded.fetch_add(1, SeqCst);
+                }
             }
         }
-        match writer.flush() {
-            Ok(()) => report.flushed = true,
-            Err(err) => report.failed = Some(format!("flush failed ({err}), prior {:?}", report.failed)),
+        if let Err(e) = writer.flush() {
+            error = Some(format!("flush: {:?}, previous {:?}", e.kind(), error));
         }
-        report
+        // A panic or stall in Drop also prevents a positive receipt.
+        drop(writer);
+        let _ = notify.send((error.is_none(), error));
     })?;
-    Ok(Attached { observer:HostObserver::new(tx), worker })
+    Ok(Attached { observer:HostObserver::new(tx), done, counters })
 }

@@ -10,7 +10,7 @@ cases = {
     "cancel": (gen,"if let Err(cleanup) = self.discard_solo() {","self.retired = true; if let Err(cleanup) = self.discard_solo() {","pe_cancel_keeps_weights_discards_prefix_and_matches_fresh_cpu"),
     "epoch": (obs,'matches!(record.outcome, "cancelled" | "reload" | "device_lost")','matches!(record.outcome, "reload" | "device_lost")',"pe_epoch_closes_even_if_the_terminal_drops"),
     "foreign": (src/"residency.rs","point.owner != self.owner || ","","no_early_reuse"),
-    "flush": (Path("polaris/host_sink_accounted.rs"),"if w.flushed { w.lines } else { 0 }","w.lines","pe_writer_failure_is_counted_even_at_shutdown"),
+    "flush": (Path("polaris/host_sink_accounted.rs"),"if finished && flushed && error.is_none() { written } else { 0 }","written","pe_writer_failure_is_counted_even_at_shutdown"),
 }
 
 def change(name):

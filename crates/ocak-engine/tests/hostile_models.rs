@@ -1282,3 +1282,42 @@ fn pe_caught_callback_panic_never_resumes_cpu() {
     let err = e.generate(&req, |_, _| panic!("reuse")).err().unwrap();
     assert!(err.requires_reload());
 }
+
+#[test]
+#[cfg(panic = "unwind")]
+fn pe_no_clean_shutdown_after_missing_terminal() {
+    use ocak_engine::engine::observe::RunKey;
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.max_tokens = 4;
+    let mut sink = host_sink_accounted::attach_accounted(2, std::io::sink()).unwrap();
+    let mut key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+        session:0, epoch:3, request:0 };
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = e.generate_observed(&req, key.clone(), sink.observer(), |_,_| panic!("abort"));
+    })).is_err());
+    assert!(sink.observer().replacement_required());
+    assert_eq!(sink.observer().expected_epoch(), Some(4));
+    key.epoch = 4;
+    assert!(e.generate_observed(&req, key, sink.observer(), |_,_| true).is_err());
+    let r = sink.finish_within(std::time::Duration::from_secs(5));
+    assert_eq!((r.producer.attempted, r.producer.rejected_keys, r.producer.unconfirmed), (1,1,1));
+    assert!(!r.writer.complete);
+    assert_eq!(r.writer.received,0);
+}
+
+#[test]
+fn pe_no_clean_shutdown_during_writer_drop() {
+    use std::sync::mpsc::channel;
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+    impl std::io::Write for Stuck {
+        fn write(&mut self, data:&[u8]) -> std::io::Result<usize> { Ok(data.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    impl Drop for Stuck { fn drop(&mut self) { let _ = self.0.recv(); } }
+    let (release, wait) = channel();
+    let sink = host_sink_accounted::attach_accounted(1, Stuck(wait)).unwrap();
+    let r = sink.finish_within(std::time::Duration::from_millis(10));
+    let _ = release.send(());
+    assert_eq!(r.status, "timeout");
+    assert!(!r.writer.complete && !r.writer.finished);
+}

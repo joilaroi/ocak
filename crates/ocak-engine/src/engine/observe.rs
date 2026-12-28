@@ -51,12 +51,14 @@ pub struct HostObserver {
     rejected_keys: u64,
     last: Option<(RunKey, std::sync::Weak<()>)>,
     closed: bool,
+    replacement_required: bool,
     requests: std::collections::BTreeSet<u64>,
 }
 
 impl HostObserver {
     pub fn new(tx: SyncSender<HostTerminal>) -> Self { Self { tx, dropped: 0, attempted: 0, rejected_keys: 0,
-        last: None, closed: false, requests: Default::default() } }
+        last: None, closed: false, replacement_required: false, requests: Default::default() } }
+    pub fn replacement_required(&self) -> bool { self.replacement_required }
     pub fn dropped(&self) -> u64 { self.dropped }
     pub fn attempted(&self) -> u64 { self.attempted }
     pub fn rejected_keys(&self) -> u64 { self.rejected_keys }
@@ -72,6 +74,7 @@ impl HostObserver {
         let coherent = self.last.as_ref().is_none_or(|(prev, instance)| {
             k.run == prev.run && k.build == prev.build && k.model_sha256 == prev.model_sha256
                 && k.session == prev.session && self.expected_epoch() == Some(k.epoch)
+                && (!self.replacement_required || !instance.ptr_eq(&local))
                 && (self.closed || (instance.ptr_eq(&local) && !self.requests.contains(&k.request)))
         });
         if !k.valid() || !coherent || self.attempted >= 100_000 {
@@ -84,11 +87,13 @@ impl HostObserver {
         self.last = Some((k.clone(), local));
         // Fail closed on unwinding before terminal publication.
         self.closed = true;
+        self.replacement_required = true;
         Ok(())
     }
 
     fn publish(&mut self, mut record: HostTerminal) {
         self.closed = matches!(record.outcome, "cancelled" | "reload" | "device_lost");
+        self.replacement_required = matches!(record.outcome, "reload" | "device_lost");
         record.prior_drops = self.dropped;
         if self.tx.try_send(record).is_err() {
             self.dropped = self.dropped.saturating_add(1);
@@ -167,6 +172,9 @@ impl NativeEngine {
             timings: ok.map(|r| r.timings), load_plan, kv_capacity_before: before,
             kv_capacity_after: ok.and_then(|_| self.exec.kv_capacity()), prior_drops: 0,
         });
+        // Unsupported cancellation cleanup still has one cancelled
+        // terminal. Epoch closure does not certify reuse of this instance.
+        if self.retired { observer.replacement_required = true; }
         (result, closure)
     }
 }
@@ -267,9 +275,11 @@ fn pe_epoch_closes_even_if_the_terminal_drops() {
     send(&mut observer, &key, "reload");
     assert_eq!(rx.try_recv().unwrap().prior_drops, 1);
     key.epoch = 10;
+    assert!(observer.replacement_required());
+    assert!(observer.admit(&key, &owner).is_err());
     observer.admit(&key, &other).unwrap();
     send(&mut observer, &key, "device_lost");
-    assert_eq!(observer.rejected_keys(), 3);
+    assert_eq!(observer.rejected_keys(), 4);
 }
 
 #[test]
