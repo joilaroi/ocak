@@ -21,6 +21,32 @@ pub(crate) struct ActiveNative {
     pub(crate) engine: NativeEngine,
 }
 
+pub(crate) struct NativeLease<'a> {
+    state: &'a AppState,
+    guard: tokio::sync::MutexGuard<'a, Option<ActiveNative>>,
+}
+
+impl std::ops::Deref for NativeLease<'_> {
+    type Target = Option<ActiveNative>;
+    fn deref(&self) -> &Self::Target { &self.guard }
+}
+
+impl std::ops::DerefMut for NativeLease<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.guard }
+}
+
+impl Drop for NativeLease<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(id) = self.guard.as_ref().map(|a| a.id.clone()) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.state.retire_native(&mut self.guard, &id);
+                }));
+            }
+        }
+    }
+}
+
 pub struct AppState {
     pub cfg: ServerConfig,
     /// The models found in the models directories (replaced by `rescan` after a download).
@@ -608,6 +634,7 @@ impl AppState {
                 // down take seconds: do it on a blocking thread so the async runtime keeps serving
                 // other requests. The lock stays held so no model loads while this one is still
                 // releasing VRAM.
+                self.withdraw_native();
                 if let Some(mut a) = nat.take() {
                     let _ = tokio::task::spawn_blocking(move || {
                         a.engine.clear_kv(); // persists the compressed prefix cache when configured
@@ -616,9 +643,6 @@ impl AppState {
                     .await;
                     unloaded = true;
                 }
-                *self.active_meta.write().unwrap() = None;
-                self.active_max_ctx.store(0, Ordering::Relaxed);
-                *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         {
@@ -782,14 +806,25 @@ impl AppState {
         self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
     }
 
+    /// Blocking workers retire before releasing the exact instance they borrowed.
+    pub(crate) fn watch_native<'a>(&'a self, guard: tokio::sync::MutexGuard<'a, Option<ActiveNative>>) -> NativeLease<'a> {
+        NativeLease { state: self, guard }
+    }
+
+    fn withdraw_native(&self) {
+        *self.active_meta.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.active_max_ctx.store(0, Ordering::Release);
+        *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.batcher.cancel_idle_timer();
+    }
+
     pub(crate) fn retire_native(&self, guard: &mut Option<ActiveNative>, id: &str) {
+        if guard.as_ref().is_none_or(|a| a.id != id) { return; }
+        let old = guard.take();
+        self.withdraw_native();
         tracing::error!(model = %id, "native state retired; reload required on next request");
-        *guard = None;
-        *self.active_meta.write().unwrap() = None;
-        self.active_max_ctx.store(0, Ordering::Relaxed);
-        self.governor
-            .blocking_lock()
-            .set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+        drop(old);
+        self.governor.blocking_lock().set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
     }
 
     /// Renders `msgs` with the loaded model's chat template.
@@ -954,22 +989,17 @@ impl AppState {
             },
         );
         let multi = eng.supports_multi_slot();
-        self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
-        self.cache_engine_status(&entry.id, &eng);
         {
+            // No await after installing the engine until publication is complete.
             let mut native = self.native.lock().await;
-            // A reload of the same model must not inherit the previous engine's idle deadline.
+            let mut governor = self.governor.lock().await;
             self.batcher.cancel_idle_timer();
-            *native = Some(ActiveNative {
-                id: entry.id.clone(),
-                engine: eng,
-            });
+            self.cache_engine_status(&entry.id, &eng);
+            self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Release);
+            *native = Some(ActiveNative { id: entry.id.clone(), engine: eng });
+            governor.set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
+            *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         }
-        *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
-        self.governor
-            .lock()
-            .await
-            .set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
         Ok((fam, multi))
     }
 
