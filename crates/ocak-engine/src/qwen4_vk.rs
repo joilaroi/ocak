@@ -2695,7 +2695,6 @@ impl Qwen4VkExec {
         rec.barrier();
         Self::mm(rec, out, 0, out.m, &b.dn_norm, &b.block, bt);
         rec.barrier();
-        Ok(())
     }
 
     /// Records only the KV and indexer key writes of a full-attention layer (used for MTP prompt warmup and
