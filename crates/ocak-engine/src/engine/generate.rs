@@ -119,6 +119,7 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
         let res = self.generate_impl(req, None, on_chunk, None).map(|g| self.finished(g));
@@ -140,6 +141,7 @@ impl NativeEngine {
             return self.generate(req, on_chunk).map(Generated::Done);
         }
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         // Slots opened earlier may have left a RoPE offset behind.
         let _ = self.exec.set_rope_delta(0);
         self.generate_impl(req, None, on_chunk, Some(yield_now))
@@ -196,7 +198,11 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         require_slots()?;
-        self.check_session()?;
+        if let Err(e) = self.check_session() {
+            slot.finish = FinishReason::Cancelled;
+            self.close_slot(slot);
+            return Err(e);
+        }
         if !self.can_resume_solo(&slot, req) {
             slot.finish = FinishReason::Cancelled;
             self.close_slot(slot);
@@ -299,6 +305,7 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         let mut touched = false;
         let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now, &mut touched);
         self.end_solo_lease();

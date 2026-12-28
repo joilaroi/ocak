@@ -248,7 +248,7 @@ impl RecSnapCache {
 impl NativeEngine {
     /// Keeps the prompt's pages for later requests, unless its logits are NaN: such pages would break those too.
     pub(super) fn cache_prompt(&mut self, keys: &[u32], pages: &[u32]) {
-        if !crate::sampler::all_nan(self.exec.logits()) {
+        if !self.exec.logits().is_empty() && self.exec.logits().iter().all(|v| v.is_finite()) {
             self.pager.insert_prefix(keys, pages);
         }
     }

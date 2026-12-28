@@ -1186,3 +1186,29 @@ fn pe_nan_cause_survives_and_engine_is_reusable_cpu() {
         assert_eq!(engine.pager_stats().hits, 0);
     }
 }
+
+#[test]
+#[cfg(not(feature = "polaris-fp32"))]
+fn pe_foreign_slots_and_pending_logits_are_exclusive_cpu() {
+    let (mut a, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let (mut b, _) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let mut group = [a.open_slot(req.clone()).unwrap(), b.open_slot(req.clone()).unwrap()];
+    assert!(a.step_slots(&mut group, |_, _, _| panic!("late preflight")).is_err());
+    let [x, y] = group;
+    a.close_slot(x);
+    b.close_slot(y);
+    let mut p = a.begin_slot_chunked(req.clone()).unwrap();
+    assert!(b.advance_prefill(&mut p, 1).is_err());
+    assert!(a.advance_prefill(&mut p, usize::MAX).unwrap());
+    assert!(a.open_slot(req.clone()).is_err());
+    let a_slot = a.finish_slot(p).unwrap();
+    a.close_slot(a_slot);
+    let mut stale = a.begin_slot_chunked(req.clone()).unwrap();
+    a.clear_kv();
+    let mut live = [a.open_slot(req).unwrap()];
+    assert!(a.advance_prefill(&mut stale, 1).is_err());
+    a.abort_pending(stale);
+    assert!(a.step_slots(&mut live, |_, _, _| false).unwrap()[0]);
+    let [last] = live;
+    assert_eq!(a.close_slot(last).finish_reason, FinishReason::Cancelled);
+}

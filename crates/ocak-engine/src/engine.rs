@@ -306,6 +306,7 @@ pub struct NativeEngine {
     draft_cap: usize,
     pager: RadixPager,
     slot_owner: Arc<()>,
+    final_prefill: Option<Arc<()>>,
     pager_epoch: u64,
     /// Recurrent-state snapshots at page-aligned prompt prefixes (hybrid models only).
     rec: RecSnapCache,
@@ -751,6 +752,7 @@ impl NativeEngine {
             native_mtp,
             pager: RadixPager::new(n_pages),
             slot_owner: Arc::new(()),
+            final_prefill: None,
             pager_epoch: 0,
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
@@ -842,7 +844,9 @@ impl NativeEngine {
 
     pub fn check_session(&self) -> Result<(), EngineError> {
         if self.retired { return Err(EngineError::Rebuild("retired session".into())); }
-        self.exec.check_ready()
+        self.exec.check_ready()?;
+        if self.final_prefill.is_some() { return Err(EngineError::SlotsBusy); }
+        Ok(())
     }
 
     pub fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.exec.admission() }
@@ -948,6 +952,7 @@ impl NativeEngine {
         for p in std::mem::take(&mut self.parked) {
             self.exec.drop_parked(p.id);
         }
+        self.final_prefill = None;
         self.pager_epoch = next;
         self.kv_cache_loaded = false;
         self.kv_file = None;
@@ -1002,6 +1007,7 @@ impl NativeEngine {
     /// writes its sliding-window keys into a lease of its own instead of a retained one a continuation would adopt.
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         self.linear_cached.clear();
         self.linear_snap = None;
         let lease = match &mut self.swa {

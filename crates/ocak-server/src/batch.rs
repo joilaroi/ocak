@@ -684,6 +684,11 @@ impl BatchCoordinator {
                                 lp_sent = slot.logprobs().len();
                             }
                             if is_done {
+                                if slot.numerical_failure() {
+                                    active.engine.close_slot(slot);
+                                    let _ = done_tx.send(Err(ocak_engine::EngineError::Nan.to_string()));
+                                    continue;
+                                }
                                 let gr = active.engine.close_slot(slot);
                                 st.tokens_generated_total
                                     .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
