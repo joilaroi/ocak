@@ -35,12 +35,48 @@ pub struct HostTerminal {
 pub struct HostObserver {
     tx: SyncSender<HostTerminal>,
     dropped: u64,
+    attempted: u64,
+    rejected_keys: u64,
+    last: Option<(RunKey, std::sync::Weak<()>)>,
+    closed: bool,
+    requests: std::collections::BTreeSet<u64>,
 }
 
 impl HostObserver {
-    pub fn new(tx: SyncSender<HostTerminal>) -> Self { Self { tx, dropped: 0 } }
+    pub fn new(tx: SyncSender<HostTerminal>) -> Self { Self { tx, dropped: 0, attempted: 0, rejected_keys: 0,
+        last: None, closed: false, requests: Default::default() } }
     pub fn dropped(&self) -> u64 { self.dropped }
+    pub fn attempted(&self) -> u64 { self.attempted }
+    pub fn rejected_keys(&self) -> u64 { self.rejected_keys }
+
+    /// The coordinator owns the key. Never silently rewrite a signed identity.
+    /// None means either the first key or epoch exhaustion (inspect attempted).
+    pub fn expected_epoch(&self) -> Option<u64> {
+        self.last.as_ref()?.0.epoch.checked_add(u64::from(self.closed))
+    }
+
+    fn admit(&mut self, k: &RunKey, owner: &std::sync::Arc<()>) -> Result<(), EngineError> {
+        let local = std::sync::Arc::downgrade(owner);
+        let coherent = self.last.as_ref().is_none_or(|(prev, instance)| {
+            k.run == prev.run && k.build == prev.build && k.model_sha256 == prev.model_sha256
+                && k.session == prev.session && self.expected_epoch() == Some(k.epoch)
+                && (self.closed || (instance.ptr_eq(&local) && !self.requests.contains(&k.request)))
+        });
+        if !coherent || self.attempted >= 100_000 {
+            self.rejected_keys = self.rejected_keys.saturating_add(1);
+            return Err(EngineError::Admission("invalid observer scope, epoch or request".into()));
+        }
+        if self.closed { self.requests.clear(); }
+        self.requests.insert(k.request);
+        self.attempted += 1;
+        self.last = Some((k.clone(), local));
+        // Fail closed on unwinding before terminal publication.
+        self.closed = true;
+        Ok(())
+    }
+
     fn publish(&mut self, mut record: HostTerminal) {
+        self.closed = matches!(record.outcome, "cancelled" | "reload" | "device_lost");
         record.prior_drops = self.dropped;
         if self.tx.try_send(record).is_err() {
             self.dropped = self.dropped.saturating_add(1);
@@ -81,15 +117,19 @@ impl NativeEngine {
     pub fn generate_observed<F: FnMut(u32, &str) -> bool>(
         &mut self, req: &GenRequest, key: RunKey, observer: &mut HostObserver, mut callback: F,
     ) -> Result<GenResult, EngineError> {
+        observer.admit(&key, &self.slot_owner)?;
         let load_plan = self.admission().cloned();
         let before = self.exec.kv_capacity();
         let (mut calls, mut bytes, mut first) = (0u64, 0u64, None);
         let start = Instant::now();
-        let result = self.generate(req, |id, text| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.generate(req, |id, text| {
             first.get_or_insert_with(|| start.elapsed().as_nanos());
             calls = calls.saturating_add(1);
             bytes = bytes.saturating_add(text.len() as u64);
             callback(id, text)
+        }))).unwrap_or_else(|payload| {
+            self.retired = true;
+            std::panic::resume_unwind(payload)
         });
         let elapsed = start.elapsed().as_nanos();
         let ok = result.as_ref().ok();
@@ -168,4 +208,39 @@ fn pe_cache_events() {
     assert!(cache_demand(&[],&[8],&sizes).is_none());
     sizes[7] = u64::MAX;
     assert!(cache_demand(&[],&ids,&sizes).is_none());
+}
+
+#[test]
+fn pe_epoch_closes_even_if_the_terminal_drops() {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let mut observer = HostObserver::new(tx);
+    let owner = std::sync::Arc::new(());
+    let other = std::sync::Arc::new(());
+    let mut key = RunKey { run:"r".into(), model_sha256:"a".repeat(64), build:"b".into(),
+        session:1, epoch:8, request:0 };
+    observer.admit(&key, &owner).unwrap();
+    let send = |o: &mut HostObserver, k: &RunKey, status: &'static str| o.publish(HostTerminal {
+        key:k.clone(), backend:"test".into(), polaris:false, outcome:status, host_elapsed_ns:1,
+        first_callback_ns:None, callbacks:0, offered_utf8_bytes:0, returned_tokens:None, timings:None,
+        load_plan:None, kv_capacity_before:None, kv_capacity_after:None, prior_drops:0,
+    });
+    send(&mut observer, &key, "rejected");
+    assert!(observer.admit(&key, &owner).is_err());
+    key.request += 1;
+    assert!(observer.admit(&key, &other).is_err());
+    observer.admit(&key, &owner).unwrap();
+    send(&mut observer, &key, "cancelled");
+    assert_eq!(observer.dropped(), 1);
+    assert_eq!(observer.expected_epoch(), Some(9));
+    key.request += 1;
+    assert!(observer.admit(&key, &owner).is_err());
+    key.epoch = 9;
+    observer.admit(&key, &owner).unwrap();
+    rx.try_recv().unwrap();
+    send(&mut observer, &key, "reload");
+    assert_eq!(rx.try_recv().unwrap().prior_drops, 1);
+    key.epoch = 10;
+    observer.admit(&key, &other).unwrap();
+    send(&mut observer, &key, "device_lost");
+    assert_eq!(observer.rejected_keys(), 3);
 }
