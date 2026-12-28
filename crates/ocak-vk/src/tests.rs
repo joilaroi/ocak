@@ -4477,8 +4477,7 @@ fn vk_copy_queue_bench() {
     let mut best = f64::MAX;
     for _ in 0..5 {
         let t = std::time::Instant::now();
-        let v = c.copy_async(&[(&src, &dst, bytes)], 0).unwrap();
-        c.wait_copy(v).unwrap();
+        c.copy_and_wait(&[(&src, &dst, bytes)], None).unwrap();
         best = best.min(t.elapsed().as_secs_f64());
     }
     eprintln!("copy queue: {:.1} GB/s", bytes as f64 / best / 1e9);

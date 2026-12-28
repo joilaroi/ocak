@@ -35,9 +35,8 @@ pub struct Recorder<'a> {
     pub(crate) attn_vis_end: u32,
     /// Optional per-query-head attention sink logits `[n_heads]` (`gpt-oss`).
     pub(crate) attn_sinks: Option<vk::Buffer>,
-    /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
-    pub(crate) sync_wait: u64,
-    pub(crate) sync_signal: u64,
+    pub(crate) stage: crate::stage::Ring,
+    pub(crate) banks: Option<[&'a [Buffer; 3]; 2]>,
 }
 
 /// The second pass of split attention: buffers (partials, output, sinks), push constants and heads.
@@ -89,6 +88,9 @@ impl Drop for Recorder<'_> {
         // must not be freed under it.
         if self.exec.split_pending {
             self.ctx.drain_async(&mut self.exec);
+        }
+        if self.stage.last_copy != 0 {
+            let _ = self.ctx.wait_copy(self.stage.last_copy);
         }
     }
 }
@@ -295,16 +297,43 @@ impl<'a> Recorder<'a> {
         self.exec.qpool == vk::QueryPool::null() && self.ctx.push_desc.is_some()
     }
 
-    /// The next submission of this recording (`split` or the final one) waits for copy-queue point `wait_copy` (see
-    /// `VkContext::copy_async`) before it starts and signals main point `signal_main` when it is done (0: none).
-    pub fn set_submit_sync(&mut self, wait_copy: u64, signal_main: u64) {
-        self.sync_wait = wait_copy;
-        self.sync_signal = signal_main;
+    /// Bind both destination sets once. Neither is allowed to be a source.
+    pub fn stage_banks(&mut self, sets: [&'a [Buffer; 3]; 2]) -> Result<(), VkError> {
+        if self.banks.is_some() || !self.can_split() || !self.ctx.has_copy_queue() {
+            return Err(VkError::InvalidCopy("ineligible staging banks"));
+        }
+        for (i, dst) in sets.iter().flat_map(|s| s.iter()).enumerate() {
+            if !std::ptr::eq(dst.ctx.as_ref(), self.ctx)
+                || sets.iter().flat_map(|s| s.iter()).take(i).any(|b| b.buf == dst.buf) {
+                return Err(VkError::InvalidCopy("foreign or overlapping banks"));
+            }
+        }
+        self.banks = Some(sets);
+        Ok(())
     }
 
-    /// Submits `bufs` on the main queue with the pending `set_submit_sync` waits / signals.
+    pub fn stage_copy(&mut self, bank: usize, src: [(&'a Buffer, u64); 3]) -> Result<(), VkError> {
+        let sets = self.banks.ok_or(VkError::InvalidCopy("unbound staging"))?;
+        let q = self.ctx.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        let done = q.main_submitted.load(std::sync::atomic::Ordering::Acquire);
+        let wait = self.stage.dependency(bank, done).ok_or(VkError::InvalidCopy("bank in use"))?;
+        if sets.iter().flat_map(|s| s.iter()).any(|d| src.iter().any(|(s, _)| s.buf == d.buf)) {
+            return Err(VkError::InvalidCopy("source is a staging bank"));
+        }
+        let batch: [_; 3] = std::array::from_fn(|i| (src[i].0, &sets[bank][i], src[i].1));
+        let point = self.ctx.copy_async(&batch, wait)?;
+        self.stage.issued(bank, point);
+        Ok(())
+    }
+
+    pub fn consume_stage(&mut self, bank: usize) -> Result<[u64; 4], VkError> {
+        let q = self.ctx.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        let done = q.main_submitted.load(std::sync::atomic::Ordering::Acquire);
+        self.stage.consume(bank, done).ok_or(VkError::InvalidCopy("missing or overlapping consumer"))
+    }
+
     unsafe fn submit_synced(&mut self, bufs: &[vk::CommandBuffer], fence: vk::Fence) -> Result<(), VkError> {
-        let (w, sg) = (std::mem::take(&mut self.sync_wait), std::mem::take(&mut self.sync_signal));
+        let [_, _, w, sg] = self.stage.pending.take().unwrap_or_default();
         match (&self.ctx.copyq, w > 0 || sg > 0) {
             (Some(q), true) => {
                 let waits = [q.copy_sem];
@@ -447,7 +476,8 @@ impl<'a> Recorder<'a> {
     pub(crate) fn end_submit(&mut self) -> Result<(), VkError> {
         unsafe {
             self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
-            if self.sync_wait > 0 || self.sync_signal > 0 {
+            if !self.stage.all_consumed() { return Err(VkError::InvalidCopy("unconsumed bank")); }
+            if self.stage.pending.is_some() {
                 self.ctx.device.reset_fences(&[self.exec.fence])?;
                 let bufs = [self.exec.cmd_buf];
                 self.submit_synced(&bufs, self.exec.fence)?;
@@ -455,6 +485,7 @@ impl<'a> Recorder<'a> {
             } else {
                 self.ctx.submit_wait(&self.exec)?;
             }
+            self.stage.last_copy = 0;
             self.ctx.drain_async(&mut self.exec);
             let n = self.exec.q_names.len();
             if n > 0 {

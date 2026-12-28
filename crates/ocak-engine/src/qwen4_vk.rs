@@ -18,18 +18,6 @@ fn defer_barriers() -> bool {
     !cfg!(feature = "polaris-fp32") && *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
 }
 
-/// Main-queue sync points reserved for one prefill chunk (`run_inputs`): on drop, the ones never submitted (early
-/// exit, error) are signaled from the host so no copy waits on them forever.
-struct MainPoints<'a>(&'a Arc<VkContext>, u64, bool);
-
-impl Drop for MainPoints<'_> {
-    fn drop(&mut self) {
-        if self.2 {
-            self.0.release_main_points(self.1);
-        }
-    }
-}
-
 fn be(e: ocak_vk::VkError) -> EngineError {
     EngineError::Backend(e.to_string())
 }
@@ -3683,9 +3671,7 @@ impl Qwen4VkExec {
             .filter(|&v| v > 0)
             .unwrap_or(8);
         // Prefill chunks over host-resident layers: the copy queue stages the experts of host layer k into set k % 2,
-        // two layers ahead, so the PCIe copy runs alongside the compute instead of stalling it (`qwen4_stage_overlap`).
-        // Main sync point `base + k + 1` marks host layer k's matmuls done (its set free again); copy point `cvals[k]`
-        // marks its experts staged.
+        // only after the previous reader of a bank has a queue receipt.
         let host: Vec<usize> = match (&self.stage, &self.stage2) {
             (Some(_), Some(_))
                 if !small && !multi && ctx.has_copy_queue() && rec.can_split() && self.layers.iter().all(|l| l.exp.is_some()) =>
@@ -3703,34 +3689,18 @@ impl Qwen4VkExec {
             _ => Vec::new(),
         };
         let stage_sets: [Option<&[Buffer; 3]>; 2] = [self.stage.as_ref(), self.stage2.as_ref()];
-        // Validate the entire ring before reserving any timeline point.
-        let extents = host.iter().enumerate().map(|(k, &il)| {
-            transfer_sizes(self.layers[il].exp.as_ref().expect("host layer"),
-                stage_sets[k % 2].expect("staging set"), n_exp as u64)
-        }).collect::<Result<Vec<_>, _>>()?;
-        let base = if host.is_empty() {
-            0
-        } else {
-            ctx.reserve_main_points(host.len() as u64)
-        };
-        let _points = MainPoints(&ctx, base + host.len() as u64, !host.is_empty());
-        let issue = |k: usize, wait_main: u64| -> Result<u64, EngineError> {
-            let e = self.layers[host[k]].exp.as_ref().expect("host layer");
-            let st = stage_sets[k % 2].expect("staging set");
-            let [gate, up, down] = extents[k];
-            ctx.copy_async(
-                &[
-                    (&e.gate.buf, &st[0], gate),
-                    (&e.up.buf, &st[1], up),
-                    (&e.down.buf, &st[2], down),
-                ],
-                wait_main,
-            )
-            .map_err(be)
-        };
-        let mut cvals: Vec<u64> = Vec::with_capacity(host.len());
-        for k in 0..host.len().min(2) {
-            cvals.push(issue(k, 0)?);
+        let mut staged = Vec::with_capacity(host.len());
+        if !host.is_empty() {
+            rec.stage_banks([stage_sets[0].unwrap(), stage_sets[1].unwrap()]).map_err(be)?;
+            for (k, &il) in host.iter().enumerate() {
+                let e = self.layers[il].exp.as_ref().expect("host layer");
+                let st = stage_sets[k % 2].expect("staging set");
+                let [gate, up, down] = transfer_sizes(e, st, n_exp as u64)?;
+                staged.push([(&e.gate.buf, gate), (&e.up.buf, up), (&e.down.buf, down)]);
+            }
+            for (k, &batch) in staged.iter().take(2).enumerate() {
+                rec.stage_copy(k, batch).map_err(be)?;
+            }
         }
         let mut host_k = 0usize;
         let fanout = self.cpu.n_expert_used().1;
@@ -3799,10 +3769,14 @@ impl Qwen4VkExec {
             }
             match &l.exp {
                 Some(e) => {
+                    let mut dependency = None;
                     let pre = if host.get(host_k) == Some(&il) {
                         // The part from here waits for this layer's copy and, once done, frees its set.
                         rec.split().map_err(be)?;
-                        rec.set_submit_sync(cvals[host_k], base + host_k as u64 + 1);
+                        if host_k > 0 && host_k + 1 < host.len() {
+                            rec.stage_copy((host_k + 1) % 2, staged[host_k + 1]).map_err(be)?;
+                        }
+                        dependency = Some(rec.consume_stage(host_k % 2).map_err(be)?);
                         Some(stage_sets[host_k % 2].expect("staging set"))
                     } else {
                         None
@@ -3816,10 +3790,6 @@ impl Qwen4VkExec {
                             rec.copy_buf_region(&self.b.cache_ids, 0, buf, off + len, len);
                             rec.copy_buf_region(&self.b.cache_misses, 0, buf, off + 2 * len, 4 + 2 * len);
                         }
-                        let dependency = pre.map(|_| {
-                            let k = host_k as u64;
-                            [k % 2, if k < 2 { 0 } else { base + k - 1 }, cvals[host_k], base + k + 1]
-                        });
                         captured.push(RouteLayer {
                             layer: il, path, slots: e.cache.as_ref().map_or(0, |c| c.slots),
                             slices: [e.g_slice, e.u_slice, e.d_slice], dependency,
@@ -3828,9 +3798,6 @@ impl Qwen4VkExec {
                     }
                     expected = expected.checked_add(bt).ok_or_else(|| EngineError::Backend("route count overflow".into()))?;
                     if pre.is_some() {
-                        if host_k + 2 < host.len() {
-                            cvals.push(issue(host_k + 2, base + host_k as u64 + 1)?);
-                        }
                         host_k += 1;
                     }
                     rec.hc_combine_add_batch(&self.b.res, &self.b.sh_out, &self.b.moe_up, &self.b.inj_f, nn, st, bt);

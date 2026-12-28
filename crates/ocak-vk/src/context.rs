@@ -70,6 +70,7 @@ pub struct VkContext {
     /// Set while `upload_async` copies may be in flight, so `Buffer::drop` knows to wait for
     /// them (cleared by `drain_async`). Never set while a `Recorder` holds `exec`.
     pub(crate) async_pending: AtomicBool,
+    pub(crate) copy_limits: (u32, u64),
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
     pub(crate) copyq: Option<crate::copyq::CopyQueue>,
@@ -964,7 +965,8 @@ impl VkContext {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 &[],
             )?;
-            let ts_period_ns = instance.get_physical_device_properties(phys).limits.timestamp_period as f64;
+            let limits = instance.get_physical_device_properties(phys).limits;
+            let ts_period_ns = limits.timestamp_period as f64;
             let qpool = if gpu_profile() {
                 device.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
@@ -1001,6 +1003,7 @@ impl VkContext {
                 q8_scratch,
                 q8_scratch_mem,
                 async_pending: AtomicBool::new(false),
+                copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
                 exec: Mutex::new(ExecState {
                     cmd_pool,
                     cmd_buf,
@@ -1487,8 +1490,8 @@ impl VkContext {
             attn_softcap: 0.0,
             attn_vis_end: 0,
             attn_sinks: None,
-            sync_wait: 0,
-            sync_signal: 0,
+            stage: Default::default(),
+            banks: None,
         })
     }
 }

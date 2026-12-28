@@ -1,6 +1,6 @@
 //! Second (async compute) queue for bulk copies that run alongside the main queue's work, ordered against it with
 //! two timeline semaphores: `copy` counts finished copy submissions, `main` counts the points main-queue submissions
-//! signal (`Recorder::set_submit_sync`).
+//! signal (`Recorder::consume_stage`).
 
 use crate::*;
 use ash::vk;
@@ -16,7 +16,6 @@ pub(crate) struct CopyQueue {
     pub(crate) copy_sem: vk::Semaphore,
     pub(crate) main_sem: vk::Semaphore,
     copy_val: AtomicU64,
-    main_val: AtomicU64,
     /// Highest main point handed to a main-queue submission (what the queue itself will still signal).
     pub(crate) main_submitted: AtomicU64,
 }
@@ -68,7 +67,6 @@ impl CopyQueue {
             copy_sem,
             main_sem,
             copy_val: AtomicU64::new(0),
-            main_val: AtomicU64::new(0),
             main_submitted: AtomicU64::new(0),
         })
     }
@@ -85,7 +83,7 @@ impl CopyQueue {
 }
 
 impl VkContext {
-    /// Error path only. The recorder and MainPoints guard must already have dropped.
+    /// Error path only. The recorder must already have dropped.
     pub fn drain_failed_work(&self) -> Result<(), VkError> {
         let _exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         let _copy = self.copyq.as_ref().map(|q| q.ring.lock().unwrap_or_else(|e| e.into_inner()));
@@ -98,40 +96,17 @@ impl VkContext {
         self.copyq.is_some()
     }
 
-    /// Reserves `n` consecutive main-queue sync points; returns the value before the first (points are `base + 1 ..=
-    /// base + n`). Every reserved point must be signaled eventually (`set_submit_sync`, or `signal_main` on error).
-    pub fn reserve_main_points(&self, n: u64) -> u64 {
-        self.copyq.as_ref().expect("copy queue").main_val.fetch_add(n, Ordering::Relaxed)
+    /// Standalone clients cannot escape with a raw queue ticket.
+    pub fn copy_and_wait(&self, copies: &[(&Buffer, &Buffer, u64)], groups: Option<u32>) -> Result<(), VkError> {
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_async(&mut exec);
+        let point = self.copy_async_groups(copies, 0, groups.unwrap_or_else(copyq_groups))?;
+        self.wait_copy(point)
     }
 
-    /// Ends an overlapped run: waits for every main point a submission will signal (so the timeline stays
-    /// monotonic), signals `value` from the host if the queue did not reach it (points reserved for submissions that
-    /// never happened, e.g. after an error or an early exit), then waits for every issued copy so no staging set is
-    /// still being written when the caller reuses or frees it.
-    pub fn release_main_points(&self, value: u64) {
-        if let Some(q) = &self.copyq {
-            let dev = &self.device;
-            unsafe {
-                let sub = q.main_submitted.load(Ordering::Acquire);
-                let sems = [q.main_sem];
-                let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&[sub]), u64::MAX);
-                let cur = dev.get_semaphore_counter_value(q.main_sem).unwrap_or(0);
-                if cur < value {
-                    let _ = dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(q.main_sem).value(value));
-                }
-                let csems = [q.copy_sem];
-                let cv = {
-                    let _ring = q.ring.lock().unwrap_or_else(|e| e.into_inner());
-                    [q.copy_val.load(Ordering::Acquire)]
-                };
-                let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&csems).values(&cv), u64::MAX);
-            }
-        }
-    }
-
-    /// Blocks until copy point `value` is reached.
-    pub fn wait_copy(&self, value: u64) -> Result<(), VkError> {
-        let q = self.copyq.as_ref().expect("copy queue");
+    pub(crate) fn wait_copy(&self, value: u64) -> Result<(), VkError> {
+        let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("queue unavailable"))?;
+        if value > q.copy_val.load(Ordering::Acquire) { return Err(VkError::InvalidCopy("unknown point")); }
         let sems = [q.copy_sem];
         let vals = [value];
         unsafe {
@@ -142,30 +117,26 @@ impl VkContext {
     }
 
     /// Submits `copies` (src, dst, bytes; offset 0) on the copy queue once main sync point `wait_main` is reached (0:
-    /// right away). Returns the copy point a main-queue submission waits for (`set_submit_sync`).
-    pub fn copy_async(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64) -> Result<u64, VkError> {
+    /// right away). Returns the copy point a main-queue submission waits for (`consume_stage`).
+    pub(crate) fn copy_async(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64) -> Result<u64, VkError> {
         self.copy_async_groups(copies, wait_main, copyq_groups())
     }
 
     /// `copy_async` with the shader copy's workgroup count given (0 = driver copy). `ocak hw --measure` uses it to
     /// time host-memory reads at full width, which is the rate kernels reading host-resident weights get.
-    pub fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
-        let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("queue unavailable"))?;
-        if wait_main > q.main_val.load(Ordering::Acquire) {
-            return Err(VkError::InvalidCopy("unreserved dependency"));
+    fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
+        let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        if wait_main > q.main_submitted.load(Ordering::Acquire) || copies.is_empty() {
+            return Err(VkError::InvalidCopy("empty batch or unsubmitted wait"));
         }
-        // No command or timeline mutation before the whole batch passes.
         for (i, &(s, d, n)) in copies.iter().enumerate() {
-            if n == 0 { continue; }
             if !std::ptr::eq(self, s.ctx.as_ref()) || !std::ptr::eq(self, d.ctx.as_ref())
-                || n > s.size().min(d.size()) || n % 4 != 0 {
+                || n == 0 || n > s.size().min(d.size()) || n % 4 != 0 {
                 return Err(VkError::InvalidCopy("context or extent"));
             }
-            if copies.iter().enumerate().any(|(j, &(src, dst, size))| {
-                size != 0 && (src.buf == d.buf || (i != j && dst.buf == d.buf))
-            }) {
-                return Err(VkError::InvalidCopy("aliased staging buffers"));
-            }
+            if copies.iter().enumerate().any(|(j, &(source, dst, _))| {
+                source.buf == d.buf || (i != j && dst.buf == d.buf)
+            }) { return Err(VkError::InvalidCopy("aliased staging buffers")); }
         }
         let dev = &self.device;
         unsafe {
@@ -203,12 +174,12 @@ impl VkContext {
                     continue;
                 }
                 match &self.push_desc {
-                    Some(pd) if groups > 0 && n % 16 == 0 && n / 16 <= u32::MAX as u64 => {
+                    Some(pd) if groups > 0 && groups <= self.copy_limits.0 && n % 16 == 0 && n <= self.copy_limits.1 => {
                         let pipe = &self.pipelines.copy_v4;
                         dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
                         let infos = [
-                            vk::DescriptorBufferInfo::default().buffer(s.buf).offset(0).range(vk::WHOLE_SIZE),
-                            vk::DescriptorBufferInfo::default().buffer(d.buf).offset(0).range(vk::WHOLE_SIZE),
+                            vk::DescriptorBufferInfo::default().buffer(s.buf).offset(0).range(n),
+                            vk::DescriptorBufferInfo::default().buffer(d.buf).offset(0).range(n),
                         ];
                         let writes = [
                             vk::WriteDescriptorSet::default()
@@ -229,8 +200,6 @@ impl VkContext {
                 }
             }
             dev.end_command_buffer(cmd)?;
-            // Only the ring owner submits. Never publish a point before acceptance:
-            // a concurrent drain could otherwise wait forever on a rejected submission.
             let val = q.copy_val.load(Ordering::Relaxed).checked_add(1)
                 .ok_or(VkError::InvalidCopy("timeline exhausted"))?;
             let waits = [q.main_sem];
