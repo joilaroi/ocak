@@ -81,3 +81,14 @@ if __name__=='__main__':
     refused('rewritten plan',case,'plan order')
     other=[lines[0],synthetic('stop',9,2)]
     refused('epoch gap',(other,links(other),receipt(2)),'unclosed or inconsistent terminal stream')
+    from int1_gate import close_wire
+    wire=[lines]+[json.dumps(x).encode() for x in args[1:]]
+    assert close_wire(*wire)==close(*args)
+    for i, name in [(1,b'key'), (2,b'writer'), (3,b'receipt')]:
+        bad=wire.copy()
+        bad[i]=bad[i].replace(b'"'+name+b'":',b'"'+name.upper()+b'":null,"'+name+b'":',1)
+        try: close_wire(*bad)
+        except ValueError as ex:
+            if str(ex)!='duplicate': raise
+            print(name.decode(), 'case collision rejected')
+        else: raise AssertionError(name)

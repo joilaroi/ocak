@@ -53,3 +53,13 @@ def close(records, plan, receipt, deliveries=None):
         need(summary['terminal']==expected[h['outcome']], 'host/delivery divergence')
         # ACK is exclusively Monitor's projection of independent server events.
     return dict(result, delivery_checked=True)
+
+def close_wire(records, plan_bytes, receipt_bytes, deliveries_bytes=None):
+    """External boundary. Preserve duplicate keys until INT1 has checked them.
+    INT1 limits each envelope to 1 MiB. Never split a failed envelope to retry.
+    """
+    from interop.engine_host import load
+    plan = load(plan_bytes)
+    receipt = load(receipt_bytes)
+    deliveries = None if deliveries_bytes is None else load(deliveries_bytes)
+    return close(records, plan, receipt, deliveries)
