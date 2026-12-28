@@ -281,6 +281,16 @@ pub enum Generated {
     Slot(Box<ActiveSlot>),
 }
 
+/// Never let a successful cleanup hide the triggering error, or lose a
+/// failed cleanup behind a different triggering error.
+fn settled<T>(work: Result<T, EngineError>, cleanup: Result<(), EngineError>) -> Result<T, EngineError> {
+    match (work, cleanup) {
+        (Err(cause), Err(e)) => Err(cause.with_cleanup(e)),
+        (Ok(_), Err(e)) => Err(e.partial()),
+        (r, Ok(())) => r,
+    }
+}
+
 /// Allocates KV pages up to position `pos`.
 fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Result<(), EngineError> {
     let need = pos / PAGE_TOKENS + 1;
@@ -842,6 +852,16 @@ impl NativeEngine {
         false
     }
 
+    /// Any panic crossing a mutable execution boundary poisons the instance
+    /// even if a library client catches it outside the server.
+    fn guarded<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)))
+            .unwrap_or_else(|payload| {
+                self.retired = true;
+                std::panic::resume_unwind(payload)
+            })
+    }
+
     pub fn check_session(&self) -> Result<(), EngineError> {
         if self.retired { return Err(EngineError::Rebuild("retired session".into())); }
         self.exec.check_ready()?;
@@ -1017,9 +1037,15 @@ impl NativeEngine {
         if let Some(l) = lease {
             self.exec.set_swa_lease(l);
         }
-        let r = f(self);
+        let r = self.guarded(f);
         self.swa_end(lease, None);
-        r
+        match r {
+            Err(e) if e.requires_reload() || matches!(&e, EngineError::Backend(_) | EngineError::Nan) => {
+                self.retired = true;
+                Err(e.partial())
+            }
+            other => other,
+        }
     }
 
     /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
@@ -1029,7 +1055,7 @@ impl NativeEngine {
 
     fn eval_logits_and_hidden_inner(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         self.exec.reset_recurrent()?;
-        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
+        self.exec.set_rope_delta(0)?; // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut res = Ok(());
         for (pos, &tok) in tokens.iter().enumerate() {
@@ -1063,7 +1089,7 @@ impl NativeEngine {
 
     fn eval_logits_inner(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
         self.exec.reset_recurrent()?;
-        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
+        self.exec.set_rope_delta(0)?; // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let res = self.exec.forward_batch(
             tokens,
@@ -1141,7 +1167,7 @@ impl NativeEngine {
             tokens.truncate(self.max_ctx);
         }
         self.exec.reset_recurrent()?;
-        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
+        self.exec.set_rope_delta(0)?; // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut sum = vec![0f32; self.cfg.n_embd];
         let mut res = Ok(());

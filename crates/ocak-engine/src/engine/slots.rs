@@ -448,7 +448,7 @@ impl NativeEngine {
         if !Arc::ptr_eq(&self.slot_owner, &p.slot_owner) || p.pager_epoch != self.pager_epoch {
             return Err(EngineError::Input("foreign or expired pending slot".into()));
         }
-        let r = self.advance_chunk(p, max_tokens);
+        let r = self.guarded(|e| e.advance_chunk(p, max_tokens));
         if matches!(&r, Ok(true)) {
             self.final_prefill = Some(p.completion.clone());
         }
@@ -554,7 +554,7 @@ impl NativeEngine {
     /// Completes `open_slot` after the prompt has been evaluated: saves recurrent state, publishes the
     /// prefix to the radix cache and builds the slot's sampler / detokenizer state.
     fn finish_slot_open(&mut self, req: &GenRequest, prep: PreparedSlot, prompt_ms: f64) -> Result<ActiveSlot, EngineError> {
-        let r = self.commit_prefill(req, prep, prompt_ms);
+        let r = self.guarded(|e| e.commit_prefill(req, prep, prompt_ms));
         self.slot_result(r)
     }
 
@@ -683,7 +683,7 @@ impl NativeEngine {
             return Err(EngineError::Input("foreign or expired active slot".into()));
         }
         let mut sampler_failure = false;
-        let r = self.step_slots_inner(slots, on_token, &mut sampler_failure);
+        let r = self.guarded(|e| e.step_slots_inner(slots, on_token, &mut sampler_failure));
         // A sampler rejection of a single completed row is isolated. Never
         // apply this exception to a failed forward or a post-submit error.
         if sampler_failure {
@@ -867,10 +867,26 @@ impl NativeEngine {
     }
 
     /// Finalizes an `ActiveSlot`, registering its evaluated pages in the Radix KV tree and releasing active refs.
-    pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
+    pub fn close_slot(&mut self, slot: ActiveSlot) -> GenResult {
+        self.close_with_error(slot).0
+    }
+
+    /// Server-facing close reports failed state restoration to the owner.
+    pub fn try_close_slot(&mut self, slot: ActiveSlot) -> Result<GenResult, EngineError> {
+        if self.needs_replacement() {
+            return Err(EngineError::Rebuild("executor retired during batch close".into()));
+        }
+        let stale = !Arc::ptr_eq(&self.slot_owner, &slot.slot_owner) || self.pager_epoch != slot.pager_epoch;
+        let (gr, error) = self.close_with_error(slot);
+        if stale { return Err(EngineError::Input("foreign or expired slot".into())); }
+        match error { Some(e) => Err(e), None => Ok(gr) }
+    }
+
+    fn close_with_error(&mut self, mut slot: ActiveSlot) -> (GenResult, Option<EngineError>) {
+        let mut failure = None;
         slot.drain_tail();
         let local = Arc::ptr_eq(&self.slot_owner, &slot.slot_owner) && !self.needs_replacement();
-        let publish = local && slot.done && slot.eval_len > 0 && slot.finish != FinishReason::Cancelled
+        let mut publish = local && slot.done && slot.eval_len > 0 && slot.finish != FinishReason::Cancelled
             && slot.pager_epoch == self.pager_epoch && self.final_prefill.is_none();
         if !publish { slot.finish = FinishReason::Cancelled; }
         if local {
@@ -884,7 +900,14 @@ impl NativeEngine {
                 };
                 if publish && park {
                     if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len, solo) {
-                        eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
+                        if e.requires_reload() || self.needs_replacement() {
+                            self.retired = true;
+                            slot.finish = FinishReason::Cancelled;
+                            publish = false;
+                            failure = Some(e.partial());
+                        } else {
+                            eprintln!("ocak: optional parking skipped after restored state: {e}");
+                        }
                     }
                 }
                 self.release_rec_slot(id);
@@ -932,14 +955,15 @@ impl NativeEngine {
             mtp_drafted: slot.mtp_drafted,
             mtp_accepted: slot.mtp_accepted,
         };
-        GenResult {
+        let result = GenResult {
             stop_sequence: slot.stopf.matched().map(str::to_string),
             text: slot.full_text,
             tokens: slot.gen_tokens,
             logprobs: slot.logprobs,
             finish_reason: slot.finish,
             timings,
-        }
+        };
+        (result, failure)
     }
     /// Reserves a recurrent-state slot (device memory) for a new hybrid sequence; `None` when the
     /// executor has no memory for another one.
@@ -1168,7 +1192,7 @@ impl NativeEngine {
             Ok(())
         })();
         let save = self.exec.slot_state_save(id);
-        outcome.and(save)
+        settled(outcome, save)
     }
 
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).
@@ -1184,10 +1208,10 @@ impl NativeEngine {
             }
             let forward = self.forward_loaded_slot(s);
             let save = s.rec_slot.map(|id| self.exec.slot_state_save(id)).transpose();
-            forward.and(save.map(|_| ()))
+            settled(forward, save.map(|_| ()))
         })();
         let restored = parked.map(|state| self.exec.import_recurrent(&state)).transpose();
-        result.and(restored.map(|_| ()))
+        settled(result, require_restore(restored))
     }
 
     fn forward_loaded_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
@@ -1213,6 +1237,24 @@ impl NativeEngine {
         s.eval_len = s.tokens.len();
         Ok(())
     }
+}
+
+fn require_restore(r: Result<Option<bool>, EngineError>) -> Result<(), EngineError> {
+    match r? {
+        Some(false) => Err(EngineError::Rebuild("pending recurrent state refused".into())),
+        None | Some(true) => Ok(()),
+    }
+}
+
+#[test]
+fn pe_restore_refusal_and_double_failure() {
+    assert!(require_restore(Ok(None)).is_ok());
+    assert!(require_restore(Ok(Some(true))).is_ok());
+    let refused = require_restore(Ok(Some(false)));
+    assert!(refused.as_ref().unwrap_err().requires_reload());
+    let r = settled::<()>(Err(EngineError::Nan), refused).unwrap_err();
+    assert!(matches!(r.original(), EngineError::Nan) && r.requires_reload());
+    assert!(settled(Ok(()), Err(EngineError::Backend("save".into()))).unwrap_err().requires_reload());
 }
 
 fn check_width(row: &[f32], width: usize) -> Result<(), EngineError> {

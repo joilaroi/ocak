@@ -682,7 +682,13 @@ impl BatchCoordinator {
                                     let _ = done_tx.send(Err(ocak_engine::EngineError::Nan.to_string()));
                                     continue;
                                 }
-                                let gr = active.engine.close_slot(slot);
+                                let gr = match active.engine.try_close_slot(slot) {
+                                    Ok(gr) => gr,
+                                    Err(e) => {
+                                        let _ = done_tx.send(Err(e.to_string()));
+                                        continue;
+                                    }
+                                };
                                 st.tokens_generated_total
                                     .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
                                 st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
@@ -699,6 +705,9 @@ impl BatchCoordinator {
                                     done_tx,
                                 });
                             }
+                        }
+                        if active.engine.needs_replacement() {
+                            retire_batch!("slot closure retired the executor");
                         }
                     }
                     Err(e) => {

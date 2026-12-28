@@ -1268,3 +1268,17 @@ fn pe_capture_rejection_has_a_terminal_without_execution() {
     assert!(rx.try_recv().is_err());
     assert!(!e.needs_replacement());
 }
+
+#[test]
+#[cfg(panic = "unwind")]
+fn pe_caught_callback_panic_never_resumes_cpu() {
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.max_tokens = 4;
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = e.generate(&req, |_, _| panic!("consumer panic"));
+    })).is_err());
+    assert!(e.needs_replacement());
+    e.clear_kv();
+    let err = e.generate(&req, |_, _| panic!("reuse")).err().unwrap();
+    assert!(err.requires_reload());
+}

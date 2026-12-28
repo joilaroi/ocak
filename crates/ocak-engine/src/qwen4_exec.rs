@@ -1682,9 +1682,6 @@ impl Qwen4Exec {
         self.rope_delta = d;
     }
 
-    pub(crate) fn reset_state(&mut self) {
-        let _ = self.reset_recurrent();
-    }
 }
 
 impl Executor for Qwen4Exec {
