@@ -251,6 +251,7 @@ pub struct NemoChonkVkExec {
     layers: Vec<VkLayer>,
     seq: SeqStore,
     /// Sequences of the running multi-slot step (empty: all rows belong to the working sequence).
+    invalid: bool,
     rows: Vec<RowSeq>,
     b: VkScratch,
     last_logits: Vec<f32>,
@@ -651,6 +652,7 @@ impl NemoChonkVkExec {
             output,
             layers,
             seq,
+            invalid: false,
             rows: Vec::new(),
             b,
         };
@@ -693,6 +695,39 @@ impl NemoChonkVkExec {
         }
     }
 
+    fn admit(&self, tokens: &[u32], pos: usize) -> Result<(), EngineError> {
+        self.check_ready()?;
+        if tokens.is_empty() || tokens.iter().any(|&t| t as usize >= self.cfg.n_vocab) {
+            return Err(EngineError::Admission("empty or out-of-vocabulary input".into()));
+        }
+        if pos.checked_add(tokens.len()).is_none_or(|n| n > self.max_ctx || n > u32::MAX as usize) {
+            return Err(EngineError::Context("token range".into()));
+        }
+        Ok(())
+    }
+
+    // Set invalid before any possible partial writes, including on unwind.
+    fn mutate<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
+        self.check_ready()?;
+        self.invalid = true;
+        match f(self) {
+            Ok(value) => {
+                self.invalid = false;
+                Ok(value)
+            }
+            Err(error) => {
+                self.row_logits.clear();
+                let primary = error.partial();
+                // Retirement has already recorded the outcome of device settlement.
+                if self.ctx.check_health().is_err() { return Err(primary); }
+                match self.ctx.drain_failed_work() {
+                    Ok(()) => Err(primary),
+                    Err(e) => Err(primary.with_cleanup(EngineError::Backend(e.to_string()))),
+                }
+            }
+        }
+    }
+
     fn run_chunk(
         &mut self,
         tokens: &[u32],
@@ -701,21 +736,25 @@ impl NemoChonkVkExec {
         want_hidden: bool,
         argmax: bool,
     ) -> Result<Option<u32>, EngineError> {
-        let bt = tokens.len() as u32;
-        if bt == 0 {
-            return Ok(None);
-        }
-        if pos0 + tokens.len() > self.max_ctx {
-            return Err(EngineError::Context(format!(
-                "pos {} >= max_ctx {}",
-                pos0 + tokens.len() - 1,
-                self.max_ctx
-            )));
-        }
-
         if self.rows.is_empty() {
+            self.admit(tokens, pos0)?;
+            if tokens.len() > self.pb {
+                return Err(EngineError::Admission("chunk capacity".into()));
+            }
             self.seq.ensure_cap(pos0 + tokens.len())?;
         }
+        self.mutate(|this| this.run_admitted(tokens, pos0, want_logits, want_hidden, argmax))
+    }
+
+    fn run_admitted(
+        &mut self,
+        tokens: &[u32],
+        pos0: usize,
+        want_logits: bool,
+        want_hidden: bool,
+        argmax: bool,
+    ) -> Result<Option<u32>, EngineError> {
+        let bt = tokens.len() as u32;
         // GDP states and KV caches of every row's own sequence; everything else runs on all rows at once.
         let seqs = self.seq.of_rows(&self.rows);
 
@@ -732,7 +771,7 @@ impl NemoChonkVkExec {
         let bias_mode = if self.cfg.router_bias_on_logits { 2u32 } else { 1u32 };
 
         let t_start = std::time::Instant::now();
-        let mut rec = self.ctx.begin();
+        let mut rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
         rec.set_defer_barriers(true);
 
         // 1. Embed tokens into `cur` and replicate across the 3 streams.
@@ -1206,7 +1245,7 @@ impl NemoChonkVkExec {
                                     self.ctx
                                         .upload_async(stream, 0, &raw[(e0 as u64 * slice) as usize..(e1 as u64 * slice) as usize])
                                         .map_err(|e| EngineError::Backend(e.to_string()))?;
-                                    rec = self.ctx.begin();
+                                    rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                                     rec.set_defer_barriers(true);
                                     let n = e1 - e0;
                                     let list = if n == n_exp {
@@ -1291,7 +1330,7 @@ impl NemoChonkVkExec {
                                     .upload(&self.b.lat_out, 0, lat_bytes)
                                     .map_err(|e| EngineError::Backend(e.to_string()))?;
                             }
-                            rec = self.ctx.begin();
+                            rec = self.ctx.try_begin().map_err(|e| EngineError::Backend(e.to_string()))?;
                             rec.set_defer_barriers(true);
                             if lat_bytes.len() <= 65536 {
                                 rec.update(&self.b.lat_out, 0, lat_bytes);
@@ -1633,6 +1672,12 @@ pub(crate) fn cpu_latent_experts(
 }
 
 impl Executor for NemoChonkVkExec {
+    fn check_ready(&self) -> Result<(), EngineError> {
+        self.ctx.check_health().map_err(|e| EngineError::Backend(e.to_string()))?;
+        if self.invalid { return Err(EngineError::Rebuild("incomplete sequence".into())); }
+        Ok(())
+    }
+
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let mut t = crate::expert_cache::CacheTotals::default();
         let mut any = false;
@@ -1658,14 +1703,17 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        self.check_ready()?;
         self.seq.slot_alloc(id)
     }
 
     fn slot_state_save(&mut self, id: usize) -> Result<(), EngineError> {
+        self.check_ready()?;
         self.seq.slot_swap(id)
     }
 
     fn slot_state_load(&mut self, id: usize) -> Result<(), EngineError> {
+        self.check_ready()?;
         self.seq.slot_swap(id)
     }
 
@@ -1674,6 +1722,14 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn forward_multi_slot(&mut self, steps: &[SlotStep<'_>]) -> Result<Option<Vec<Vec<f32>>>, EngineError> {
+        self.check_ready()?;
+        let mut seen = std::collections::HashSet::new();
+        for step in steps {
+            self.admit(&[step.token], step.pos)?;
+            if !seen.insert(step.rec_slot) {
+                return Err(EngineError::Admission("aliased recurrent slots".into()));
+            }
+        }
         if !self.seq.grow_slots(steps)? {
             return Ok(None);
         }
@@ -1703,11 +1759,12 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn park_sequence(&mut self, id: usize, len: usize) -> Result<bool, EngineError> {
+        self.check_ready()?;
         self.seq.park(id, len)
     }
 
     fn unpark_sequence(&mut self, id: usize) -> Result<bool, EngineError> {
-        self.seq.unpark(id)
+        self.mutate(|this| this.seq.unpark(id))
     }
 
     fn drop_parked(&mut self, id: usize) {
@@ -1719,7 +1776,7 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn reset_recurrent(&mut self) -> Result<(), EngineError> {
-        self.seq.reset()
+        self.mutate(|this| this.seq.reset())
     }
 
     fn forward(&mut self, token: u32, pos: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
@@ -1732,9 +1789,10 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn forward_batch(&mut self, tokens: &[u32], pos0: usize, _page_table: &[u32], out: Out) -> Result<(), EngineError> {
+        self.admit(tokens, pos0)?;
         let mut off = 0usize;
         while off < tokens.len() {
-            let end = (off + self.pb).min(tokens.len());
+            let end = off.saturating_add(self.pb).min(tokens.len());
             let is_last = end == tokens.len();
             self.run_chunk(&tokens[off..end], pos0 + off, is_last && out.logits, is_last && out.hidden, false)?;
             off = end;
@@ -1747,11 +1805,12 @@ impl Executor for NemoChonkVkExec {
     }
 
     fn export_linear_state(&mut self) -> Result<Option<Vec<u8>>, EngineError> {
+        self.check_ready()?;
         self.seq.export().map(Some)
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
-        self.seq.import(data)
+        self.mutate(|this| this.seq.import(data))
     }
 
     fn logits(&self) -> &[f32] {
