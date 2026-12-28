@@ -28,8 +28,8 @@ use ash::vk;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkError {
-    #[error("vulkan context retired: invalid numerical decision, bits {0:#x}")]
-    Numerical(u32),
+    #[error("vulkan context retired: invalid numerical decision, bits {0:#x}, idle error {1:?}")]
+    Numerical(u32, Option<vk::Result>),
     #[error("vulkan context retired: {0:?}, idle error {1:?}")]
     Retired(vk::Result, Option<vk::Result>),
     #[error("invalid copy submission: {0}")]

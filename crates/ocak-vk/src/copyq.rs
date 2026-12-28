@@ -88,9 +88,9 @@ const LOST: u8 = 3;
 
 impl VkContext {
     pub(crate) fn numerical_failure(&self, bits: u32) -> VkError {
-        // Device still exists. Do not reuse prefix or recurrent state.
-        self.health.fetch_max(RETIRED, Ordering::AcqRel);
-        VkError::Numerical(bits)
+        // A compute fence alone does not close an independent copy queue.
+        // Settle both before health makes subsequent waits fail fast.
+        VkError::Numerical(bits, self.settle_locked())
     }
 
     pub fn check_health(&self) -> Result<(), VkError> {
@@ -109,6 +109,10 @@ impl VkContext {
     // All submitters hold exec. Never take the ring mutex recursively.
     pub(crate) fn retire_locked(&self, cause: vk::Result) -> VkError {
         if cause == vk::Result::ERROR_DEVICE_LOST { return self.submit_error(cause); }
+        VkError::Retired(cause, self.settle_locked())
+    }
+
+    fn settle_locked(&self) -> Option<vk::Result> {
         let idle = unsafe { self.device.device_wait_idle() }.err();
         let state = match idle {
             None => RETIRED,
@@ -117,7 +121,7 @@ impl VkContext {
         };
         if state == UNCERTAIN { self.hold_admission(); }
         self.health.fetch_max(state, Ordering::AcqRel);
-        VkError::Retired(cause, idle)
+        idle
     }
 
     pub fn drain_failed_work(&self) -> Result<(), VkError> {
