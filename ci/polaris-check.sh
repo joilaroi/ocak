@@ -13,7 +13,17 @@ rustc +1.97.0 -Vv
 cargo +1.97.0 -V
 glslc --version
 spirv-val --version
-dpkg-query -W glslc spirv-tools libvulkan-dev
+dpkg-query -W libvulkan-dev
+: "${PE_SHADER_PREFIX:?Missing shader toolchain}"
+for tool in glslc spirv-val spirv-dis; do
+ test "$(command -v "$tool")" = "$PE_SHADER_PREFIX/bin/$tool"
+ sha256sum "$PE_SHADER_PREFIX/bin/$tool"
+done
+# Compile a real specialization which failed in CI-01, before Cargo.
+probe="$(mktemp -d)"
+glslc --target-env=vulkan1.3 -O -DQ4_K -DACT256 crates/ocak-vk/shaders/qmm_q8.comp -o "$probe/qmm.spv"
+spirv-val --target-env vulkan1.3 "$probe/qmm.spv"
+rm -rf "$probe"
 # Separate shader compilation from the engine check; no GPU execution.
 cargo +1.97.0 check --locked -p ocak-vk "${vkfeatures[@]}"
 python3 - "$CARGO_TARGET_DIR" <<'PY'

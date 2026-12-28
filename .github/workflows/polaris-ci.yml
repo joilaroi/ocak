@@ -21,7 +21,18 @@ jobs:
         with:
           persist-credentials: false
       - name: Dependencies
-        run: sudo apt-get update && sudo apt-get install -y glslc spirv-tools libvulkan-dev
+        run: sudo apt-get update && sudo apt-get install -y libvulkan-dev
+      - name: Modern shader toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          conda_bin="${CONDA:-/usr/share/miniconda}/bin/conda"
+          if [[ ! -x "$conda_bin" ]]; then conda_bin="$(command -v conda)"; fi
+          prefix="$RUNNER_TEMP/polaris-shaders"
+          "$conda_bin" create --yes --prefix "$prefix" --override-channels -c conda-forge 'shaderc=2026.5*' spirv-tools
+          "$conda_bin" list --prefix "$prefix" --explicit
+          echo "$prefix/bin" >> "$GITHUB_PATH"
+          echo "PE_SHADER_PREFIX=$prefix" >> "$GITHUB_ENV"
       - name: Rust control toolchain
         run: rustup toolchain install 1.97.0 --profile minimal
       - name: Compile and inspect
