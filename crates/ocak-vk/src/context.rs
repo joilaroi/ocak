@@ -931,18 +931,24 @@ impl VkContext {
 
             // Host-cached staging when available: downloads (e.g. 1 MB of logits per sampled token)
             // read it back on the CPU, and uncached (write-combined) memory reads at ~200 MB/s.
-            let staging_usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            // A disjoint coherent word after both upload halves and every
+            // inline read. The descriptor range is exactly four bytes.
+            let align = instance.get_physical_device_properties(phys).limits.min_storage_buffer_offset_alignment.max(4);
+            if staging_size % align != 0 { return Err(VkError::InvalidCopy("fault word alignment")); }
+            let mapped_size = staging_size.checked_add(4).ok_or(VkError::InvalidCopy("staging extent"))?;
+            let staging_usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER;
             let host_cc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let (staging_buf, staging_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
-                staging_size,
+                mapped_size,
                 staging_usage,
                 host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
                 &[],
             )
-            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc, &[]))?;
-            let staging_ptr = device.map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())? as *mut u8;
+            .or_else(|_| alloc_raw_buffer(&device, &mem_props, mapped_size, staging_usage, host_cc, &[]))?;
+            let staging_ptr = device.map_memory(staging_mem, 0, mapped_size, vk::MemoryMapFlags::empty())? as *mut u8;
             let iq_data = ocak_gguf::iq_tables::packed_gpu_table();
             let iq_bytes = bytemuck::cast_slice::<u32, u8>(&iq_data);
             let (iq_buf, iq_mem) = alloc_raw_buffer(
@@ -1529,6 +1535,7 @@ impl VkContext {
         self.update_lifetimes(|life| life.recording = true);
         Ok(Recorder {
             failed: false,
+            numeric_guard: false,
             ctx: self,
             exec,
             defer_barriers: false,

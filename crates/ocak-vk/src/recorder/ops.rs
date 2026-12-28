@@ -1656,7 +1656,9 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(
-            n_heads * dim <= 1024 && n_heads <= 8,
+            (1..=8).contains(&n_heads) && dim > 0 && dim <= 1024 / n_heads
+                && kpool > 0 && top > 0 && pos0.checked_add(batch).is_some()
+                && wscale.is_finite() && wscale > 0.0,
             "idx_topk keeps q in 1024 floats of shared memory and at most 8 heads"
         );
         // Scores first, spread over (tokens, 64-block tiles) so concurrent workgroups share
@@ -1676,7 +1678,7 @@ impl<'a> Recorder<'a> {
                 } else {
                     &self.ctx.pipelines.idx_score
                 };
-                self.dispatch_raw(
+                self.dispatch_checked(
                     score_pipe,
                     &[q.buf, pooled.buf, score.buf, ids.buf, cnt.buf],
                     bytemuck::cast_slice(&pc),

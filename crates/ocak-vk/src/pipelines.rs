@@ -900,8 +900,8 @@ impl Pipelines {
             )?,
             idx_pool: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_pool.spv")), "idx_pool", 4, 36)?,
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
-            idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
-            idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
+            idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 6, 32)?,
+            idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 6, 32)?,
             attn_sparse: if has_mixed_dot {
                 bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?
             } else {
@@ -1071,11 +1071,11 @@ impl Pipelines {
                 2,
                 8,
             )?,
-            moe_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv")), "moe_topk", 4, 20)?,
+            moe_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv")), "moe_topk", 5, 20)?,
             moe_topk_softmax: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_softmax.spv")),
                 "moe_topk_softmax",
-                4,
+                5,
                 16,
             )?,
             qmv_nvfp4_id: bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmv_nvfp4_id.spv")), "qmv_nvfp4_id", 4, 32)?,

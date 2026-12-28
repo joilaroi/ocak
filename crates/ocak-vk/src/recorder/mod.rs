@@ -14,6 +14,7 @@ pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,
     pub(crate) exec: std::sync::MutexGuard<'a, ExecState>,
     pub(crate) failed: bool,
+    pub(crate) numeric_guard: bool,
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
@@ -163,20 +164,65 @@ impl<'a> Recorder<'a> {
         self.q8_cache.push(entry);
     }
 
+    // Existing submit/fence only. No polling, second queue submission or
+    // per-row host atomic. A new recording owns a fresh logical word.
+    fn fault_ptr(&self) -> *mut u32 {
+        unsafe { self.exec.staging_ptr.add(self.exec.staging_cap as usize).cast() }
+    }
+
+    fn expose_faults(&self) {
+        if !self.numeric_guard { return; }
+        let bar = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            self.ctx.device.cmd_pipeline_barrier(self.exec.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(), &bar, &[], &[]);
+        }
+    }
+
+    fn check_faults_after_wait(&self) -> Result<(), VkError> {
+        if self.numeric_guard {
+            let bits = unsafe { std::ptr::read_volatile(self.fault_ptr()) };
+            if bits != 0 { return Err(self.ctx.numerical_failure(bits)); }
+        }
+        Ok(())
+    }
+
+    fn dispatch_checked(&mut self, pipe: &PipelineBundle, buffers: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
+        if !self.numeric_guard {
+            unsafe { std::ptr::write_volatile(self.fault_ptr(), 0); }
+            self.numeric_guard = true;
+        }
+        self.dispatch_inner(pipe, buffers, pc, gx, gy, gz, true);
+    }
+
     pub(crate) fn dispatch_raw(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
-        debug_assert!(bufs.len() <= 16);
+        self.dispatch_inner(pipe, bufs, pc, gx, gy, gz, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_inner(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8],
+                      gx: u32, gy: u32, gz: u32, checked: bool) {
+        let binding_count = bufs.len() + usize::from(checked);
+        assert!(binding_count <= 16);
         self.q8_cache.clear();
         unsafe {
             let mut infos = [vk::DescriptorBufferInfo::default(); 16];
             for (i, &b) in bufs.iter().enumerate() {
                 infos[i] = vk::DescriptorBufferInfo::default().buffer(b).offset(0).range(vk::WHOLE_SIZE);
             }
+            if checked {
+                infos[bufs.len()] = vk::DescriptorBufferInfo::default().buffer(self.exec.staging_buf)
+                    .offset(self.exec.staging_cap).range(4);
+            }
             self.ctx
                 .device
                 .cmd_bind_pipeline(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             if let Some(ref pd) = self.ctx.push_desc {
                 let mut writes = [vk::WriteDescriptorSet::default(); 16];
-                for i in 0..bufs.len() {
+                for i in 0..binding_count {
                     writes[i] = vk::WriteDescriptorSet::default()
                         .dst_binding(i as u32)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -187,7 +233,7 @@ impl<'a> Recorder<'a> {
                     vk::PipelineBindPoint::COMPUTE,
                     pipe.layout,
                     0,
-                    &writes[..bufs.len()],
+                    &writes[..binding_count],
                 );
             } else {
                 let layouts = [pipe.ds_layout];
@@ -201,14 +247,14 @@ impl<'a> Recorder<'a> {
                     )
                     .expect("descriptor set alloc")[0];
                 let mut writes = [vk::WriteDescriptorSet::default(); 16];
-                for i in 0..bufs.len() {
+                for i in 0..binding_count {
                     writes[i] = vk::WriteDescriptorSet::default()
                         .dst_set(ds)
                         .dst_binding(i as u32)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(std::slice::from_ref(&infos[i]));
                 }
-                self.ctx.device.update_descriptor_sets(&writes[..bufs.len()], &[]);
+                self.ctx.device.update_descriptor_sets(&writes[..binding_count], &[]);
                 self.ctx
                     .device
                     .cmd_bind_descriptor_sets(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[ds], &[]);
@@ -304,10 +350,12 @@ impl<'a> Recorder<'a> {
     /// does not prove execution completion or the previous read of the output.
     pub fn split_for_host(&mut self) -> Result<(), VkError> {
         if !self.can_split() { return Err(VkError::InvalidCopy("host split unavailable")); }
+        self.expose_faults();
         self.split()?;
         self.failed = true;
         self.ctx.complete_fence(self.exec.alt_fence, true)?;
         self.exec.split_pending = false;
+        self.check_faults_after_wait()?;
         self.failed = false;
         Ok(())
     }
@@ -523,6 +571,7 @@ impl<'a> Recorder<'a> {
 
     pub(crate) fn end_submit(&mut self) -> Result<(), VkError> {
         self.ensure_recording()?;
+        self.expose_faults();
         unsafe {
             self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
             if !self.stage.all_consumed() { return Err(VkError::InvalidCopy("unconsumed bank")); }
@@ -536,6 +585,7 @@ impl<'a> Recorder<'a> {
             }
             self.stage.last_copy = 0;
             self.ctx.drain_async(&mut self.exec)?;
+            self.check_faults_after_wait()?;
             let n = self.exec.q_names.len();
             if n > 0 {
                 // (time, available): the fence has signalled, so a query that is not available now never will be (waiting

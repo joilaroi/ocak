@@ -87,6 +87,12 @@ pub(crate) const UNCERTAIN: u8 = 2;
 const LOST: u8 = 3;
 
 impl VkContext {
+    pub(crate) fn numerical_failure(&self, bits: u32) -> VkError {
+        // Device still exists. Do not reuse prefix or recurrent state.
+        self.health.fetch_max(RETIRED, Ordering::AcqRel);
+        VkError::Numerical(bits)
+    }
+
     pub fn check_health(&self) -> Result<(), VkError> {
         match self.health.load(Ordering::Acquire) {
             0 => Ok(()),
