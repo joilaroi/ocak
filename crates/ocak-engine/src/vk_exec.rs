@@ -540,6 +540,10 @@ struct SlotScratch {
 }
 
 impl Executor for VkExec {
+    fn check_ready(&self) -> Result<(), EngineError> {
+        self.ctx.check_health().map_err(|e| EngineError::Backend(e.to_string()))
+    }
+
     fn discard_sequence(&mut self) -> Result<bool, EngineError> {
         if self.cfg.canvas.is_some() { return Ok(false); }
         self.pending_image = None;

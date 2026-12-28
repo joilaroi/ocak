@@ -4092,6 +4092,7 @@ impl Executor for Qwen4VkExec {
         (self.cap > base && grace_ms != 0).then_some((base, grace_ms))
     }
     fn check_ready(&self) -> Result<(), EngineError> {
+        self.ctx.check_health().map_err(be)?;
         if self.invalid {
             return Err(EngineError::Rebuild("discard engine before using cached state".into()));
         }

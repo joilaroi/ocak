@@ -12,7 +12,7 @@ pub(crate) struct CopyQueue {
     pub(crate) family: u32,
     pool: vk::CommandPool,
     /// Command buffers with the fence of their last submission.
-    ring: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
+    ring: Mutex<Vec<(vk::CommandBuffer, vk::Fence, bool)>>,
     pub(crate) copy_sem: vk::Semaphore,
     pub(crate) main_sem: vk::Semaphore,
     copy_val: AtomicU64,
@@ -73,7 +73,7 @@ impl CopyQueue {
 
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        for &(_, f) in ring.iter() {
+        for &(_, f, _) in ring.iter() {
             device.destroy_fence(f, None);
         }
         device.destroy_command_pool(self.pool, None);
@@ -82,13 +82,41 @@ impl CopyQueue {
     }
 }
 
+const RETIRED: u8 = 1;
+pub(crate) const UNCERTAIN: u8 = 2;
+const LOST: u8 = 3;
+
 impl VkContext {
-    /// Error path only. The recorder must already have dropped.
+    pub fn check_health(&self) -> Result<(), VkError> {
+        match self.health.load(Ordering::Acquire) {
+            0 => Ok(()),
+            LOST => Err(VkError::Vk(vk::Result::ERROR_DEVICE_LOST)),
+            _ => Err(VkError::Retired(vk::Result::ERROR_UNKNOWN, None)),
+        }
+    }
+
+    pub(crate) fn submit_error(&self, e: vk::Result) -> VkError {
+        if e == vk::Result::ERROR_DEVICE_LOST { self.health.store(LOST, Ordering::Release); }
+        VkError::Vk(e)
+    }
+
+    // All submitters hold exec. Never take the ring mutex recursively.
+    pub(crate) fn retire_locked(&self, cause: vk::Result) -> VkError {
+        if cause == vk::Result::ERROR_DEVICE_LOST { return self.submit_error(cause); }
+        let idle = unsafe { self.device.device_wait_idle() }.err();
+        let state = match idle {
+            None => RETIRED,
+            Some(vk::Result::ERROR_DEVICE_LOST) => LOST,
+            Some(_) => UNCERTAIN,
+        };
+        self.health.fetch_max(state, Ordering::AcqRel);
+        VkError::Retired(cause, idle)
+    }
+
     pub fn drain_failed_work(&self) -> Result<(), VkError> {
         let _exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        let _copy = self.copyq.as_ref().map(|q| q.ring.lock().unwrap_or_else(|e| e.into_inner()));
-        unsafe { self.device.device_wait_idle()?; }
-        Ok(())
+        self.check_health()?;
+        unsafe { self.device.device_wait_idle() }.map_err(|e| self.retire_locked(e))
     }
 
     /// Whether `copy_async` runs copies on a queue of their own (else there is none and it must not be used).
@@ -99,7 +127,7 @@ impl VkContext {
     /// Standalone clients cannot escape with a raw queue ticket.
     pub fn copy_and_wait(&self, copies: &[(&Buffer, &Buffer, u64)], groups: Option<u32>) -> Result<(), VkError> {
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_async(&mut exec);
+        self.drain_async(&mut exec)?;
         let point = self.copy_async_groups(copies, 0, groups.unwrap_or_else(copyq_groups))?;
         self.wait_copy(point)
     }
@@ -107,11 +135,12 @@ impl VkContext {
     pub(crate) fn wait_copy(&self, value: u64) -> Result<(), VkError> {
         let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("queue unavailable"))?;
         if value > q.copy_val.load(Ordering::Acquire) { return Err(VkError::InvalidCopy("unknown point")); }
+        self.check_health()?;
         let sems = [q.copy_sem];
         let vals = [value];
         unsafe {
             self.device
-                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), u64::MAX)?;
+                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), u64::MAX).map_err(|e| self.retire_locked(e))?;
         }
         Ok(())
     }
@@ -126,6 +155,7 @@ impl VkContext {
     /// time host-memory reads at full width, which is the rate kernels reading host-resident weights get.
     fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
         let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        self.check_health()?;
         if wait_main > q.main_submitted.load(Ordering::Acquire) || copies.is_empty() {
             return Err(VkError::InvalidCopy("empty batch or unsubmitted wait"));
         }
@@ -141,13 +171,22 @@ impl VkContext {
         let dev = &self.device;
         unsafe {
             let mut ring = q.ring.lock().unwrap_or_else(|e| e.into_inner());
-            let free = ring.iter().position(|&(_, f)| dev.get_fence_status(f).unwrap_or(false));
-            let (cmd, fence) = match free {
+            let mut free = None;
+            for (i, &(_, f, busy)) in ring.iter().enumerate() {
+                if !busy || dev.get_fence_status(f).map_err(|e| self.retire_locked(e))? {
+                    free = Some(i);
+                    break;
+                }
+            }
+            let index = match free {
                 Some(i) => {
-                    let (c, f) = ring[i];
-                    dev.reset_fences(&[f])?;
+                    let (c, f, busy) = ring[i];
+                    if busy {
+                        dev.reset_fences(&[f]).map_err(|e| self.retire_locked(e))?;
+                        ring[i].2 = false;
+                    }
                     dev.reset_command_buffer(c, vk::CommandBufferResetFlags::empty())?;
-                    (c, f)
+                    i
                 }
                 None => {
                     let c = dev.allocate_command_buffers(
@@ -156,11 +195,18 @@ impl VkContext {
                             .level(vk::CommandBufferLevel::PRIMARY)
                             .command_buffer_count(1),
                     )?[0];
-                    let f = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
-                    ring.push((c, f));
-                    (c, f)
+                    let f = match dev.create_fence(&vk::FenceCreateInfo::default(), None) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            dev.free_command_buffers(q.pool, &[c]);
+                            return Err(err.into());
+                        }
+                    };
+                    ring.push((c, f, false));
+                    ring.len() - 1
                 }
             };
+            let (cmd, fence, _) = ring[index];
             dev.begin_command_buffer(
                 cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
@@ -218,7 +264,8 @@ impl VkContext {
                 .command_buffers(&bufs)
                 .signal_semaphores(&sigs)
                 .push_next(&mut ts);
-            dev.queue_submit(q.queue, &[si], fence)?;
+            dev.queue_submit(q.queue, &[si], fence).map_err(|e| self.submit_error(e))?;
+            ring[index].2 = true;
             q.copy_val.store(val, Ordering::Release);
             Ok(val)
         }

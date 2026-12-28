@@ -28,6 +28,8 @@ use ash::vk;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VkError {
+    #[error("vulkan context retired: {0:?}, idle error {1:?}")]
+    Retired(vk::Result, Option<vk::Result>),
     #[error("invalid copy submission: {0}")]
     InvalidCopy(&'static str),
     #[error("vulkan load error: {0}")]

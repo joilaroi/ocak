@@ -109,9 +109,13 @@ impl Drop for Buffer {
         // failed part-way): wait for it before the memory is freed.
         if self.ctx.async_pending.load(Ordering::Acquire) {
             let mut exec = self.ctx.exec.lock().unwrap_or_else(|e| e.into_inner());
-            self.ctx.drain_async(&mut exec);
+            let _ = self.ctx.drain_async(&mut exec);
         }
         unsafe {
+            if self.ctx.health.load(Ordering::Acquire) == crate::copyq::UNCERTAIN {
+                self.ctx.quarantine.lock().unwrap_or_else(|e| e.into_inner()).push((self.buf, self.mem));
+                return;
+            }
             self.ctx.device.destroy_buffer(self.buf, None);
             self.ctx.device.free_memory(self.mem, None);
         }

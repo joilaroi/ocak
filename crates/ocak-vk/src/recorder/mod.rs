@@ -87,7 +87,7 @@ impl Drop for Recorder<'_> {
         // A recording abandoned after `split()` (error / panic) leaves the first part in flight; buffers dropped next
         // must not be freed under it.
         if self.exec.split_pending {
-            self.ctx.drain_async(&mut self.exec);
+            let _ = self.ctx.drain_async(&mut self.exec);
         }
         if self.stage.last_copy != 0 {
             let _ = self.ctx.wait_copy(self.stage.last_copy);
@@ -253,8 +253,7 @@ impl<'a> Recorder<'a> {
         unsafe {
             let dev = &self.ctx.device;
             if self.exec.split_pending {
-                dev.wait_for_fences(&[self.exec.alt_fence], true, u64::MAX)?;
-                dev.reset_fences(&[self.exec.alt_fence])?;
+                self.ctx.complete_fence(self.exec.alt_fence, true)?;
                 self.exec.split_pending = false;
             }
             dev.end_command_buffer(self.exec.cmd_buf)?;
@@ -351,7 +350,7 @@ impl<'a> Recorder<'a> {
                     .command_buffers(bufs)
                     .signal_semaphores(&sigs[..ns])
                     .push_next(&mut ts);
-                self.ctx.device.queue_submit(self.ctx.queue, &[si], fence)?;
+                self.ctx.device.queue_submit(self.ctx.queue, &[si], fence).map_err(|e| self.ctx.submit_error(e))?;
                 if sg > 0 {
                     q.main_submitted.fetch_max(sg, std::sync::atomic::Ordering::Release);
                 }
@@ -359,7 +358,7 @@ impl<'a> Recorder<'a> {
             _ => self
                 .ctx
                 .device
-                .queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(bufs)], fence)?,
+                .queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(bufs)], fence).map_err(|e| self.ctx.submit_error(e))?,
         }
         Ok(())
     }
@@ -481,12 +480,12 @@ impl<'a> Recorder<'a> {
                 self.ctx.device.reset_fences(&[self.exec.fence])?;
                 let bufs = [self.exec.cmd_buf];
                 self.submit_synced(&bufs, self.exec.fence)?;
-                self.ctx.device.wait_for_fences(&[self.exec.fence], true, u64::MAX)?;
+                self.ctx.complete_fence(self.exec.fence, false)?;
             } else {
                 self.ctx.submit_wait(&self.exec)?;
             }
             self.stage.last_copy = 0;
-            self.ctx.drain_async(&mut self.exec);
+            self.ctx.drain_async(&mut self.exec)?;
             let n = self.exec.q_names.len();
             if n > 0 {
                 // (time, available): the fence has signalled, so a query that is not available now never will be (waiting

@@ -1169,7 +1169,7 @@ impl VkExec {
             .transpose()
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         if uma {
-            ctx.upload_flush();
+            ctx.upload_flush().map_err(|e| EngineError::Backend(e.to_string()))?;
             g.unmap_pages();
         }
         let mask_lora = (mask_drafts(&cfg) > 0).then(|| MaskLora::load(&ctx, &g, &cfg)).flatten();
