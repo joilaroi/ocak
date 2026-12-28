@@ -13,7 +13,7 @@ pub const CANVAS_LIST: u32 = 2048;
 pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,
     pub(crate) exec: std::sync::MutexGuard<'a, ExecState>,
-    pub(crate) failed: bool,
+    pub(crate) failed: Option<&'static str>,
     pub(crate) numeric_guard: bool,
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
@@ -59,14 +59,15 @@ pub(crate) fn off_u32(v: u64) -> u32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_matmul(ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) {
     let (k64, m64, b) = (k as u64, m as u64, batch as u64);
-    let need = w_off + ty.row_bytes(k) as u64 * m64;
+    let need = w_off as u128 + ty.row_bytes(k) as u128 * m64 as u128;
     assert!(
-        need <= w.size,
+        need <= w.size as u128,
         "a {k} x {m} {ty:?} weight needs {need} bytes, its tensor has {}: the model file's shapes and metadata disagree",
         w.size
     );
     assert!(
-        (x_off + b * k64) * 4 <= x.size && (y_off + b * m64) * 4 <= y.size,
+        x_off.checked_add(b * k64).is_some_and(|end| end <= x.size / 4)
+            && y_off.checked_add(b * m64).is_some_and(|end| end <= y.size / 4),
         "matmul {k} x {m} over {batch} rows does not fit its input / output buffer"
     );
 }
@@ -74,7 +75,7 @@ pub(crate) fn check_matmul(ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off:
 /// The same for `n` floats of a norm or bias tensor from `off`.
 pub(crate) fn check_floats(what: &str, w: &Buffer, off: u64, n: u64) {
     assert!(
-        (off + n) * 4 <= w.size,
+        off.checked_add(n).is_some_and(|end| end <= w.size / 4),
         "{what} needs {n} values, its tensor has {}: the model file's shapes and metadata disagree",
         (w.size / 4).saturating_sub(off)
     );
@@ -295,14 +296,22 @@ impl<'a> Recorder<'a> {
     /// The context defers destruction of local buffers across the entire recording.
     pub fn split(&mut self) -> Result<(), VkError> {
         self.ensure_recording()?;
-        self.failed = true;
+        self.failed = Some("abandoned recording");
         self.split_inner()?;
-        self.failed = false;
+        self.failed = None;
         Ok(())
     }
 
+    // Existing void APIs defer their first error to the next split or
+    // finish. No invalid transfer is recorded and no suffix may be submitted.
+    fn transfer_guard(&mut self, valid: bool, cause: &'static str) -> bool {
+        if self.failed.is_some() { return false; }
+        if !valid { self.failed = Some(cause); }
+        valid
+    }
+
     fn ensure_recording(&self) -> Result<(), VkError> {
-        if self.failed { return Err(VkError::InvalidCopy("abandoned recording")); }
+        if let Some(cause) = self.failed { return Err(VkError::InvalidCopy(cause)); }
         self.ctx.check_health()
     }
 
@@ -353,11 +362,11 @@ impl<'a> Recorder<'a> {
         if !self.can_split() { return Err(VkError::InvalidCopy("host split unavailable")); }
         self.expose_faults();
         self.split()?;
-        self.failed = true;
+        self.failed = Some("abandoned recording");
         self.ctx.complete_fence(self.exec.alt_fence, true)?;
         self.exec.split_pending = false;
         self.check_faults_after_wait()?;
-        self.failed = false;
+        self.failed = None;
         Ok(())
     }
 
@@ -449,15 +458,18 @@ impl<'a> Recorder<'a> {
         if data.is_empty() {
             return;
         }
-        assert!(dst_off.is_multiple_of(4) && data.len().is_multiple_of(4) && dst_off + data.len() as u64 <= dst.size);
+        let valid = dst_off.is_multiple_of(4) && data.len().is_multiple_of(4)
+            && self.ctx.check_span(dst, dst_off, data.len()).is_ok();
+        if !self.transfer_guard(valid, "invalid inline update") { return; }
         self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
             self.ctx.device.cmd_pipeline_barrier(
                 self.exec.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,

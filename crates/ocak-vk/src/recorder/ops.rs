@@ -407,9 +407,11 @@ impl<'a> Recorder<'a> {
     /// Copies `bytes` of `src` to the start of `dst`, which the CPU reads, then writes `seq` to the word at `flag_off`:
     /// check the word only after a successful host wait.
     pub fn copy_and_signal(&mut self, src: &Buffer, dst: &Buffer, bytes: u64, flag_off: u64, seq: u32) {
-        assert!(bytes > 0 && bytes <= flag_off && flag_off.is_multiple_of(4)
-            && flag_off.checked_add(4).is_some_and(|end| end <= dst.size) && seq != 0);
+        let valid = bytes > 0 && bytes <= flag_off && flag_off.is_multiple_of(4)
+            && flag_off.checked_add(4).is_some_and(|end| end <= dst.size) && seq != 0 && src.buf != dst.buf;
+        if !self.transfer_guard(valid, "invalid completion flag") { return; }
         self.copy_buf_region(src, 0, dst, 0, bytes);
+        if self.failed.is_some() { return; }
         unsafe {
             let dev = &self.ctx.device;
             let bar = [vk::MemoryBarrier::default()
@@ -436,14 +438,18 @@ impl<'a> Recorder<'a> {
         if bytes == 0 {
             return; // a zero-size vkCmdCopyBuffer region is invalid (VUID-VkBufferCopy-size-01988)
         }
+        let valid = std::ptr::eq(src.ctx.as_ref(), self.ctx) && std::ptr::eq(dst.ctx.as_ref(), self.ctx)
+            && copy_extent(src.size, src_off, dst.size, dst_off, bytes, src.buf == dst.buf);
+        if !self.transfer_guard(valid, "invalid or overlapping copy") { return; }
         self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
             self.ctx.device.cmd_pipeline_barrier(
                 self.exec.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,
@@ -468,14 +474,16 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn zero_buf(&mut self, dst: &Buffer) {
+        if !self.transfer_guard(std::ptr::eq(dst.ctx.as_ref(), self.ctx), "foreign fill") { return; }
         self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
             self.ctx.device.cmd_pipeline_barrier(
                 self.exec.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,
@@ -2732,4 +2740,20 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+}
+
+fn copy_extent(src: u64, from: u64, dst: u64, to: u64, n: u64, alias: bool) -> bool {
+    from.checked_add(n).is_some_and(|end| end <= src)
+        && to.checked_add(n).is_some_and(|end| end <= dst)
+        && (!alias || from.abs_diff(to) >= n)
+}
+
+#[test]
+fn transfer_extents_do_not_wrap_or_overlap() {
+    assert!(copy_extent(8, 0, 8, 4, 4, true));
+    assert!(copy_extent(8, 0, 8, 0, 8, false));
+    assert!(!copy_extent(8, 0, 8, 3, 4, true));
+    assert!(!copy_extent(8, 3, 8, 0, 4, true));
+    assert!(!copy_extent(u64::MAX, u64::MAX-1, 8, 0, 4, false));
+    assert!(!copy_extent(8, 0, u64::MAX, u64::MAX, 1, false));
 }

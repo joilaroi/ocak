@@ -1540,7 +1540,7 @@ impl VkContext {
         }
         self.update_lifetimes(|life| life.recording = true);
         Ok(Recorder {
-            failed: false,
+            failed: None,
             numeric_guard: false,
             ctx: self,
             exec,

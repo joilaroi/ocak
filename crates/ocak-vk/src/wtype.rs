@@ -94,6 +94,7 @@ impl WType {
     }
 
     pub fn row_bytes(self, k: u32) -> u32 {
-        self.ggml().row_bytes(k as usize).expect("k not aligned to block size") as u32
+        u32::try_from(self.ggml().row_bytes(k as usize).expect("k not aligned to block size"))
+            .expect("weight row exceeds 32-bit shader stride")
     }
 }
