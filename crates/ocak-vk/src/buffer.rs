@@ -77,7 +77,7 @@ impl Buffer {
 /// See `VkContext::create_shared_buffer`. Whoever uses `bytes` / `bytes_mut` makes sure the GPU is not writing (or, for
 /// `bytes_mut`, using) that memory at the time.
 pub struct SharedBuffer {
-    pub buf: Arc<Buffer>,
+    pub(crate) buf: Arc<Buffer>,
     pub(crate) ptr: *mut u8,
     pub(crate) len: usize,
 }
@@ -87,11 +87,15 @@ unsafe impl Send for SharedBuffer {}
 unsafe impl Sync for SharedBuffer {}
 
 impl SharedBuffer {
+    // Public replacement of the owning Arc would leave ptr dangling.
+    pub fn buffer(&self) -> &Arc<Buffer> { &self.buf }
+    pub fn into_buffer(self) -> Arc<Buffer> { self.buf }
+
     pub fn bytes(&self) -> &[u8] {
         // SAFETY: mapped for `len` bytes while `buf` lives.
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
-    /// The 32-bit word at `off`, read afresh (the GPU may be writing it).
+    /// The 32-bit word at `off`, read only after host visibility and completion.
     pub fn word(&self, off: usize) -> u32 {
         assert!(off + 4 <= self.len && off.is_multiple_of(4));
         // SAFETY: in range and aligned; AtomicU32 has u32's layout.

@@ -269,8 +269,6 @@ struct CpuFfnIo {
     xn: ocak_vk::SharedBuffer,
     o: ocak_vk::SharedBuffer,
     seq: u32,
-    /// The layer whose neurons the CPU still has to compute, and its input's sequence number.
-    due: Option<(usize, u32)>,
     gate: Vec<f32>,
     up: Vec<f32>,
     act: Vec<f32>,

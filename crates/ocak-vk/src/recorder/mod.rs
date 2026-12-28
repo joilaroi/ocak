@@ -300,9 +300,23 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Only for a host dependency on the current split. A mapped word alone
+    /// does not prove execution completion or the previous read of the output.
+    pub fn split_for_host(&mut self) -> Result<(), VkError> {
+        if !self.can_split() { return Err(VkError::InvalidCopy("host split unavailable")); }
+        self.split()?;
+        self.failed = true;
+        self.ctx.complete_fence(self.exec.alt_fence, true)?;
+        self.exec.split_pending = false;
+        self.failed = false;
+        Ok(())
+    }
+
     /// Whether the GPU is still busy with what the last `split` submitted.
     pub fn split_running(&self) -> Result<bool, VkError> {
-        Ok(self.exec.split_pending && unsafe { !self.ctx.device.get_fence_status(self.exec.alt_fence)? })
+        self.ensure_recording()?;
+        Ok(self.exec.split_pending && !unsafe { self.ctx.device.get_fence_status(self.exec.alt_fence) }
+            .map_err(|e| self.ctx.retire_locked(e))?)
     }
 
     /// Whether `split` really submits (not while profiling, nor without push descriptors).

@@ -405,8 +405,10 @@ impl<'a> Recorder<'a> {
     /// Transfer-queue copy of `bytes` from src[src_off..] to dst[dst_off..] (byte offsets), with
     /// compute <-> transfer barriers around it.
     /// Copies `bytes` of `src` to the start of `dst`, which the CPU reads, then writes `seq` to the word at `flag_off`:
-    /// once the CPU sees it (`SharedBuffer::word`), the copy is there, while the GPU goes on with what follows.
+    /// check the word only after a successful host wait.
     pub fn copy_and_signal(&mut self, src: &Buffer, dst: &Buffer, bytes: u64, flag_off: u64, seq: u32) {
+        assert!(bytes > 0 && bytes <= flag_off && flag_off.is_multiple_of(4)
+            && flag_off.checked_add(4).is_some_and(|end| end <= dst.size) && seq != 0);
         self.copy_buf_region(src, 0, dst, 0, bytes);
         unsafe {
             let dev = &self.ctx.device;
