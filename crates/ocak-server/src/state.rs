@@ -11,7 +11,7 @@ use ocak_sysfs::{
 use ocak_tok::template::resolve_template;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
@@ -96,6 +96,7 @@ pub struct AppState {
     pub mergen: MergenBridge,
     pub llama_bridge: ManagedLlamaBridge,
     pub(crate) governor: Mutex<VramGovernor>,
+    closing: AtomicBool,
     pub(crate) load_lock: Arc<Mutex<()>>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::audio::asr::AsrEngine)>>,
@@ -334,6 +335,7 @@ impl AppState {
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
     ) -> Result<Arc<ocak_engine::vision::VisionEncoder>, String> {
+        self.accepting()?;
         {
             let slot = self.vision.lock().await;
             if let Some((id, enc)) = slot.as_ref() {
@@ -347,6 +349,7 @@ impl AppState {
         let entry = entry.clone();
         let mmproj = mmproj.to_path_buf();
         transition(&self.load_lock, async move {
+            state.accepting()?;
             admit_load()?;
             state.ensure_vision_locked(&entry, &mmproj).await
         }).await
@@ -381,6 +384,7 @@ impl AppState {
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
     ) -> Result<Option<Arc<ocak_engine::audio::gemma::AudioEncoder>>, String> {
+        self.accepting()?;
         {
             let slot = self.audio.lock().await;
             if let Some((id, enc)) = slot.as_ref() {
@@ -394,6 +398,7 @@ impl AppState {
         let entry = entry.clone();
         let mmproj = mmproj.to_path_buf();
         transition(&self.load_lock, async move {
+            state.accepting()?;
             admit_load()?;
             state.ensure_audio_locked(&entry, &mmproj).await
         }).await
@@ -520,9 +525,18 @@ impl AppState {
         Ok(found.into_iter().flatten().collect())
     }
 
+    fn accepting(&self) -> Result<(), String> {
+        if self.closing.load(Ordering::Acquire) { return Err("server shutting down".into()); }
+        Ok(())
+    }
+
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
     /// alive by background tasks, so the handles' `Drop` would never run).
     pub async fn shutdown(&self) {
+        // An admitted HTTP load can outlive its client. Join the residency
+        // critical section before draining, and refuse any queued successor.
+        self.closing.store(true, Ordering::Release);
+        let _permit = self.load_lock.lock().await;
         let handles: Vec<_> = self.bridges.lock().await.drain().map(|(_, h)| h).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for mut h in handles {
@@ -577,6 +591,7 @@ impl AppState {
             mergen: MergenBridge::default(),
             llama_bridge: ManagedLlamaBridge::default(),
             governor: Mutex::new(gov),
+            closing: AtomicBool::new(false),
             load_lock: Arc::new(Mutex::new(())),
             native: Mutex::new(None),
             asr: Mutex::new(None),
@@ -609,6 +624,7 @@ impl AppState {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
             loop {
                 iv.tick().await;
+                if st.closing.load(Ordering::Acquire) { return; }
                 let idle = {
                     let g = st.governor.lock().await;
                     // On an APU the model is back in a second or two; a chosen timeout is left alone.
@@ -797,6 +813,7 @@ impl AppState {
     }
 
     pub async fn ensure_asr(self: &Arc<Self>, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
+        self.accepting()?;
         {
             let asr = self.asr.lock().await;
             if asr.as_ref().map(|(aid, _)| aid.as_str()) == Some(entry.id.as_str()) {
@@ -808,6 +825,7 @@ impl AppState {
         let entry = entry.clone();
         let mmproj = mmproj.map(|p| p.to_path_buf());
         transition(&self.load_lock, async move {
+            state.accepting()?;
             admit_load()?;
             state.ensure_asr_locked(&entry, mmproj.as_deref()).await
         }).await
@@ -956,6 +974,7 @@ impl AppState {
     }
 
     pub async fn ensure_native(self: &Arc<Self>, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
+        self.accepting()?;
         if is_speech_arch(&entry.arch) {
             return Err(format!(
                 "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
@@ -977,6 +996,7 @@ impl AppState {
         let state = Arc::clone(self);
         let entry = entry.clone();
         transition(&self.load_lock, async move {
+            state.accepting()?;
             admit_load()?;
             state.ensure_native_locked(&entry).await
         }).await
@@ -1112,6 +1132,7 @@ impl AppState {
     }
 
     pub async fn ensure_bridge(self: &Arc<Self>, entry: &CatalogEntry) -> Result<String, String> {
+        self.accepting()?;
         {
             let br = self.bridges.lock().await;
             if let Some(h) = br.get(&entry.id) {
@@ -1122,6 +1143,7 @@ impl AppState {
         let state = Arc::clone(self);
         let entry = entry.clone();
         transition(&self.load_lock, async move {
+            state.accepting()?;
             admit_load()?;
             state.ensure_bridge_locked(&entry).await
         }).await
@@ -1154,7 +1176,9 @@ impl AppState {
                 .find(|c| c.is_mmproj && c.arch == "clip" && c.path.parent() == Some(dir))
                 .map(|c| c.path.as_path())
         });
-        let port = self.next_bridge_port.fetch_add(1, Ordering::Relaxed) as u16;
+        let port = self.next_bridge_port.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n <= u16::MAX as u64).then(|| n + 1)
+        }).map_err(|_| "bridge port range exhausted".to_string())? as u16;
         admit_load()?;
         let handle = self
             .llama_bridge
