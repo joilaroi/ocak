@@ -5,6 +5,14 @@ use std::ffi::{CStr, CString};
 
 use std::sync::{Arc, Mutex};
 
+// Shared across light and full contexts. A failed final idle leaves this
+// charge in place for process lifetime. Never convert it to "free bytes".
+static UNSETTLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn vulkan_admission_blocked() -> bool {
+    UNSETTLED.load(std::sync::atomic::Ordering::Acquire) != 0
+}
+
 pub(crate) struct ExecState {
     pub(crate) cmd_pool: vk::CommandPool,
     pub(crate) cmd_buf: vk::CommandBuffer,
@@ -68,6 +76,7 @@ pub struct VkContext {
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
     pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
+    charged: std::sync::atomic::AtomicBool,
     pub(crate) health: std::sync::atomic::AtomicU8,
     pub(crate) copy_limits: (u32, u64),
     pub(crate) ts_period_ns: f64,
@@ -583,7 +592,16 @@ impl VkContext {
         Self::create(true)
     }
 
+    pub(crate) fn hold_admission(&self) {
+        if !self.charged.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            UNSETTLED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
     fn create(light: bool) -> Result<Arc<Self>, VkError> {
+        if vulkan_admission_blocked() {
+            return Err(VkError::InvalidCopy("unsettled Vulkan teardown blocks new contexts"));
+        }
         let attn_scratch_bytes = if light { 8 << 20 } else { ATTN_SCRATCH_BYTES };
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
@@ -935,6 +953,7 @@ impl VkContext {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 &[],
             )?;
+            if iq_bytes.len() as u64 > staging_size { return Err(VkError::InvalidCopy("IQ staging extent")); }
             std::ptr::copy_nonoverlapping(iq_bytes.as_ptr(), staging_ptr, iq_bytes.len());
             device.begin_command_buffer(
                 cmd_buf,
@@ -942,11 +961,12 @@ impl VkContext {
             )?;
             let reg = [vk::BufferCopy::default().src_offset(0).dst_offset(0).size(iq_bytes.len() as u64)];
             device.cmd_copy_buffer(cmd_buf, staging_buf, iq_buf, &reg);
+            device.cmd_pipeline_barrier(cmd_buf, vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)], &[], &[]);
             device.end_command_buffer(cmd_buf)?;
             let bufs = [cmd_buf];
-            device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&bufs)], fence)?;
-            device.wait_for_fences(&[fence], true, u64::MAX)?;
-            device.reset_fences(&[fence])?;
             let (attn_scratch, attn_scratch_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
@@ -976,7 +996,8 @@ impl VkContext {
             } else {
                 vk::QueryPool::null()
             };
-            Ok(Arc::new(Self {
+            let ctx = Arc::new(Self {
+                charged: std::sync::atomic::AtomicBool::new(false),
                 _entry: entry,
                 instance,
                 _phys: phys,
@@ -1026,7 +1047,13 @@ impl VkContext {
                 ts_period_ns,
                 copyq,
                 share_families,
-            }))
+            });
+            // No submission before ownership is complete. A failed bootstrap
+            // now follows the same teardown as an ordinary failed upload.
+            ctx.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&bufs)], fence)
+                .map_err(|e| ctx.submit_error(e))?;
+            ctx.complete_fence(fence, true)?;
+            Ok(ctx)
         }
     }
 
@@ -1531,6 +1558,7 @@ impl Drop for VkContext {
                 Err(_) => {
                     // Unknown execution state. Keep the loader and all raw
                     // objects alive until process exit, never free in flight.
+                    self.hold_admission();
                     std::mem::forget(self._entry.clone());
                     return;
                 }
@@ -1567,6 +1595,9 @@ impl Drop for VkContext {
             }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+            if *self.charged.get_mut() {
+                UNSETTLED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 }

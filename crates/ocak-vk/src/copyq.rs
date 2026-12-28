@@ -109,6 +109,7 @@ impl VkContext {
             Some(vk::Result::ERROR_DEVICE_LOST) => LOST,
             Some(_) => UNCERTAIN,
         };
+        if state == UNCERTAIN { self.hold_admission(); }
         self.health.fetch_max(state, Ordering::AcqRel);
         VkError::Retired(cause, idle)
     }
