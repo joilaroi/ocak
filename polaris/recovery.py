@@ -10,6 +10,16 @@ class Session:
     status: int = 0
     rng: int = 17
     retired: bool = False
+    can_reset: bool = False
+
+    def discard(self):
+        if self.can_reset:
+            self.kv.clear()
+            self.snapshots.clear()
+            self.state = 0
+            self.rng = 17
+        else:
+            self.retired = True
 
     def request(self, prompt, failure=None):
         if self.retired:
@@ -30,15 +40,32 @@ class Session:
         if self.status or failure in ("oom", "lost", "submit"):
             self.retired = True
             return ("lost" if failure == "lost" else "rebuild"), published
+        if failure == "nan":
+            self.discard()
+            return "nan", []
         for i in range(3):
             self.rng = (self.rng * 131 + self.state) % 65521
             published.append(self.rng)
             if failure == "cancel":
-                self.retired = True
+                self.discard()
                 return "cancelled", published
         return "ok", published
 
 class Recovery(unittest.TestCase):
+    def test_safe_boundary(self):
+        for fault in ("cancel","nan","route","lost","submit","oom"):
+            for prompt in ("abcd","xyz"):
+                s = Session(can_reset=True)
+                s.request("abc")
+                cause, tokens = s.request("abcd", fault)
+                if fault in ("cancel","nan"):
+                    self.assertEqual(cause, "cancelled" if fault=="cancel" else fault)
+                    self.assertEqual(len(tokens), int(fault=="cancel"))
+                    self.assertEqual(s, Session(can_reset=True))
+                    self.assertEqual(s.request(prompt), Session().request(prompt))
+                else:
+                    with self.assertRaises(RuntimeError): s.request(prompt)
+
     def test_after_fault(self):
         for fault in ["route","oom","submit","lost","cancel","admission"]:
             for prompt in ["abcde", "xyz"]:
