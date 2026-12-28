@@ -28,7 +28,7 @@ pub(crate) unsafe fn alloc_raw_buffer(
     // after the last byte they use (e.g. `bytes4` in dequant_i8.glsl at the end of a tensor).
     // Descriptors bind WHOLE_SIZE, so the padding is in range.
     // Buffers the copy queue may touch are shared by both queue families (no ownership transfers).
-    let ci = vk::BufferCreateInfo::default().size(size.saturating_add(16)).usage(usage);
+    let ci = vk::BufferCreateInfo::default().size(size.checked_add(16).ok_or(VkError::InvalidCopy("buffer padding overflow"))?).usage(usage);
     let ci = if families.len() >= 2 {
         ci.sharing_mode(vk::SharingMode::CONCURRENT).queue_family_indices(families)
     } else {
@@ -103,21 +103,80 @@ impl SharedBuffer {
     }
 }
 
+// A recorder may embed raw handles long before submit. Buffer::drop must
+// never acquire exec (the calling thread can already own it). The recorder
+// closes its lifetime only after both queues have settled. Uploads outside
+// a recording pin the exact destination of each staging half independently.
+#[derive(Default)]
+pub(crate) struct Lifetimes {
+    pub(crate) recording: bool,
+    pub(crate) upload: [Option<vk::Buffer>; 2],
+    pub(crate) deferred: Vec<(vk::Buffer, vk::DeviceMemory)>,
+}
+
+impl Lifetimes {
+    fn pinned(&self, buf: vk::Buffer) -> bool {
+        self.recording || self.upload.contains(&Some(buf))
+    }
+
+    fn collect(&mut self, uncertain: bool) -> Vec<(vk::Buffer, vk::DeviceMemory)> {
+        if uncertain || self.recording || self.deferred.is_empty() { return Vec::new(); }
+        if self.upload == [None; 2] { return std::mem::take(&mut self.deferred); }
+        let mut ready = Vec::new();
+        let mut i = 0;
+        while i < self.deferred.len() {
+            if self.pinned(self.deferred[i].0) { i += 1; }
+            else { ready.push(self.deferred.swap_remove(i)); }
+        }
+        ready
+    }
+}
+
+impl VkContext {
+    pub(crate) fn update_lifetimes(&self, change: impl FnOnce(&mut Lifetimes)) {
+        let ready = {
+            let mut life = self.lifetimes.lock().unwrap_or_else(|e| e.into_inner());
+            change(&mut life);
+            life.collect(self.health.load(Ordering::Acquire) == crate::copyq::UNCERTAIN)
+        };
+        // Do not call into the driver under the lifetime lock.
+        for (buf, mem) in ready {
+            unsafe {
+                self.device.destroy_buffer(buf, None);
+                self.device.free_memory(mem, None);
+            }
+        }
+    }
+}
+
 impl Drop for Buffer {
     fn drop(&mut self) {
-        // An `upload_async` copy into this buffer may still be in flight (e.g. a model load that
-        // failed part-way): wait for it before the memory is freed.
-        if self.ctx.async_pending.load(Ordering::Acquire) {
-            let mut exec = self.ctx.exec.lock().unwrap_or_else(|e| e.into_inner());
-            let _ = self.ctx.drain_async(&mut exec);
+        let mut life = self.ctx.lifetimes.lock().unwrap_or_else(|e| e.into_inner());
+        if life.pinned(self.buf) || self.ctx.health.load(Ordering::Acquire) == crate::copyq::UNCERTAIN {
+            life.deferred.push((self.buf, self.mem));
+            return;
         }
+        drop(life);
         unsafe {
-            if self.ctx.health.load(Ordering::Acquire) == crate::copyq::UNCERTAIN {
-                self.ctx.quarantine.lock().unwrap_or_else(|e| e.into_inner()).push((self.buf, self.mem));
-                return;
-            }
             self.ctx.device.destroy_buffer(self.buf, None);
             self.ctx.device.free_memory(self.mem, None);
         }
     }
+}
+
+#[test]
+fn pe_recording_and_two_upload_halves_pin_independently() {
+    use ash::vk::Handle;
+    let a = vk::Buffer::from_raw(1);
+    let b = vk::Buffer::from_raw(2);
+    let mut l = Lifetimes { recording:true, upload:[Some(a), Some(a)], ..Default::default() };
+    l.deferred.extend([(a,vk::DeviceMemory::null()),(b,vk::DeviceMemory::null())]);
+    assert!(l.collect(false).is_empty());
+    l.recording = false;
+    l.upload[0] = None;
+    assert_eq!(l.collect(false), [(b,vk::DeviceMemory::null())]);
+    l.upload[1] = None;
+    assert!(l.collect(true).is_empty());
+    assert_eq!(l.collect(false), [(a,vk::DeviceMemory::null())]);
+    assert!(l.collect(false).is_empty());
 }

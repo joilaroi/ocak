@@ -2,7 +2,7 @@
 use crate::*;
 use ash::{vk, Device, Entry, Instance};
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Mutex};
 
 pub(crate) struct ExecState {
@@ -67,11 +67,8 @@ pub struct VkContext {
     pub(crate) q8_scratch: vk::Buffer,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
-    /// Set while `upload_async` copies may be in flight, so `Buffer::drop` knows to wait for
-    /// them (cleared by `drain_async`). Never set while a `Recorder` holds `exec`.
-    pub(crate) async_pending: AtomicBool,
+    pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
     pub(crate) health: std::sync::atomic::AtomicU8,
-    pub(crate) quarantine: Mutex<Vec<(vk::Buffer, vk::DeviceMemory)>>,
     pub(crate) copy_limits: (u32, u64),
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
@@ -1004,9 +1001,8 @@ impl VkContext {
                 attn_scratch_mem,
                 q8_scratch,
                 q8_scratch_mem,
-                async_pending: AtomicBool::new(false),
+                lifetimes: Mutex::new(Default::default()),
                 health: std::sync::atomic::AtomicU8::new(0),
-                quarantine: Mutex::new(Vec::new()),
                 copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
                 exec: Mutex::new(ExecState {
                     cmd_pool,
@@ -1085,6 +1081,7 @@ impl VkContext {
     }
 
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
         let (buf, mem) = unsafe {
             alloc_raw_buffer(
@@ -1108,6 +1105,7 @@ impl VkContext {
     /// On AMD APUs, writes directly into `DEVICE_LOCAL | HOST_VISIBLE` memory when
     /// available (skipping the staging buffer + DMA copy); otherwise falls back to `upload_async`.
     pub fn create_device_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = (data.len() as u64).max(16);
         if self.is_amd_apu() {
             let direct = unsafe {
@@ -1143,6 +1141,7 @@ impl VkContext {
 
     /// Allocates an empty GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer.
     pub fn create_gtt_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
         let (buf, mem) = unsafe {
             alloc_raw_buffer(
@@ -1165,6 +1164,7 @@ impl VkContext {
     /// Allocates a GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer and copies `data` directly
     /// from host memory (no staging copy). Ideal for sparse MoE weights that spill beyond 12 GiB VRAM.
     pub fn create_gtt_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = (data.len() as u64).max(16);
         unsafe {
             let (buf, mem) = alloc_raw_buffer(
@@ -1192,6 +1192,7 @@ impl VkContext {
     /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
     /// whole life.
     pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
         let (buf, mem) = unsafe {
             alloc_raw_buffer(
@@ -1228,9 +1229,9 @@ impl VkContext {
             if exec.up_pending[i] {
                 self.complete_fence(exec.up_fences[i], true)?;
                 exec.up_pending[i] = false;
+                self.update_lifetimes(|life| life.upload[i] = None);
             }
         }
-        self.async_pending.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1270,6 +1271,7 @@ impl VkContext {
                 if exec.up_pending[slot] {
                     self.complete_fence(exec.up_fences[slot], true)?;
                     exec.up_pending[slot] = false;
+                    self.update_lifetimes(|life| life.upload[slot] = None);
                 }
                 par_copy(data.as_ptr().add(off), exec.staging_ptr.add(slot * half), chunk);
                 let cb = exec.up_cmds[slot];
@@ -1300,7 +1302,7 @@ impl VkContext {
                 let si = [vk::SubmitInfo::default().command_buffers(&bufs)];
                 self.device.queue_submit(self.queue, &si, exec.up_fences[slot]).map_err(|e| self.submit_error(e))?;
                 exec.up_pending[slot] = true;
-                self.async_pending.store(true, Ordering::Release);
+                self.update_lifetimes(|life| life.upload[slot] = Some(dst.buf));
             }
             off += chunk;
         }
@@ -1497,7 +1499,9 @@ impl VkContext {
             unsafe { self.device.cmd_reset_query_pool(exec.cmd_buf, exec.qpool, 0, PROF_QUERIES) };
             exec.q_names.clear();
         }
+        self.update_lifetimes(|life| life.recording = true);
         Ok(Recorder {
+            failed: false,
             ctx: self,
             exec,
             defer_barriers: false,
@@ -1531,7 +1535,7 @@ impl Drop for VkContext {
                     return;
                 }
             }
-            for (buf, mem) in self.quarantine.get_mut().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            for (buf, mem) in self.lifetimes.get_mut().unwrap_or_else(|e| e.into_inner()).deferred.drain(..) {
                 self.device.destroy_buffer(buf, None);
                 self.device.free_memory(mem, None);
             }

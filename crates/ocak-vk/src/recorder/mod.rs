@@ -13,6 +13,7 @@ pub const CANVAS_LIST: u32 = 2048;
 pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,
     pub(crate) exec: std::sync::MutexGuard<'a, ExecState>,
+    pub(crate) failed: bool,
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
@@ -92,6 +93,7 @@ impl Drop for Recorder<'_> {
         if self.stage.last_copy != 0 {
             let _ = self.ctx.wait_copy(self.stage.last_copy);
         }
+        self.ctx.update_lifetimes(|life| life.recording = false);
     }
 }
 
@@ -244,9 +246,21 @@ impl<'a> Recorder<'a> {
     /// Can be called again: the part submitted by the previous split is waited for first (its command buffer is reused),
     /// so a long recording can be cut into several submissions (each one is a separate GPU job for the kernel's hang
     /// timeout, 2 s by default on recent amdgpu).
-    /// Every buffer the recording uses must outlive the whole recording (until `finish*` or the recorder's drop): the
-    /// first part is already running, and `Buffer::drop` only waits for async uploads, not for a split recording.
+    /// The context defers destruction of local buffers across the entire recording.
     pub fn split(&mut self) -> Result<(), VkError> {
+        self.ensure_recording()?;
+        self.failed = true;
+        self.split_inner()?;
+        self.failed = false;
+        Ok(())
+    }
+
+    fn ensure_recording(&self) -> Result<(), VkError> {
+        if self.failed { return Err(VkError::InvalidCopy("abandoned recording")); }
+        self.ctx.check_health()
+    }
+
+    fn split_inner(&mut self) -> Result<(), VkError> {
         if !self.can_split() {
             return Ok(());
         }
@@ -298,6 +312,7 @@ impl<'a> Recorder<'a> {
 
     /// Bind both destination sets once. Neither is allowed to be a source.
     pub fn stage_banks(&mut self, sets: [&'a [Buffer; 3]; 2]) -> Result<(), VkError> {
+        self.ensure_recording()?;
         if self.banks.is_some() || !self.can_split() || !self.ctx.has_copy_queue() {
             return Err(VkError::InvalidCopy("ineligible staging banks"));
         }
@@ -312,6 +327,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn stage_copy(&mut self, bank: usize, src: [(&'a Buffer, u64); 3]) -> Result<(), VkError> {
+        self.ensure_recording()?;
         let sets = self.banks.ok_or(VkError::InvalidCopy("unbound staging"))?;
         let q = self.ctx.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
         let done = q.main_submitted.load(std::sync::atomic::Ordering::Acquire);
@@ -326,6 +342,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn consume_stage(&mut self, bank: usize) -> Result<[u64; 4], VkError> {
+        self.ensure_recording()?;
         let q = self.ctx.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
         let done = q.main_submitted.load(std::sync::atomic::Ordering::Acquire);
         self.stage.consume(bank, done).ok_or(VkError::InvalidCopy("missing or overlapping consumer"))
@@ -491,6 +508,7 @@ impl<'a> Recorder<'a> {
     }
 
     pub(crate) fn end_submit(&mut self) -> Result<(), VkError> {
+        self.ensure_recording()?;
         unsafe {
             self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
             if !self.stage.all_consumed() { return Err(VkError::InvalidCopy("unconsumed bank")); }
