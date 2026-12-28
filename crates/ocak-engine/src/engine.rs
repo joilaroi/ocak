@@ -305,6 +305,7 @@ pub struct NativeEngine {
     /// Most drafted tokens per verify step (`LOOKUP_MAX_DRAFTS` without a draft model).
     draft_cap: usize,
     pager: RadixPager,
+    slot_owner: Arc<()>,
     pager_epoch: u64,
     /// Recurrent-state snapshots at page-aligned prompt prefixes (hybrid models only).
     rec: RecSnapCache,
@@ -749,6 +750,7 @@ impl NativeEngine {
             mtp,
             native_mtp,
             pager: RadixPager::new(n_pages),
+            slot_owner: Arc::new(()),
             pager_epoch: 0,
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
@@ -891,7 +893,37 @@ impl NativeEngine {
         last_open.is_some() && last_open > last_close
     }
 
+    /// The caller can distinguish a clean cancellation from an executor
+    /// requiring replacement without guessing from a finish reason.
+    pub fn needs_replacement(&self) -> bool {
+        self.retired || self.exec.check_ready().is_err()
+    }
+
+    /// Discard without persisting. Never reset a shared pager under another
+    /// slot. Unsupported execution modes remain retired, including on panic.
+    fn discard_solo(&mut self) -> Result<bool, EngineError> {
+        if self.retired { return Ok(false); }
+        self.retired = true;
+        self.exec.check_ready()?;
+        if Arc::strong_count(&self.slot_owner) != 1 || self.hybrid_pending
+            || self.draft.is_some() || self.has_dflash() || self.has_mtp()
+            || self.exec.self_drafts() != 0 || self.swa_solo.is_some() {
+            return Ok(false);
+        }
+        if !self.exec.discard_sequence()? { return Ok(false); }
+        self.exec.set_tap_steps(false);
+        let _ = self.exec.take_layer_taps();
+        self.forget_prefixes()?;
+        if let Some((plan, leases)) = &mut self.swa {
+            *leases = crate::swa_pool::SwaLeases::new(plan.n_leases);
+        }
+        self.exec.check_ready()?;
+        self.retired = false;
+        Ok(true)
+    }
+
     pub fn clear_kv(&mut self) {
+        if self.needs_replacement() { self.retired = true; return; }
         #[cfg(feature = "vulkan")]
         if let Some(df) = self.dflash.as_mut() {
             df.reset();
@@ -903,6 +935,12 @@ impl NativeEngine {
                 eprintln!("ocak: could not save KV cache to {}: {e}", path.display());
             }
         }
+        if self.forget_prefixes().is_err() { self.retired = true; }
+    }
+
+    fn forget_prefixes(&mut self) -> Result<(), EngineError> {
+        let next = self.pager_epoch.checked_add(1)
+            .ok_or_else(|| EngineError::Rebuild("pager epoch exhausted".into()))?;
         self.pager.clear();
         self.rec.clear();
         self.linear_cached.clear();
@@ -910,16 +948,17 @@ impl NativeEngine {
         for p in std::mem::take(&mut self.parked) {
             self.exec.drop_parked(p.id);
         }
-        self.pager_epoch = self.pager_epoch.wrapping_add(1);
+        self.pager_epoch = next;
         self.kv_cache_loaded = false;
         self.kv_file = None;
+        Ok(())
     }
 
     /// Capacity and grace period (ms) for returning a grown context to its base once the batch
     /// loop drains. `None` when the executor does not shrink on idle or a KV cache file is in use.
     pub fn idle_shrink_target(&self) -> Option<(usize, u64)> {
         // A pending prompt owns the working state. Never discard it or a file-backed cache.
-        if self.hybrid_pending || self.kv_cache_path.is_some() {
+        if self.needs_replacement() || Arc::strong_count(&self.slot_owner) != 1 || self.hybrid_pending || self.kv_cache_path.is_some() {
             return None;
         }
         self.exec.idle_shrink_target()
@@ -934,7 +973,11 @@ impl NativeEngine {
         };
         // Reuse normal invalidation, including draft state, layer taps and the pager epoch.
         self.clear_kv();
-        self.exec.reserve_context(0, true)?;
+        self.check_session()?;
+        if let Err(e) = self.exec.reserve_context(0, true) {
+            self.retired = true;
+            return Err(e.partial());
+        }
         Ok(self.kv_capacity() == target)
     }
 

@@ -3519,7 +3519,7 @@ impl Qwen4VkExec {
     fn reset_healthy_sequence(&mut self) -> Result<(), EngineError> {
         self.ctx.upload(&self.route_status, 0, &[0u8; 8]).map_err(be)?;
         self.pending_mtp_warm.clear();
-        self.cpu.reset_state();
+        self.cpu.reset_recurrent()?;
         self.ctx
             .upload(&self.b.ple_hist, 0, &vec![0u8; self.b.ple_hist.size() as usize])
             .map_err(be)?;
@@ -4075,6 +4075,17 @@ impl Executor for Qwen4VkExec {
 
     fn end_capture(&mut self) -> Option<Closure> {
         self.capture.take().map(|(_, end, _)| end)
+    }
+
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> {
+        self.check_ready()?;
+        if self.mtp.is_some() || !self.rows.is_empty() || self.vbt != 0
+            || self.lent != 0 || self.collect_from.is_some() || self.want_h {
+            return Ok(false);
+        }
+        self.reset_recurrent()?;
+        self.delta = 0;
+        Ok(true)
     }
 
     fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.admission.as_ref() }

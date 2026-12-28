@@ -1724,6 +1724,15 @@ impl CpuExec {
 }
 
 impl Executor for CpuExec {
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> {
+        if self.canvas.is_some() { return Ok(false); }
+        self.reset_recurrent()?;
+        self.media_audio = false;
+        self.logits.fill(0.0);
+        self.hidden.fill(0.0);
+        Ok(true)
+    }
+
     fn name(&self) -> String {
         "cpu-avx2".into()
     }

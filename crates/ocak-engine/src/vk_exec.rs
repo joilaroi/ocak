@@ -540,6 +540,15 @@ struct SlotScratch {
 }
 
 impl Executor for VkExec {
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> {
+        if self.cfg.canvas.is_some() { return Ok(false); }
+        self.pending_image = None;
+        self.media_audio = false;
+        self.rope_delta = 0;
+        self.reset_recurrent()?;
+        Ok(true)
+    }
+
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let m = self.cfg.moe.as_ref()?;
         let mut t = crate::expert_cache::CacheTotals::default();

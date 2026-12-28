@@ -1688,6 +1688,12 @@ impl Qwen4Exec {
 }
 
 impl Executor for Qwen4Exec {
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> {
+        self.reset_recurrent()?;
+        self.rope_delta = 0;
+        Ok(true)
+    }
+
     fn check_ready(&self) -> Result<(), EngineError> {
         if self.invalid {
             return Err(EngineError::Rebuild("discard engine before using cached state".into()));

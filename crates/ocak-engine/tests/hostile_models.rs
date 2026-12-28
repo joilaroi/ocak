@@ -1147,3 +1147,42 @@ fn fuzz_broken_models() {
     let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     fuzz(v("OCAK_FUZZ_SEED", 1000), v("OCAK_FUZZ_ITERS", 5000), true);
 }
+
+#[test]
+fn pe_cancel_keeps_weights_discards_prefix_and_matches_fresh_cpu() {
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.prompt = "abc".repeat(12).into();
+    req.max_tokens = 8;
+    for limit in [1, 3] {
+        let mut calls = 0;
+        let r = e.generate(&req, |_, _| { calls += 1; calls < limit }).unwrap();
+        assert_eq!(calls, limit);
+        assert_eq!(r.finish_reason, FinishReason::Cancelled);
+        assert!(!e.needs_replacement());
+        for prompt in ["abc".repeat(12), "def".repeat(10)] {
+            let next = GenRequest { prompt: prompt.into(), ..req.clone() };
+            let (mut fresh, _) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+            let actual = e.generate(&next, |_, _| true).unwrap();
+            let want = fresh.generate(&next, |_, _| true).unwrap();
+            assert_eq!(actual.tokens, want.tokens);
+            assert_eq!(actual.text, want.text);
+            assert_eq!(actual.finish_reason, want.finish_reason);
+            assert_eq!(actual.timings.cache_n, 0);
+        }
+    }
+}
+
+#[test]
+fn pe_nan_cause_survives_and_engine_is_reusable_cpu() {
+    let mut m = Model::tiny();
+    let embedding = m.tensors.iter_mut().find(|t| t.name == "token_embd.weight").unwrap();
+    embedding.data.fill(f32::NAN);
+    let (mut engine, mut req) = lone_request(m, BackendKind::CpuAvx2);
+    req.prompt = "abc".repeat(12).into();
+    req.max_tokens = 8;
+    for _ in 0..2 {
+        assert!(matches!(engine.generate(&req, |_, _| panic!("published NaN")), Err(ocak_engine::EngineError::Nan)));
+        assert!(!engine.needs_replacement());
+        assert_eq!(engine.pager_stats().hits, 0);
+    }
+}

@@ -176,11 +176,8 @@ impl BatchCoordinator {
             st.prompt_tokens_total
                 .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
         }
-        // Do not retain a cancelled solo prefix or replay tokens already sent.
-        let reload = match &res {
-            Err(e) => e.requires_reload(),
-            Ok(gr) => gr.finish_reason == ocak_engine::FinishReason::Cancelled,
-        };
+        // The engine owns recovery. Cancellation alone is not a reload order.
+        let reload = engine.needs_replacement() || matches!(&res, Err(e) if e.requires_reload());
         if let (Some(tx), Ok(gr)) = (&lp_tx, &res) {
             for l in &gr.logprobs {
                 let _ = tx.send(l.clone());

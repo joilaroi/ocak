@@ -24,6 +24,8 @@ struct PreparedSlot {
 
 /// A slot whose prompt is being evaluated chunk by chunk (see `Engine::begin_slot_chunked`).
 pub struct PendingSlot {
+    slot_owner: Arc<()>,
+    pager_epoch: u64,
     prep: PreparedSlot,
     req: GenRequest,
     next: usize,
@@ -61,6 +63,7 @@ pub struct ActiveSlot {
     pub(super) tokens: Vec<u32>,
     pub(super) eval_len: usize,
     pub(super) pages: Vec<u32>,
+    pub(super) slot_owner: Arc<()>,
     pub(super) pager_epoch: u64,
     pub(super) logits: Vec<f32>,
     pub(super) sampler: Sampler,
@@ -417,6 +420,8 @@ impl NativeEngine {
             self.hybrid_pending = true;
         }
         Ok(PendingSlot {
+            slot_owner: self.slot_owner.clone(),
+            pager_epoch: self.pager_epoch,
             next: prep.cache_n,
             bounds,
             bound_idx: 0,
@@ -587,6 +592,7 @@ impl NativeEngine {
             tokens,
             eval_len: prompt_len,
             pages,
+            slot_owner: self.slot_owner.clone(),
             pager_epoch: self.pager_epoch,
             logits: self.exec.logits().to_vec(),
             sampler,

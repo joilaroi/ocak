@@ -177,6 +177,7 @@ impl NativeEngine {
             && (self.solo_mtp_ok(req) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
+            && Arc::ptr_eq(&slot.slot_owner, &self.slot_owner)
             && slot.pager_epoch == self.pager_epoch
             && slot.cache_keys.is_empty()
             && req.logprobs.is_none()
@@ -196,6 +197,12 @@ impl NativeEngine {
     {
         require_slots()?;
         self.check_session()?;
+        if !self.can_resume_solo(&slot, req) {
+            slot.finish = FinishReason::Cancelled;
+            self.close_slot(slot);
+            return Err(EngineError::Input("slot cannot resume on this instance".into()));
+        }
+        drop(slot.slot_owner);
         let _ = self.exec.set_rope_delta(0);
         if let Some(id) = slot.rec_slot.take() {
             let r = self.exec.slot_state_load(id);
@@ -300,12 +307,29 @@ impl NativeEngine {
 
     fn complete_solo(&mut self, r: Result<Generated, EngineError>, touched: bool) -> Result<Generated, EngineError> {
         match r {
-            Err(e) if touched || e.requires_reload() => {
+            Err(e) if e.requires_reload() => {
+                self.retired = true;
+                Err(e)
+            }
+            Err(e) if !touched => Err(e),
+            // These are clean API boundaries, not arbitrary mid-command failures.
+            Err(e @ (EngineError::Nan | EngineError::KvExhausted | EngineError::SlotsBusy | EngineError::Admission(_))) => {
+                match self.discard_solo() {
+                    Ok(true) => Err(e),
+                    Ok(false) => Err(e.partial()),
+                    Err(cleanup) => Err(e.with_cleanup(cleanup)),
+                }
+            }
+            Err(e) => {
                 self.retired = true;
                 Err(e.partial())
             }
             Ok(Generated::Done(gr)) if gr.finish_reason == FinishReason::Cancelled => {
-                self.retired = true;
+                // A normal cancellation has a single terminal. Unsupported
+                // reset retires the instance, while keeping the cancellation.
+                if let Err(cleanup) = self.discard_solo() {
+                    return Err(EngineError::Cancelled.with_cleanup(cleanup));
+                }
                 Ok(Generated::Done(gr))
             }
             other => { self.check_session()?; other }
@@ -1586,6 +1610,7 @@ impl NativeEngine {
                 stopf,
                 eval_len,
                 pages,
+                slot_owner: self.slot_owner.clone(),
                 pager_epoch: self.pager_epoch,
                 logits: logits_buf,
                 sampler,
@@ -1625,7 +1650,7 @@ impl NativeEngine {
 
         // Text still held by the detokenizer (incomplete UTF-8) or the stop filter (a possible
         // stop-sequence start) is released unless a stop sequence ended the generation.
-        if !stopf.stopped() {
+        if finish != FinishReason::Cancelled && !stopf.stopped() {
             let (mut tail, _) = stopf.push(&detok.flush());
             tail.push_str(&stopf.flush());
             if !tail.is_empty() {
@@ -1634,8 +1659,11 @@ impl NativeEngine {
             }
         }
 
-        // Only cache tokens whose forward pass actually populated the KV cache!
-        if has_images {
+        // Never publish the tail of an interrupted request.
+        if finish == FinishReason::Cancelled {
+            self.linear_cached.clear();
+            self.linear_snap = None;
+        } else if has_images {
             let upto = eval_len.min(tokens.len());
             if upto > prompt_len && !self.cfg.is_hybrid {
                 let mut keys = cache_keys.clone();
@@ -1666,7 +1694,7 @@ impl NativeEngine {
         // Keep the ring lease so a continuation of this sequence can adopt it (image prompts cannot). A verify may
         // have written up to `MAX_VERIFY_SPAN` rejected positions past the kept tokens.
         if let Some(l) = self.swa_solo.take() {
-            match (&mut self.swa, has_images) {
+            match (&mut self.swa, has_images || finish == FinishReason::Cancelled) {
                 (Some((_, leases)), false) => {
                     let keep = tokens[..eval_len.min(tokens.len())].to_vec();
                     let written = keep.len() + if mtp_drafted > 0 { MAX_VERIFY_SPAN } else { 0 };

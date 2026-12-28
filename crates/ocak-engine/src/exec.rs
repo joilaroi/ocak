@@ -33,6 +33,8 @@ pub enum EngineError {
     /// No logit is a number: the model's state is broken, and every further token would be token 0.
     #[error("the model's output is not a number (NaN)")]
     Nan,
+    #[error("request cancelled")]
+    Cancelled,
 }
 
 /// What the sampler and the Vulkan argmax give instead of a token when no logit is a number.
@@ -128,6 +130,10 @@ pub trait Executor: Send {
     fn end_capture(&mut self) -> Option<crate::residency::Closure> { None }
     fn admission(&self) -> Option<&crate::placement_cost::Admission> { None }
     fn check_ready(&self) -> Result<(), EngineError> { Ok(()) }
+    /// Opt in only at a completed forward boundary. The owner invalidates all
+    /// KV references, leases and snapshots before allowing another admission.
+    /// This is never invoked as a way to revive a failed command stream.
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> { Ok(false) }
     fn name(&self) -> String;
     /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
