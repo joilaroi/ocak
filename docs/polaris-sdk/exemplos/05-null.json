@@ -1,0 +1,15 @@
+{
+  "schema": "pq.summary/1",
+  "prompt": 4,
+  "p": 5,
+  "d": 6,
+  "g": 2,
+  "eos": true,
+  "pending": true,
+  "elapsed_ns": null,
+  "first_publication_ns": null,
+  "terminal": "success",
+  "sent_bytes": 1,
+  "ack_bytes": null,
+  "envelope_changed": false
+}

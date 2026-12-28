@@ -1,0 +1,18 @@
+campo,tipo_JSON,obrigatorio,aceita_null,unidade,dominio
+schema,string,sim,não,—,pq.summary/1
+prompt,inteiro,sim,não,ID de entrada,0..M
+p,inteiro,sim,não,posição processada confirmada,prompt..d
+d,inteiro,sim,não,posição decidida com prompt,prompt+g até M
+g,inteiro,sim,não,ID novo confirmado,0..M
+eos,booleano,sim,não,—,true implica g>0
+pending,booleano,sim,não,—,true se e só se d-p=1 e false exige d-p=0
+elapsed_ns,inteiro,sim,sim,ns,1..M
+first_publication_ns,inteiro,sim,sim,ns,0..M com g>0 e até elapsed_ns se conhecido
+terminal,string,sim,não,—,success | failed | cancelled | unknown
+sent_bytes,inteiro,sim,não,B,0..M
+ack_bytes,inteiro,sim,sim,B,0..sent_bytes
+envelope_changed,booleano,sim,não,—,true exige F14
+F14,objeto,se envelope_changed=true,não,—,opcional com false e sempre validado se presente
+F14.reason,string,se F14 presente,não,código,"[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}"
+F14.requested,inteiro,se F14 presente,não,externa,0..M
+F14.admitted,inteiro,se F14 presente,não,externa,0..M
