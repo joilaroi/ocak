@@ -11,6 +11,8 @@ pub enum ModelResidencyState {
     ActiveGpu,
     CoResident,
     WarmSleep,
+    /// Last estimate retained while Vulkan completion cannot be demonstrated.
+    Quarantined,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -72,11 +74,11 @@ impl VramGovernor {
             .filter(|m| {
                 matches!(
                     m.state,
-                    ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident | ModelResidencyState::Loading
+                    ModelResidencyState::ActiveGpu | ModelResidencyState::CoResident | ModelResidencyState::Loading | ModelResidencyState::Quarantined
                 )
             })
             .map(|m| m.vram_bytes)
-            .sum()
+            .fold(0u64, u64::saturating_add)
     }
 
     pub fn plan(&self, candidate_bytes: u64) -> Admission {
@@ -118,6 +120,12 @@ impl VramGovernor {
         e.vram_bytes = vram_bytes;
         e.state = state;
         e.last_used = now;
+    }
+
+    pub fn quarantine(&mut self, id: &str) {
+        if let Some(model) = self.models.get_mut(id) {
+            model.state = ModelResidencyState::Quarantined;
+        }
     }
 
     pub fn touch(&mut self, id: &str, now: Instant) {
@@ -191,4 +199,17 @@ mod tests {
         g.set_state("a", GIB, ModelResidencyState::WarmSleep, t0);
         assert!(g.idle_candidates(t0 + Duration::from_secs(99)).is_empty());
     }
+}
+
+#[test]
+fn pe_quarantine_preserves_estimate_but_is_not_evictable() {
+    let now = Instant::now();
+    let mut g = VramGovernor::new(VramBudgetConfig {
+        vram_total_bytes:100, compositor_headroom_bytes:0, sleep_idle_seconds:1,
+    });
+    g.set_state("a",80,ModelResidencyState::ActiveGpu,now);
+    g.quarantine("a");
+    assert_eq!(g.resident_bytes(),80);
+    assert_eq!(g.plan(21),Admission::TooLarge);
+    assert!(g.idle_candidates(now+Duration::from_secs(2)).is_empty());
 }

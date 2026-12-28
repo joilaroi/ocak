@@ -24,6 +24,9 @@ struct PreparedSlot {
 
 /// A slot whose prompt is being evaluated chunk by chunk (see `Engine::begin_slot_chunked`).
 pub struct PendingSlot {
+    completion: Arc<()>,
+    slot_owner: Arc<()>,
+    pager_epoch: u64,
     prep: PreparedSlot,
     req: GenRequest,
     next: usize,
@@ -61,6 +64,7 @@ pub struct ActiveSlot {
     pub(super) tokens: Vec<u32>,
     pub(super) eval_len: usize,
     pub(super) pages: Vec<u32>,
+    pub(super) slot_owner: Arc<()>,
     pub(super) pager_epoch: u64,
     pub(super) logits: Vec<f32>,
     pub(super) sampler: Sampler,
@@ -138,7 +142,11 @@ impl ActiveSlot {
         }
     }
 
-    /// Log-probabilities recorded so far (empty unless the request set `GenRequest::logprobs`).
+    /// An isolated failed row must not become a successful short reply.
+    pub fn numerical_failure(&self) -> bool {
+        self.done && self.eval_len == 0
+    }
+
     pub fn logprobs(&self) -> &[TokenLogprob] {
         &self.logprobs
     }
@@ -164,7 +172,7 @@ impl NativeEngine {
     /// Everything `open_slot` does before the prompt is evaluated: tokenizing, trimming, prefix-cache match and
     /// page allocation. On error nothing stays allocated.
     fn prepare_slot(&mut self, req: &GenRequest) -> Result<PreparedSlot, EngineError> {
-        let _ = self.exec.set_rope_delta(0);
+        self.exec.set_rope_delta(0)?;
         if !req.images.is_empty() && self.cfg.is_hybrid {
             return Err(EngineError::Unsupported("image requests on hybrid models".into()));
         }
@@ -213,9 +221,10 @@ impl NativeEngine {
             );
         }
         if let Some(path) = self.kv_cache_path.clone() {
-            match self.load_kv_cache(&path, &tokens) {
+            match self.load_kv_cache(&path, if has_images { &cache_keys } else { &tokens }) {
                 Ok(n) if n > 0 => eprintln!("ocak: restored {n} cached KV pages from {}", path.display()),
                 Ok(_) => {}
+                Err(e) if e.requires_reload() => return Err(e),
                 Err(e) => eprintln!("ocak: could not restore KV cache: {e}"),
             }
         }
@@ -298,6 +307,7 @@ impl NativeEngine {
     pub fn open_slot(&mut self, req: GenRequest) -> Result<ActiveSlot, EngineError> {
         require_slots()?;
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         let want_mtp = self.slot_mtp_ok(&req);
         let mut prep = self.prepare_slot(&req)?;
         let (rec_slot, swa_lease, cache_n, prompt_len) = (prep.rec_slot, prep.swa_lease, prep.cache_n, prep.prompt_len);
@@ -311,7 +321,7 @@ impl NativeEngine {
                 self.pager.release(&prep.pages);
                 self.swa_end(swa_lease, None);
                 let _ = self.exec.set_rope_delta(0);
-                return Err(e);
+                return self.slot_result(Err(e));
             }
         } else if cache_n < prompt_len {
             let bounds = self.slot_bounds(&prep);
@@ -349,7 +359,7 @@ impl NativeEngine {
                         self.release_rec_slot(id);
                     }
                     self.swa_end(swa_lease, None);
-                    return Err(e);
+                    return self.slot_result(Err(e));
                 }
                 seg_start = seg_end;
             }
@@ -408,8 +418,7 @@ impl NativeEngine {
     pub fn begin_slot_chunked(&mut self, req: GenRequest) -> Result<PendingSlot, EngineError> {
         require_slots()?;
         self.check_session()?;
-        debug_assert!(self.can_chunk_prefill(&req));
-        let _ = self.exec.set_rope_delta(0);
+        if !self.can_chunk_prefill(&req) { return Err(EngineError::SlotsBusy); }
         let prep = self.prepare_slot(&req)?;
         // Chunks stop at the recurrent-state snapshot points so the prefix cache keeps getting its snapshots.
         let bounds = self.slot_bounds(&prep);
@@ -417,6 +426,9 @@ impl NativeEngine {
             self.hybrid_pending = true;
         }
         Ok(PendingSlot {
+            completion: Arc::new(()),
+            slot_owner: self.slot_owner.clone(),
+            pager_epoch: self.pager_epoch,
             next: prep.cache_n,
             bounds,
             bound_idx: 0,
@@ -433,17 +445,33 @@ impl NativeEngine {
     pub fn advance_prefill(&mut self, p: &mut PendingSlot, max_tokens: usize) -> Result<bool, EngineError> {
         require_slots()?;
         self.check_session()?;
+        if !Arc::ptr_eq(&self.slot_owner, &p.slot_owner) || p.pager_epoch != self.pager_epoch {
+            return Err(EngineError::Input("foreign or expired pending slot".into()));
+        }
+        let r = self.guarded(|e| e.advance_chunk(p, max_tokens));
+        if matches!(&r, Ok(true)) {
+            self.final_prefill = Some(p.completion.clone());
+        }
+        self.slot_result(r)
+    }
+
+    fn slot_result<T>(&mut self, r: Result<T, EngineError>) -> Result<T, EngineError> {
+        if r.is_err() { self.retired = true; }
+        r.map_err(EngineError::partial)
+    }
+
+    fn advance_chunk(&mut self, p: &mut PendingSlot, max_tokens: usize) -> Result<bool, EngineError> {
         let prompt_len = p.prep.prompt_len;
         if p.next >= prompt_len {
             return Ok(true);
         }
         // A vision slot stepped between chunks may have left a non-zero rope delta.
-        let _ = self.exec.set_rope_delta(0);
+        self.exec.set_rope_delta(0)?;
         while p.bounds.get(p.bound_idx).is_some_and(|&b| b <= p.next) {
             p.bound_idx += 1;
         }
         let limit = p.bounds.get(p.bound_idx).copied().unwrap_or(prompt_len);
-        let end = (p.next + max_tokens.max(1)).min(limit);
+        let end = p.next.saturating_add(max_tokens.max(1)).min(limit);
         let is_last = end == prompt_len;
         let t0 = Instant::now();
         if let Some(l) = p.prep.swa_lease {
@@ -493,8 +521,17 @@ impl NativeEngine {
     /// Completes a pending slot whose prompt has been fully evaluated.
     pub fn finish_slot(&mut self, mut p: PendingSlot) -> Result<ActiveSlot, EngineError> {
         require_slots()?;
-        self.check_session()?;
-        debug_assert!(p.next >= p.prep.prompt_len);
+        if !Arc::ptr_eq(&self.slot_owner, &p.slot_owner) || p.pager_epoch != self.pager_epoch
+            || p.next != p.prep.prompt_len || !self.final_prefill.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p.completion))
+        {
+            self.abort_pending(p);
+            return Err(EngineError::Input("incomplete or expired pending slot".into()));
+        }
+        self.final_prefill = None;
+        if let Err(e) = self.check_session() {
+            self.abort_pending(p);
+            return Err(e);
+        }
         self.hybrid_pending = false;
         p.prep.mtp_rows = std::mem::take(&mut p.mtp_tail);
         self.finish_slot_open(&p.req, p.prep, p.prefill_ms)
@@ -502,8 +539,12 @@ impl NativeEngine {
 
     /// Drops a pending slot (client went away or an error elsewhere), freeing its KV pages.
     pub fn abort_pending(&mut self, p: PendingSlot) {
+        if self.retired || !Arc::ptr_eq(&self.slot_owner, &p.slot_owner) { return; }
+        if self.final_prefill.as_ref().is_some_and(|c| Arc::ptr_eq(c, &p.completion)) {
+            self.final_prefill = None;
+        }
         self.hybrid_pending = false;
-        self.pager.release(&p.prep.pages);
+        if p.pager_epoch == self.pager_epoch { self.pager.release(&p.prep.pages); }
         if let Some(id) = p.prep.rec_slot {
             self.release_rec_slot(id);
         }
@@ -513,6 +554,12 @@ impl NativeEngine {
     /// Completes `open_slot` after the prompt has been evaluated: saves recurrent state, publishes the
     /// prefix to the radix cache and builds the slot's sampler / detokenizer state.
     fn finish_slot_open(&mut self, req: &GenRequest, prep: PreparedSlot, prompt_ms: f64) -> Result<ActiveSlot, EngineError> {
+        let r = self.guarded(|e| e.commit_prefill(req, prep, prompt_ms));
+        self.slot_result(r)
+    }
+
+    fn commit_prefill(&mut self, req: &GenRequest, prep: PreparedSlot, prompt_ms: f64) -> Result<ActiveSlot, EngineError> {
+        check_width(self.exec.logits(), self.cfg.n_vocab)?;
         let PreparedSlot {
             tokens,
             has_images,
@@ -587,6 +634,7 @@ impl NativeEngine {
             tokens,
             eval_len: prompt_len,
             pages,
+            slot_owner: self.slot_owner.clone(),
             pager_epoch: self.pager_epoch,
             logits: self.exec.logits().to_vec(),
             sampler,
@@ -625,20 +673,33 @@ impl NativeEngine {
 
     /// Row-batch concurrent slots. A lone eligible slot may emit additional verified tokens.
     /// Returns `done[i]` for each slot.
-    pub fn step_slots<F>(&mut self, slots: &mut [ActiveSlot], mut on_token: F) -> Result<Vec<bool>, EngineError>
+    pub fn step_slots<F>(&mut self, slots: &mut [ActiveSlot], on_token: F) -> Result<Vec<bool>, EngineError>
     where
         F: FnMut(usize, u32, &str) -> bool,
     {
         require_slots()?;
         self.check_session()?;
+        if slots.iter().any(|s| !Arc::ptr_eq(&s.slot_owner, &self.slot_owner) || s.pager_epoch != self.pager_epoch) {
+            return Err(EngineError::Input("foreign or expired active slot".into()));
+        }
+        let mut sampler_failure = false;
+        let r = self.guarded(|e| e.step_slots_inner(slots, on_token, &mut sampler_failure));
+        // A sampler rejection of a single completed row is isolated. Never
+        // apply this exception to a failed forward or a post-submit error.
+        if sampler_failure {
+            return r;
+        }
+        self.slot_result(r)
+    }
+
+    fn step_slots_inner<F: FnMut(usize, u32, &str) -> bool>(
+        &mut self, slots: &mut [ActiveSlot], mut on_token: F, sampler_failure: &mut bool,
+    ) -> Result<Vec<bool>, EngineError> {
         let n_slots = slots.iter().filter(|s| !s.done).count();
         let mut need_fwd: Vec<usize> = Vec::with_capacity(slots.len());
         for (i, s) in slots.iter_mut().enumerate() {
             if s.done {
                 continue;
-            }
-            if s.pager_epoch != self.pager_epoch {
-                return Err(EngineError::Context("active slot invalidated by clear_kv".into()));
             }
             if s.gen_tokens.len() >= s.max_tokens || s.tokens.len() >= self.max_ctx {
                 s.done = true;
@@ -650,7 +711,9 @@ impl NativeEngine {
             }
             let raw_logits = s.lp_k.map(|_| s.logits.clone());
             // The reasoning limit goes first, as in `decode_solo`, from where a waiting token may come.
-            let next_tok = if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
+            let next_tok = if s.logits.iter().any(|v| !v.is_finite()) {
+                NO_TOKEN
+            } else if let Some(forced) = s.think_gov.as_mut().and_then(|g| g.forced_next()) {
                 s.forced_tok = None;
                 forced
             } else if let Some(ft) = s.forced_tok.take() {
@@ -664,11 +727,14 @@ impl NativeEngine {
             if next_tok == NO_TOKEN {
                 s.eval_len = 0; // keeps it out of the prefix cache
                 if n_slots < 2 {
+                    *sampler_failure = true;
+                    s.done = true;
+                    s.finish = FinishReason::Cancelled;
                     return Err(EngineError::Nan);
                 }
                 // As without KV pages below: the other sequences go on.
-                eprintln!("ocak: {}: one of {n_slots} replies ends early", EngineError::Nan);
-                s.end(FinishReason::Length, i, &mut on_token);
+                s.done = true;
+                s.finish = FinishReason::Cancelled;
                 continue;
             }
             if let (Some(k), Some(raw)) = (s.lp_k, &raw_logits) {
@@ -751,6 +817,7 @@ impl NativeEngine {
                 })
                 .collect();
             if let Some(all_logits) = self.exec.forward_multi_slot(&steps)? {
+                check_rows(&all_logits, need_fwd.len(), self.cfg.n_vocab)?;
                 for (&idx, l) in need_fwd.iter().zip(all_logits) {
                     slots[idx].logits = l;
                     slots[idx].eval_len = slots[idx].tokens.len();
@@ -784,6 +851,7 @@ impl NativeEngine {
                         swa_lease: s.swa_lease.unwrap_or(0),
                     };
                     if let Some(mut l) = self.exec.forward_multi_slot(&[step])? {
+                        check_rows(&l, 1, self.cfg.n_vocab)?;
                         slots[idx].logits = l.swap_remove(0);
                         slots[idx].eval_len = slots[idx].tokens.len();
                         done = true;
@@ -799,42 +867,73 @@ impl NativeEngine {
     }
 
     /// Finalizes an `ActiveSlot`, registering its evaluated pages in the Radix KV tree and releasing active refs.
-    pub fn close_slot(&mut self, mut slot: ActiveSlot) -> GenResult {
+    pub fn close_slot(&mut self, slot: ActiveSlot) -> GenResult {
+        self.close_with_error(slot).0
+    }
+
+    /// Server-facing close reports failed state restoration to the owner.
+    pub fn try_close_slot(&mut self, slot: ActiveSlot) -> Result<GenResult, EngineError> {
+        if self.needs_replacement() {
+            return Err(EngineError::Rebuild("executor retired during batch close".into()));
+        }
+        let stale = !Arc::ptr_eq(&self.slot_owner, &slot.slot_owner) || self.pager_epoch != slot.pager_epoch;
+        let (gr, error) = self.close_with_error(slot);
+        if stale { return Err(EngineError::Input("foreign or expired slot".into())); }
+        match error { Some(e) => Err(e), None => Ok(gr) }
+    }
+
+    fn close_with_error(&mut self, mut slot: ActiveSlot) -> (GenResult, Option<EngineError>) {
+        let mut failure = None;
         slot.drain_tail();
-        if let Some(id) = slot.rec_slot.take() {
-            // Error cleanup can close unfinished slots with partially updated recurrent state.
-            let solo = slot.park_snap.take();
-            let park = if solo.is_some() {
-                park_max() > 0
-            } else {
-                self.slot_parking_enabled()
-            };
-            if slot.pager_epoch == self.pager_epoch && slot.done && park {
-                if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len, solo) {
-                    eprintln!("ocak: could not park slot sequence for prefix reuse: {e}");
+        let local = Arc::ptr_eq(&self.slot_owner, &slot.slot_owner) && !self.needs_replacement();
+        let mut publish = local && slot.done && slot.eval_len > 0 && slot.finish != FinishReason::Cancelled
+            && slot.pager_epoch == self.pager_epoch && self.final_prefill.is_none();
+        if !publish { slot.finish = FinishReason::Cancelled; }
+        if local {
+            if let Some(id) = slot.rec_slot.take() {
+                // Error cleanup can close unfinished slots with partially updated recurrent state.
+                let solo = slot.park_snap.take();
+                let park = if solo.is_some() {
+                    park_max() > 0
+                } else {
+                    self.slot_parking_enabled()
+                };
+                if publish && park {
+                    if let Err(e) = self.park_slot_state(id, &slot.tokens, slot.eval_len, solo) {
+                        if e.requires_reload() || self.needs_replacement() {
+                            self.retired = true;
+                            slot.finish = FinishReason::Cancelled;
+                            publish = false;
+                            failure = Some(e.partial());
+                        } else {
+                            eprintln!("ocak: optional parking skipped after restored state: {e}");
+                        }
+                    }
+                }
+                self.release_rec_slot(id);
+            }
+            // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
+            let keep = (publish && slot.cache_keys.is_empty())
+                .then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
+            match (slot.swa_lease.take(), keep, &mut self.swa) {
+                (Some(l), Some(t), Some((_, leases))) => leases.retain_written(l, t, slot.swa_written),
+                (l, _, _) => self.swa_end(l, None),
+            }
+            if publish {
+                let upto = slot.eval_len.min(slot.tokens.len());
+                if !slot.cache_keys.is_empty() {
+                    if upto > slot.prompt_len {
+                        let mut keys = slot.cache_keys.clone();
+                        keys.extend_from_slice(&slot.tokens[slot.prompt_len..upto]);
+                        self.pager.insert_prefix(&keys, &slot.pages);
+                    }
+                } else if !self.cfg.is_hybrid {
+                    self.pager.insert_prefix(&slot.tokens[..upto], &slot.pages);
                 }
             }
-            self.release_rec_slot(id);
-        }
-        // Keep the ring lease for adoption by a continuation (not for image prompts or after a cache clear).
-        let keep = (slot.cache_keys.is_empty() && slot.pager_epoch == self.pager_epoch)
-            .then(|| slot.tokens[..slot.eval_len.min(slot.tokens.len())].to_vec());
-        match (slot.swa_lease.take(), keep, &mut self.swa) {
-            (Some(l), Some(t), Some((_, leases))) => leases.retain_written(l, t, slot.swa_written),
-            (l, _, _) => self.swa_end(l, None),
-        }
-        if slot.pager_epoch == self.pager_epoch {
-            let upto = slot.eval_len.min(slot.tokens.len());
-            if !slot.cache_keys.is_empty() {
-                if upto > slot.prompt_len {
-                    let mut keys = slot.cache_keys.clone();
-                    keys.extend_from_slice(&slot.tokens[slot.prompt_len..upto]);
-                    self.pager.insert_prefix(&keys, &slot.pages);
-                }
-            } else if !self.cfg.is_hybrid {
-                self.pager.insert_prefix(&slot.tokens[..upto], &slot.pages);
+            if slot.pager_epoch == self.pager_epoch {
+                self.pager.release(&slot.pages);
             }
-            self.pager.release(&slot.pages);
         }
         let dec_ms = slot.t_dec.elapsed().as_secs_f64() * 1000.0;
         let timings = Timings {
@@ -856,14 +955,15 @@ impl NativeEngine {
             mtp_drafted: slot.mtp_drafted,
             mtp_accepted: slot.mtp_accepted,
         };
-        GenResult {
+        let result = GenResult {
             stop_sequence: slot.stopf.matched().map(str::to_string),
             text: slot.full_text,
             tokens: slot.gen_tokens,
             logprobs: slot.logprobs,
             finish_reason: slot.finish,
             timings,
-        }
+        };
+        (result, failure)
     }
     /// Reserves a recurrent-state slot (device memory) for a new hybrid sequence; `None` when the
     /// executor has no memory for another one.
@@ -1092,7 +1192,7 @@ impl NativeEngine {
             Ok(())
         })();
         let save = self.exec.slot_state_save(id);
-        outcome.and(save)
+        settled(outcome, save)
     }
 
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).
@@ -1108,10 +1208,10 @@ impl NativeEngine {
             }
             let forward = self.forward_loaded_slot(s);
             let save = s.rec_slot.map(|id| self.exec.slot_state_save(id)).transpose();
-            forward.and(save.map(|_| ()))
+            settled(forward, save.map(|_| ()))
         })();
         let restored = parked.map(|state| self.exec.import_recurrent(&state)).transpose();
-        result.and(restored.map(|_| ()))
+        settled(result, require_restore(restored))
     }
 
     fn forward_loaded_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
@@ -1128,6 +1228,7 @@ impl NativeEngine {
                 hidden: s.mtp_ok,
             },
         )?;
+        check_width(self.exec.logits(), s.logits.len())?;
         s.logits.copy_from_slice(self.exec.logits());
         if s.mtp_ok {
             s.mtp_h.clear();
@@ -1136,4 +1237,46 @@ impl NativeEngine {
         s.eval_len = s.tokens.len();
         Ok(())
     }
+}
+
+fn require_restore(r: Result<Option<bool>, EngineError>) -> Result<(), EngineError> {
+    match r? {
+        Some(false) => Err(EngineError::Rebuild("pending recurrent state refused".into())),
+        None | Some(true) => Ok(()),
+    }
+}
+
+#[test]
+fn pe_restore_refusal_and_double_failure() {
+    assert!(require_restore(Ok(None)).is_ok());
+    assert!(require_restore(Ok(Some(true))).is_ok());
+    let refused = require_restore(Ok(Some(false)));
+    assert!(refused.as_ref().unwrap_err().requires_reload());
+    let r = settled::<()>(Err(EngineError::Nan), refused).unwrap_err();
+    assert!(matches!(r.original(), EngineError::Nan) && r.requires_reload());
+    assert!(settled(Ok(()), Err(EngineError::Backend("save".into()))).unwrap_err().requires_reload());
+}
+
+fn check_width(row: &[f32], width: usize) -> Result<(), EngineError> {
+    if width == 0 || row.len() != width {
+        return Err(EngineError::Backend("malformed slot logits".into()));
+    }
+    Ok(())
+}
+
+fn check_rows(rows: &[Vec<f32>], n: usize, width: usize) -> Result<(), EngineError> {
+    if rows.len() != n {
+        return Err(EngineError::Backend("incomplete or surplus slot batch".into()));
+    }
+    rows.iter().try_for_each(|row| check_width(row, width))
+}
+
+#[test]
+fn validate_whole_reply_before_distribution() {
+    let rows = vec![vec![0.0, 1.0], vec![1.0, 0.0]];
+    assert!(check_rows(&rows, 2, 2).is_ok());
+    assert!(check_rows(&rows, 1, 2).is_err());
+    assert!(check_rows(&rows, 3, 2).is_err());
+    assert!(check_rows(&[], 1, 2).is_err());
+    assert!(check_rows(&rows, 2, 3).is_err());
 }

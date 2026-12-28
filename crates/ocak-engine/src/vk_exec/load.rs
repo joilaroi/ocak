@@ -72,12 +72,12 @@ fn measure_rates(ctx: &Arc<VkContext>, g: &GgufFile) -> Option<(Rates, rayon::Th
     }
     let (cpu, pool) = best?;
     let src = &mats[0].1;
-    let n = src.buf.size().min(COPY_BYTES) & !3;
+    let n = src.buffer().size().min(COPY_BYTES) & !3;
     let dst = ctx.create_device_buffer(n).ok()?;
     let mut secs = f64::MAX;
     for _ in 0..4 {
         let mut rec = ctx.try_begin().ok()?;
-        rec.copy_buf_region(&src.buf, 0, &dst, 0, n);
+        rec.copy_buf_region(src.buffer(), 0, &dst, 0, n);
         let t0 = std::time::Instant::now();
         rec.finish_and_wait().ok()?;
         secs = secs.min(t0.elapsed().as_secs_f64());
@@ -137,8 +137,8 @@ fn upload_neuron_split(
     let cpu_mem = host(n1..n_ff)?;
     Ok(NeuronSplit {
         vram: wb(Arc::new(dev), n0),
-        pcie: if pcie > 0 { Some(wb(host(n0..n1)?.buf, pcie)) } else { None },
-        cpu: wb(Arc::clone(&cpu_mem.buf), cpu),
+        pcie: if pcie > 0 { Some(wb(host(n0..n1)?.into_buffer(), pcie)) } else { None },
+        cpu: wb(Arc::clone(cpu_mem.buffer()), cpu),
         cpu_mem,
     })
 }
@@ -1153,7 +1153,6 @@ impl VkExec {
                 xn,
                 o: mk(cfg.n_embd * 4)?,
                 seq: 0,
-                due: None,
                 gate: vec![0.0; sp.host - sp.pcie],
                 up: vec![0.0; sp.host - sp.pcie],
                 act: vec![0.0; sp.host - sp.pcie],
@@ -1169,7 +1168,7 @@ impl VkExec {
             .transpose()
             .map_err(|e| EngineError::Backend(e.to_string()))?;
         if uma {
-            ctx.upload_flush();
+            ctx.upload_flush().map_err(|e| EngineError::Backend(e.to_string()))?;
             g.unmap_pages();
         }
         let mask_lora = (mask_drafts(&cfg) > 0).then(|| MaskLora::load(&ctx, &g, &cfg)).flatten();

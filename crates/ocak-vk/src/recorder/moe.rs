@@ -24,7 +24,7 @@ impl<'a> Recorder<'a> {
                          n_exp: u32, n_used: u32, status: &Buffer, batch: u32) {
         assert!(n_used > 0 && n_used <= n_exp && n_exp <= 256 && status.size >= 8);
         let pc = [n_exp, n_used, 1.0f32.to_bits(), 2];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, status.buf],
             bytemuck::cast_slice(&pc), 1, batch, 1,
@@ -44,9 +44,9 @@ impl<'a> Recorder<'a> {
         expert_scale: Option<&Buffer>,
         batch: u32,
     ) {
-        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        assert!(n_used > 0 && n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
         let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, expert_scale.unwrap_or(logits).buf],
             bytemuck::cast_slice(&pc),
@@ -88,9 +88,9 @@ impl<'a> Recorder<'a> {
         scale: f32,
         batch: u32,
     ) {
-        assert!(n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
+        assert!(n_used > 0 && n_exp <= 512 && n_used <= n_exp && bias_mode <= 2, "moe_topk supports up to 512 experts");
         let pc = [n_exp, n_used, bias_mode, norm_w as u32, scale.to_bits()];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk,
             &[logits.buf, bias.buf, ids.buf, weights.buf],
             bytemuck::cast_slice(&pc),

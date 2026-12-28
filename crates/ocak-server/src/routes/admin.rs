@@ -128,15 +128,19 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
     }
     // Hold the load lock from the unload to the end: a request that reloads the model in between would map files
     // that are about to be unlinked.
-    let _load_guard = st.load_lock.lock().await;
-    st.sleep_model_locked(&entry.id).await;
+    let permit = match st.sleep_exclusive(entry.id.clone()).await {
+        Ok(permit) => permit,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
     let parts = files.len();
     // A model that sat alone in its own subfolder takes the folder with it (never a models directory itself,
     // never a folder that still holds files: remove_dir fails on those).
     let folder = entry.path.parent().filter(|p| !st.cfg.models_dirs.iter().any(|d| d == p));
     let folder = folder.map(std::path::Path::to_path_buf);
     // Freeing the blocks of a file of many GB can take a while: not on an async worker.
+    let state = Arc::clone(&st);
     let removed = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         // A symlink is removed itself, never its target. A part already gone does not stop the others going.
         let mut failed = None;
         for f in &files {
@@ -152,11 +156,11 @@ pub(crate) async fn ocak_delete(State(st): State<Arc<AppState>>, AxPath(id): AxP
         if let Some(d) = folder {
             let _ = std::fs::remove_dir(d);
         }
+        state.rescan();
         failed
     })
     .await;
     let failed = removed.unwrap_or_else(|e| Some(format!("could not delete the model: {e}")));
-    st.rescan();
     match failed {
         None => {
             tracing::info!(model = %entry.id, path = %entry.path.display(), parts, "model deleted");

@@ -181,50 +181,28 @@ impl VkExec {
         rec.barrier();
     }
 
-    /// `record_dense_ffn` for one row with the CPU doing its share: submits the recording up to and including the GPU's
-    /// share and goes on with the sum. The CPU computes when the next part is about to be submitted (`cpu_ffn_finish`),
-    /// so that part is recorded while the GPU is busy.
-    fn cpu_dense_ffn(&self, rec: &mut Recorder<'_>, li: usize, l: &VkLayer) -> Result<(), EngineError> {
+    /// One host-assisted row. There is only one mapped input/output pair.
+    /// The split covers both the input copy and all prior reads of io.o.
+    fn cpu_dense_ffn(&self, rec: &mut Recorder<'_>, l: &VkLayer) -> Result<(), EngineError> {
         let nb = (self.cfg.n_embd * 4) as u64;
-        let seq = {
-            let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
-            let io = io.as_mut().expect("CPU FFN buffers");
-            io.seq = io.seq.wrapping_add(1).max(1);
-            rec.copy_and_signal(&self.xn, &io.xn.buf, nb, nb, io.seq);
-            io.seq
-        };
+        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
+        let io = io.as_mut().expect("CPU FFN buffers");
+        io.seq = io.seq.wrapping_add(1).max(1);
+        rec.copy_and_signal(&self.xn, io.xn.buffer(), nb, nb, io.seq);
         self.record_ffn(rec, [&l.gate, &l.up, &l.down], &self.o, 1, false);
         if let (Some([g, u, d]), Some(o)) = (l.cpu_ffn.as_ref().and_then(|f| f.pcie.as_ref()), &self.o_host) {
             self.record_ffn(rec, [g, u, d], o, 1, false);
             rec.add(&self.o, 0, o, 0, self.cfg.n_embd as u32);
             rec.barrier();
         }
-        self.cpu_ffn_finish(rec);
-        rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
-        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
-        let io = io.as_mut().expect("CPU FFN buffers");
-        io.due = Some((li, seq));
-        rec.add(&self.o, 0, &io.o.buf, 0, self.cfg.n_embd as u32);
+        rec.split_for_host().map_err(|e| EngineError::Backend(e.to_string()))?;
+        if io.xn.word(nb as usize) != io.seq {
+            return Err(EngineError::Rebuild("CPU FFN producer sequence mismatch".into()));
+        }
+        l.cpu_ffn.as_ref().expect("CPU FFN layer").run(&self.cfg, io);
+        rec.add(&self.o, 0, io.o.buffer(), 0, self.cfg.n_embd as u32);
         rec.barrier();
         Ok(())
-    }
-
-    /// Computes the CPU's share that the recording since the last `split` waits for, if any. Before every submission.
-    fn cpu_ffn_finish(&self, rec: &Recorder<'_>) {
-        let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(io) = io.as_mut() else { return };
-        let Some((li, seq)) = io.due.take() else { return };
-        let flag = self.cfg.n_embd * 4;
-        let mut spins = 0u32;
-        while io.xn.word(flag) != seq {
-            std::hint::spin_loop();
-            spins = spins.wrapping_add(1);
-            // The submission is over: the input is there, or the device is lost, which the next submission reports.
-            if spins.is_multiple_of(4096) && !rec.split_running().unwrap_or(false) {
-                break;
-            }
-        }
-        self.layers[li].cpu_ffn.as_ref().expect("CPU FFN layer").run(&self.cfg, io);
     }
 
     /// Two residual streams (`TwoStreams`): `flags` for `batch` rows, with the router of the next block.
@@ -315,7 +293,7 @@ impl VkExec {
                 rec.copy_buf_region(&self.top_ids, 0, &tr.buf, li as u64 * nb, nb);
             }
         } else if l.cpu_ffn.is_some() && rows == 1 && !multi && rec.can_split() {
-            self.cpu_dense_ffn(rec, li, l)?;
+            self.cpu_dense_ffn(rec, l)?;
         } else {
             self.record_dense_ffn(rec, l, rows as u32, multi);
         }
@@ -506,9 +484,6 @@ impl VkExec {
         // default, `OCAK_VK_SPLIT=<layer>` picks another, `OCAK_VK_SPLIT=0` switches it off.
         // The CPU's share of the FFNs (`cpu_dense_ffn`) cuts the recording at every layer already.
         let split_at = vk_split_layer(self.layers.len()).filter(|_| self.o_host.is_none());
-        if let Some(io) = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-            io.due = None;
-        }
         let taps = self.tap_buf.as_ref().filter(|_| self.tap_steps && !self.tap_layers.is_empty());
         for (li, l) in self.layers.iter().enumerate() {
             if split_at == Some(li) && li > 0 {
@@ -743,7 +718,6 @@ impl VkExec {
                 rec.barrier();
             }
         }
-        self.cpu_ffn_finish(&rec);
         // Reads recorded into the same submit (no separate download round trips).
         let mut idx = [0u32; 1];
         {
@@ -1392,7 +1366,7 @@ impl VkExec {
             if let Some(moe) = &l.moe {
                 self.record_moe_ffn(rec, l, moe, batch);
             } else if l.cpu_ffn.is_some() && chunk.len() == 1 && rec.can_split() {
-                self.cpu_dense_ffn(rec, l_start + li, l)?;
+                self.cpu_dense_ffn(rec, l)?;
             } else {
                 let (fin, foff) = self.prepare_hadamard(rec, &self.xn, 0, ne, batch, l.gate.hadamard || l.up.hadamard, None);
                 rec.qmm(l.gate.ty, &l.gate.buf, 0, fin, foff, &self.gate, 0, l.gate.k, l.gate.m, batch);
@@ -1522,7 +1496,6 @@ impl VkExec {
             }
             rec.barrier();
         }
-        self.cpu_ffn_finish(rec);
         Ok(())
     }
 }

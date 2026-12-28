@@ -10,6 +10,7 @@ fn draft_slot() -> super::ActiveSlot {
         tokens: vec![1],
         eval_len: 1,
         pages: vec![],
+        slot_owner: std::sync::Arc::new(()),
         pager_epoch: 0,
         logits: vec![],
         sampler: super::Sampler::new(Default::default()),

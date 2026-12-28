@@ -65,17 +65,33 @@ impl Layer {
         if raw.len() != stride(n)? || n == 0 || raw[..n].iter().any(|&v| v as usize >= experts) {
             return None;
         }
-        self.ids = raw[..n].to_vec();
+        let ids = &raw[..n];
+        let mut mapped = Vec::new();
+        let mut fills = Vec::new();
         if self.path == "cache" {
             let count = raw[2*n] as usize;
-            if count > n || n > self.slots as usize { return None; }
-            self.mapped = raw[n..2*n].to_vec();
-            if self.mapped.iter().any(|&s| s >= self.slots) { return None; }
-            for pair in raw[2*n+1..2*n+1+2*count].chunks_exact(2) {
-                if pair[1] >= self.slots || pair[0] as usize >= experts { return None; }
-                self.fills.push([pair[0], pair[1]]);
+            if count > n || n > 32 || n > self.slots as usize || self.slots > 128
+                || self.slots as usize > experts { return None; }
+            let slots = &raw[n..2*n];
+            // Bounded by the 32-entry cache contract. No heap table indexed by a raw id.
+            for (i, &slot) in slots.iter().enumerate() {
+                if slot >= self.slots || (0..i).any(|j| (ids[j] == ids[i]) != (slots[j] == slot)) {
+                    return None;
+                }
             }
+            let mut first = 0;
+            for pair in raw[2*n+1..2*n+1+2*count].chunks_exact(2) {
+                let pos = ids.iter().position(|&id| id == pair[0])?;
+                if pos < first || slots[pos] != pair[1] { return None; }
+                first = pos + 1;
+                fills.push([pair[0], pair[1]]);
+            }
+            mapped.extend_from_slice(slots);
         }
+        // Never mix an earlier decode with a partially validated observation.
+        self.ids = ids.to_vec();
+        self.mapped = mapped;
+        self.fills = fills;
         Some(())
     }
 }
@@ -104,6 +120,7 @@ pub struct Expert(pub u32, pub u32);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket {
+    owner: u64,
     generation: u64,
     uuid: [u8; 16],
     serial: u64,
@@ -124,7 +141,17 @@ struct Lease {
     state: State,
 }
 
+/// Capability for one accepted point on this window's timeline.
+/// Constructed by the submit path only. A point alone is not a completion.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Point {
+    owner: u64,
+    value: u64,
+}
+
 pub struct Window {
+    owner: u64,
+    sealed: bool,
     uuid: [u8; 16],
     generation: u64,
     links: Vec<Domain>,
@@ -144,14 +171,23 @@ impl Window {
             return None;
         }
         let room = a.room()?.min(a.expert_limit).checked_sub(a.planned_experts)?;
-        Some(Self { uuid:a.uuid, generation, links, room, staging_room, next:0,
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let owner = NEXT.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1)).ok()?;
+        Some(Self { owner, sealed:false, uuid:a.uuid, generation, links, room, staging_room, next:0,
             leases:BTreeMap::new(), submitted:0, done:0 })
     }
 
-    pub fn remaining(&self) -> (u64, u64) { (self.room, self.staging_room) }
+    /// Device loss or uncertain completion invalidates the entire timeline.
+    /// No credit can be transferred from here to a replacement context.
+    pub fn seal(&mut self) { self.sealed = true; }
+
+    pub fn remaining(&self) -> (u64, u64) {
+        if self.sealed { (0, 0) } else { (self.room, self.staging_room) }
+    }
 
     pub fn reserve(&mut self, expert: Expert, m: &Movement, staging: u64) -> Option<Ticket> {
-        if m.generation != self.generation || m.bytes == 0 || m.ready_after > self.done
+        if self.sealed || m.generation != self.generation || m.bytes == 0 || m.ready_after > self.done
             || m.destination != Domain::Device(self.uuid) || m.source == m.destination
             || !self.links.contains(&m.source) || self.leases.contains_key(&expert) {
             return None;
@@ -159,7 +195,7 @@ impl Window {
         let room = self.room.checked_sub(m.bytes)?;
         let stage = self.staging_room.checked_sub(staging)?;
         let serial = self.next.checked_add(1)?;
-        let ticket = Ticket { generation:self.generation, uuid:self.uuid, serial, expert };
+        let ticket = Ticket { owner:self.owner, generation:self.generation, uuid:self.uuid, serial, expert };
         self.leases.insert(expert, Lease {ticket, bytes:m.bytes, staging, state:State::Reserved});
         self.next = serial;
         self.room = room;
@@ -168,16 +204,17 @@ impl Window {
     }
 
     fn lease(&mut self, ticket: Ticket) -> Option<&mut Lease> {
+        if self.sealed { return None; }
         self.leases.get_mut(&ticket.expert).filter(|l| l.ticket == ticket)
     }
 
-    pub fn submitted(&mut self, ticket: Ticket, fence: u64) -> Option<()> {
+    pub fn submitted(&mut self, ticket: Ticket, fence: u64) -> Option<Point> {
         if fence <= self.submitted.max(self.done) { return None; }
         let l = self.lease(ticket)?;
         if l.state != State::Reserved { return None; }
         l.state = State::Submitted(fence, false);
         self.submitted = fence;
-        Some(())
+        Some(Point { owner:self.owner, value:fence })
     }
 
     pub fn cancel(&mut self, ticket: Ticket) -> Option<()> {
@@ -196,8 +233,10 @@ impl Window {
 
     /// Advance only on a successful device receipt. Drop this entire window
     /// with the retired executor on device loss; never synthesize completion.
-    pub fn retire(&mut self, through: u64) -> Option<()> {
-        if through < self.done || through > self.submitted { return None; }
+    pub fn retire(&mut self, point: Point, observed: u64) -> Option<()> {
+        let through = point.value;
+        if self.sealed || point.owner != self.owner || through <= self.done
+            || observed < through || observed > self.submitted { return None; }
         self.done = through;
         let (room, staging) = (&mut self.room, &mut self.staging_room);
         self.leases.retain(|_, l| {
@@ -217,16 +256,28 @@ impl Window {
     }
 
     /// Mark a successful consumer submission on the same timeline.
-    pub fn use_until(&mut self, t: Ticket, fence: u64) -> Option<()> {
-        if fence <= self.done || fence < self.submitted { return None; }
-        let l = self.lease(t)?;
-        if !matches!(l.state, State::Resident(_)) { return None; }
-        l.state = State::Resident(fence);
+    pub fn use_until(&mut self, t: Ticket, fence: u64) -> Option<Point> {
+        self.use_batch(&[t], fence)
+    }
+
+    /// The caller holds exclusive ownership from preflight through submit.
+    /// Validate every ticket before extending even one lease.
+    pub fn can_use(&self, tickets: &[Ticket], fence: u64) -> bool {
+        !self.sealed && !tickets.is_empty() && fence > self.submitted
+            && tickets.iter().all(|t| self.ready(t.expert) == Some(*t))
+    }
+
+    pub fn use_batch(&mut self, tickets: &[Ticket], fence: u64) -> Option<Point> {
+        if !self.can_use(tickets, fence) { return None; }
+        for t in tickets {
+            self.leases.get_mut(&t.expert).expect("preflighted").state = State::Resident(fence);
+        }
         self.submitted = fence;
-        Some(())
+        Some(Point { owner:self.owner, value:fence })
     }
 
     pub fn ready(&self, x: Expert) -> Option<Ticket> {
+        if self.sealed { return None; }
         let l = self.leases.get(&x)?;
         matches!(l.state, State::Resident(_)).then_some(l.ticket)
     }
@@ -252,22 +303,56 @@ fn no_early_reuse() {
     assert!(w.reserve(x,&Movement {source:Domain::Storage,..m.clone()},0).is_none());
     assert!(w.reserve(x,&m,81).is_none());
     let t = w.reserve(x,&m,80).unwrap();
-    w.submitted(t,4).unwrap();
+    let copy = w.submitted(t,4).unwrap();
+    let mut other = Window::new(&a,3,vec![Domain::Host],80).unwrap();
+    let twin = other.reserve(x,&m,80).unwrap();
+    assert_ne!(t, twin);
+    assert!(other.cancel(t).is_none());
+    let alien = other.submitted(twin,4).unwrap();
+    assert!(w.retire(alien,4).is_none());
+    other.seal();
+    assert!(other.cancel(twin).is_none());
+    assert!(other.retire(alien,4).is_none());
+    assert!(other.ready(x).is_none());
+    assert_eq!(other.remaining(), (0,0));
     w.cancel(t).unwrap();
     assert!(w.reserve(y,&m,0).is_none());
-    w.retire(3).unwrap();
+    assert!(w.retire(copy,3).is_none());
     assert_eq!(w.remaining(),(0,0));
-    w.retire(4).unwrap();
+    w.retire(copy,4).unwrap();
+    assert!(w.retire(copy,4).is_none());
     assert_eq!(w.remaining(),(100,80));
     let now = w.reserve(x,&m,40).unwrap();
     assert!(w.cancel(t).is_none());
-    w.submitted(now,5).unwrap();
+    let refill = w.submitted(now,5).unwrap();
     assert!(w.ready(x).is_none());
-    w.retire(5).unwrap();
+    w.retire(refill,5).unwrap();
     assert_eq!(w.ready(x),Some(now));
-    w.use_until(now,7).unwrap();
+    assert!(w.use_batch(&[now,twin],8).is_none());
+    assert!(!w.can_use(&[],6));
+    let use_point = w.use_until(now,7).unwrap();
+    assert!(w.retire(use_point,8).is_none());
     assert!(w.evict(now).is_none());
-    w.retire(7).unwrap();
+    w.retire(use_point,7).unwrap();
     w.evict(now).unwrap();
     assert_eq!(w.remaining(),(100,80));
+}
+
+#[test]
+fn pe_route_bijection_and_atomic_decode() {
+    let mut layer = Layer { layer:0, path:"cache", slots:2, slices:[4;3], dependency:None,
+        ids:vec![], mapped:vec![], fills:vec![] };
+    layer.decode(&[3,3,1,1,1,3,1,0,0],2,4).unwrap();
+    for bad in [
+        [1,2,0,0,0,0,0,0,0], [1,1,0,1,0,0,0,0,0],
+        [1,2,0,1,1,1,1,0,0], [1,2,0,1,1,3,1,0,0],
+        [1,2,0,1,2,1,0,1,0], [1,2,0,1,2,2,1,1,0],
+    ] {
+        assert!(layer.decode(&bad,2,4).is_none());
+        assert_eq!(layer.ids, [3,3]);
+        assert_eq!(layer.mapped, [1,1]);
+        assert_eq!(layer.fills, [[3,1]]);
+    }
+    layer.decode(&[2,1,1,0,1,1,0,0,0],2,4).unwrap();
+    assert_eq!(layer.fills, [[1,0]]);
 }

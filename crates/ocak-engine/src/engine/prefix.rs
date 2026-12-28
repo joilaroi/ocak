@@ -53,10 +53,9 @@ pub(super) fn evaluated_history(tokens: &[u32], eval_len: usize, min: usize) -> 
 
 /// Qwen4 load/save swap handles. Restore the working set even on allocation refusal or copy failure.
 pub(super) fn copy_slot_to_host(exec: &mut dyn Executor, slot: usize, id: usize, len: usize) -> Result<bool, EngineError> {
-    exec.slot_state_load(slot)?;
+    exec.slot_state_load(slot).map_err(EngineError::partial)?;
     let result = exec.park_sequence(id, len);
-    exec.slot_state_save(slot)?;
-    result
+    settled(result, exec.slot_state_save(slot))
 }
 
 /// Longest parked slot whose exact token history is a prefix of `tokens`. Matching the whole history (not a
@@ -248,7 +247,7 @@ impl RecSnapCache {
 impl NativeEngine {
     /// Keeps the prompt's pages for later requests, unless its logits are NaN: such pages would break those too.
     pub(super) fn cache_prompt(&mut self, keys: &[u32], pages: &[u32]) {
-        if !crate::sampler::all_nan(self.exec.logits()) {
+        if !self.exec.logits().is_empty() && self.exec.logits().iter().all(|v| v.is_finite()) {
             self.pager.insert_prefix(keys, pages);
         }
     }
@@ -300,19 +299,12 @@ impl NativeEngine {
     }
 
     /// After a generation stops right after a verify, rolls the recurrent state back to the last kept row `k` (the
-    /// tokens after it were verified but are not part of the sequence). Returns false when the rollback failed; the
-    /// reply is already out, so the caller only stops offering the end state for reuse.
-    pub(super) fn rollback_verify(&mut self, k: usize) -> bool {
-        match self.exec.restore_recurrent_to(k) {
-            Ok(()) => {
-                self.verify_stop_rollbacks += 1;
-                true
-            }
-            Err(e) => {
-                eprintln!("ocak: rollback after a verified stop failed: {e}");
-                false
-            }
-        }
+    /// tokens after it were verified but are not part of the sequence).
+    /// No later request may consume state after a failed rollback.
+    pub(super) fn rollback_verify(&mut self, k: usize) -> Result<(), EngineError> {
+        self.exec.restore_recurrent_to(k).map_err(EngineError::partial)?;
+        self.verify_stop_rollbacks = self.verify_stop_rollbacks.saturating_add(1);
+        Ok(())
     }
 
     /// Ends a sequence's SWA lease: kept for adoption when `retain` holds the tokens its ring covers, else freed.

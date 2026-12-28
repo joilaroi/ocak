@@ -119,12 +119,14 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         // Slots opened earlier may have left a RoPE offset behind.
-        let _ = self.exec.set_rope_delta(0);
+        self.exec.set_rope_delta(0).map_err(|e| { self.retired = true; e.partial() })?;
         let res = self.generate_impl(req, None, on_chunk, None).map(|g| self.finished(g));
-        if !req.images.is_empty() {
-            // The RoPE position offset of an image request must not leak into the next request.
-            let _ = self.exec.set_rope_delta(0);
+        if !req.images.is_empty() && !self.needs_replacement() {
+            let cleanup = self.exec.set_rope_delta(0);
+            if cleanup.is_err() { self.retired = true; }
+            return settled(res, cleanup);
         }
         res
     }
@@ -140,8 +142,9 @@ impl NativeEngine {
             return self.generate(req, on_chunk).map(Generated::Done);
         }
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         // Slots opened earlier may have left a RoPE offset behind.
-        let _ = self.exec.set_rope_delta(0);
+        self.exec.set_rope_delta(0).map_err(|e| { self.retired = true; e.partial() })?;
         self.generate_impl(req, None, on_chunk, Some(yield_now))
     }
 
@@ -177,6 +180,7 @@ impl NativeEngine {
             && (self.solo_mtp_ok(req) || self.draft.is_some() || self.prompt_lookup || self.exec.self_drafts() > 0)
             && self.verify_cap > 0
             && !slot.done
+            && Arc::ptr_eq(&slot.slot_owner, &self.slot_owner)
             && slot.pager_epoch == self.pager_epoch
             && slot.cache_keys.is_empty()
             && req.logprobs.is_none()
@@ -195,8 +199,18 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         require_slots()?;
-        self.check_session()?;
-        let _ = self.exec.set_rope_delta(0);
+        if let Err(e) = self.check_session() {
+            slot.finish = FinishReason::Cancelled;
+            self.close_slot(slot);
+            return Err(e);
+        }
+        if !self.can_resume_solo(&slot, req) {
+            slot.finish = FinishReason::Cancelled;
+            self.close_slot(slot);
+            return Err(EngineError::Input("slot cannot resume on this instance".into()));
+        }
+        drop(slot.slot_owner);
+        self.exec.set_rope_delta(0).map_err(|e| { self.retired = true; e.partial() })?;
         if let Some(id) = slot.rec_slot.take() {
             let r = self.exec.slot_state_load(id);
             self.release_rec_slot(id);
@@ -248,7 +262,7 @@ impl NativeEngine {
             use_dflash: false,
             pending_snap: slot.park_snap.take().flatten(),
         };
-        let r = self.decode_solo(req, st, on_chunk, Some(yield_now));
+        let r = self.guarded(|e| e.decode_solo(req, st, on_chunk, Some(yield_now)));
         self.end_solo_lease();
         self.complete_solo(r, true)
     }
@@ -292,20 +306,38 @@ impl NativeEngine {
         F: FnMut(u32, &str) -> bool,
     {
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         let mut touched = false;
-        let r = self.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now, &mut touched);
+        let r = self.guarded(|e| e.generate_impl_inner(req, prompt_tokens, on_chunk, yield_now, &mut touched));
         self.end_solo_lease();
         self.complete_solo(r, touched)
     }
 
     fn complete_solo(&mut self, r: Result<Generated, EngineError>, touched: bool) -> Result<Generated, EngineError> {
         match r {
-            Err(e) if touched || e.requires_reload() => {
+            Err(e) if e.requires_reload() => {
+                self.retired = true;
+                Err(e)
+            }
+            Err(e) if !touched => Err(e),
+            // These are clean API boundaries, not arbitrary mid-command failures.
+            Err(e @ (EngineError::Nan | EngineError::KvExhausted | EngineError::SlotsBusy | EngineError::Admission(_))) => {
+                match self.discard_solo() {
+                    Ok(true) => Err(e),
+                    Ok(false) => Err(e.partial()),
+                    Err(cleanup) => Err(e.with_cleanup(cleanup)),
+                }
+            }
+            Err(e) => {
                 self.retired = true;
                 Err(e.partial())
             }
             Ok(Generated::Done(gr)) if gr.finish_reason == FinishReason::Cancelled => {
-                self.retired = true;
+                // A normal cancellation has a single terminal. Unsupported
+                // reset retires the instance, while keeping the cancellation.
+                if let Err(cleanup) = self.discard_solo() {
+                    return Err(EngineError::Cancelled.with_cleanup(cleanup));
+                }
                 Ok(Generated::Done(gr))
             }
             other => { self.check_session()?; other }
@@ -709,9 +741,6 @@ impl NativeEngine {
         let mut stat_lookup_d0 = 0usize;
         let mut stat_lookup_a0 = 0usize;
         let mut finish = FinishReason::Length;
-        // Set when the recurrent state ran past the kept tokens and could not be rolled back (an early exit right
-        // after a verify): the end state then must not be offered for in-place reuse.
-        let mut linear_dirty = false;
         let pure_greedy = req.sampler.temperature <= 0.0
             && req.sampler.repeat_penalty == 1.0
             && req.sampler.presence_penalty == 0.0
@@ -1118,7 +1147,7 @@ impl NativeEngine {
                                 eval_len = pos + 2 + acc;
                                 if self.tokenizer.is_eog(dt) {
                                     // The verify ran the EOG (row acc + 1) but it is not kept: back to row acc.
-                                    linear_dirty |= !self.rollback_verify(acc);
+                                    self.rollback_verify(acc)?;
                                     finish = FinishReason::Stop;
                                     break 'gen;
                                 }
@@ -1175,7 +1204,7 @@ impl NativeEngine {
                                 if let Some(f) = early {
                                     // Rows after this draft (acc + 1) were verified but are not kept.
                                     if acc + 1 < nd {
-                                        linear_dirty |= !self.rollback_verify(acc + 1);
+                                        self.rollback_verify(acc + 1)?;
                                     }
                                     finish = f;
                                     break 'gen;
@@ -1322,7 +1351,7 @@ impl NativeEngine {
                                     eval_len = pos + 2;
                                     if self.tokenizer.is_eog(dt) {
                                         // The verify ran the EOG but it is not kept: back to the state after next_tok.
-                                        linear_dirty |= !self.rollback_verify(0);
+                                        self.rollback_verify(0)?;
                                         finish = FinishReason::Stop;
                                         break;
                                     }
@@ -1414,7 +1443,7 @@ impl NativeEngine {
                                 mtp_accepted += 1;
                                 eval_len = pos + 2;
                                 if self.tokenizer.is_eog(dt) {
-                                    linear_dirty |= !self.rollback_verify(0);
+                                    self.rollback_verify(0)?;
                                     finish = FinishReason::Stop;
                                     break;
                                 }
@@ -1586,6 +1615,7 @@ impl NativeEngine {
                 stopf,
                 eval_len,
                 pages,
+                slot_owner: self.slot_owner.clone(),
                 pager_epoch: self.pager_epoch,
                 logits: logits_buf,
                 sampler,
@@ -1625,7 +1655,7 @@ impl NativeEngine {
 
         // Text still held by the detokenizer (incomplete UTF-8) or the stop filter (a possible
         // stop-sequence start) is released unless a stop sequence ended the generation.
-        if !stopf.stopped() {
+        if finish != FinishReason::Cancelled && !stopf.stopped() {
             let (mut tail, _) = stopf.push(&detok.flush());
             tail.push_str(&stopf.flush());
             if !tail.is_empty() {
@@ -1634,8 +1664,11 @@ impl NativeEngine {
             }
         }
 
-        // Only cache tokens whose forward pass actually populated the KV cache!
-        if has_images {
+        // Never publish the tail of an interrupted request.
+        if finish == FinishReason::Cancelled {
+            self.linear_cached.clear();
+            self.linear_snap = None;
+        } else if has_images {
             let upto = eval_len.min(tokens.len());
             if upto > prompt_len && !self.cfg.is_hybrid {
                 let mut keys = cache_keys.clone();
@@ -1645,10 +1678,7 @@ impl NativeEngine {
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
         } else if !self.rec_ok && self.linear_reuse() {
-            // A failed rollback leaves the live state past the kept tokens: offer only the prompt snapshot.
-            if !linear_dirty {
-                self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
-            }
+            self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
             // The sliding-window ring is only intact for the snapshot position while the generation
             // stayed within its slack (n_swa + 16 + chunk; 256 is below every executor's).
             // A request that resumed at (or rewrote) the previous turn-start snapshot's prefix, but took no snapshot
@@ -1666,7 +1696,7 @@ impl NativeEngine {
         // Keep the ring lease so a continuation of this sequence can adopt it (image prompts cannot). A verify may
         // have written up to `MAX_VERIFY_SPAN` rejected positions past the kept tokens.
         if let Some(l) = self.swa_solo.take() {
-            match (&mut self.swa, has_images) {
+            match (&mut self.swa, has_images || finish == FinishReason::Cancelled) {
                 (Some((_, leases)), false) => {
                     let keep = tokens[..eval_len.min(tokens.len())].to_vec();
                     let written = keep.len() + if mtp_drafted > 0 { MAX_VERIFY_SPAN } else { 0 };

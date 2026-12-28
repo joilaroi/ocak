@@ -6,7 +6,7 @@
 // MoE router with softmax gating and renormalized top-k weights (Qwen3-MoE / Qwen4 / Gemma 4):
 // weights are exp(l_i - max) / sum over the selected experts of exp(l_j - max).
 // One workgroup per token, one thread per expert (n_exp <= 256): O(n_used) subgroup-max selection
-// with exact tie-breaking (lowest index wins, NaN ranks last); iteration 0 yields global max.
+// with exact tie-breaking (lowest index wins, non-finite scores invalidate the recording); iteration 0 yields global max.
 // Uses 2-slot ping-pong shared reduction (1 barrier per selected expert instead of 2), active_sg
 // bound, and computes exp(mv - max) during selection so only n_used + 1 barriers total are needed.
 layout(local_size_x = 256) in;
@@ -14,6 +14,8 @@ layout(set = 0, binding = 0) readonly buffer Logits { float logits[]; };
 layout(set = 0, binding = 1) writeonly buffer Ids { uint ids[]; };
 layout(set = 0, binding = 2) writeonly buffer Weights { float weights[]; };
 layout(set = 0, binding = 3) buffer EScale { uint aux[]; };   // per-expert output scale (Gemma 4)
+layout(set = 0, binding = 4) buffer NumericFault { uint faults[]; };
+#include "pe_numeric.glsl"
 layout(push_constant) uniform PC {
     uint n_exp;
     uint n_used;
@@ -36,6 +38,7 @@ void main() {
     if (alive) {
         float lv = logits[lg_off + e];
         if (pc.use_escale == 2u) lv = pe_logit(lv);
+        lv = pe_checked(lv, 1u);
         v = isnan(lv) ? -3.402823466e38 : lv;
     }
     uint active_sg = min(gl_NumSubgroups, (pc.n_exp + gl_SubgroupSize - 1u) / gl_SubgroupSize);
@@ -101,6 +104,6 @@ void main() {
             ids[out_off + e] = row_error == 0u ? sel_id[e] : e;
             if (row_error != 0u) weight = 0.0;
         }
-        weights[out_off + e] = weight;
+        weights[out_off + e] = pe_checked(weight, 4u);
     }
 }

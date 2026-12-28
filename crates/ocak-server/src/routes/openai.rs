@@ -995,7 +995,7 @@ pub(crate) async fn embeddings(State(st): State<Arc<AppState>>, Json(req): Json<
     let st_c = Arc::clone(&st);
     let model_id = entry.id.clone();
     let res = tokio::task::spawn_blocking(move || {
-        let mut guard = st_c.native.blocking_lock();
+        let mut guard = st_c.watch_native(st_c.native.blocking_lock());
         let Some(active) = guard.as_mut() else {
             return Err("native engine unloaded before request ran".to_string());
         };

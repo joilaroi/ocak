@@ -13,6 +13,8 @@ pub const CANVAS_LIST: u32 = 2048;
 pub struct Recorder<'a> {
     pub(crate) ctx: &'a VkContext,
     pub(crate) exec: std::sync::MutexGuard<'a, ExecState>,
+    pub(crate) failed: Option<&'static str>,
+    pub(crate) numeric_guard: bool,
     pub(crate) defer_barriers: bool,
     pub(crate) scratch_cursor: u64,
     pub(crate) attn_split: bool,
@@ -35,9 +37,8 @@ pub struct Recorder<'a> {
     pub(crate) attn_vis_end: u32,
     /// Optional per-query-head attention sink logits `[n_heads]` (`gpt-oss`).
     pub(crate) attn_sinks: Option<vk::Buffer>,
-    /// Copy-queue point the next submission of this recording waits for, and main point it signals (0: none).
-    pub(crate) sync_wait: u64,
-    pub(crate) sync_signal: u64,
+    pub(crate) stage: crate::stage::Ring,
+    pub(crate) banks: Option<[&'a [Buffer; 3]; 2]>,
 }
 
 /// The second pass of split attention: buffers (partials, output, sinks), push constants and heads.
@@ -58,14 +59,15 @@ pub(crate) fn off_u32(v: u64) -> u32 {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_matmul(ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off: u64, y: &Buffer, y_off: u64, k: u32, m: u32, batch: u32) {
     let (k64, m64, b) = (k as u64, m as u64, batch as u64);
-    let need = w_off + ty.row_bytes(k) as u64 * m64;
+    let need = w_off as u128 + ty.row_bytes(k) as u128 * m64 as u128;
     assert!(
-        need <= w.size,
+        need <= w.size as u128,
         "a {k} x {m} {ty:?} weight needs {need} bytes, its tensor has {}: the model file's shapes and metadata disagree",
         w.size
     );
     assert!(
-        (x_off + b * k64) * 4 <= x.size && (y_off + b * m64) * 4 <= y.size,
+        x_off.checked_add(b * k64).is_some_and(|end| end <= x.size / 4)
+            && y_off.checked_add(b * m64).is_some_and(|end| end <= y.size / 4),
         "matmul {k} x {m} over {batch} rows does not fit its input / output buffer"
     );
 }
@@ -73,7 +75,7 @@ pub(crate) fn check_matmul(ty: WType, w: &Buffer, w_off: u64, x: &Buffer, x_off:
 /// The same for `n` floats of a norm or bias tensor from `off`.
 pub(crate) fn check_floats(what: &str, w: &Buffer, off: u64, n: u64) {
     assert!(
-        (off + n) * 4 <= w.size,
+        off.checked_add(n).is_some_and(|end| end <= w.size / 4),
         "{what} needs {n} values, its tensor has {}: the model file's shapes and metadata disagree",
         (w.size / 4).saturating_sub(off)
     );
@@ -88,8 +90,12 @@ impl Drop for Recorder<'_> {
         // A recording abandoned after `split()` (error / panic) leaves the first part in flight; buffers dropped next
         // must not be freed under it.
         if self.exec.split_pending {
-            self.ctx.drain_async(&mut self.exec);
+            let _ = self.ctx.drain_async(&mut self.exec);
         }
+        if self.stage.last_copy != 0 {
+            let _ = self.ctx.wait_copy(self.stage.last_copy);
+        }
+        self.ctx.update_lifetimes(|life| life.recording = false);
     }
 }
 
@@ -159,20 +165,65 @@ impl<'a> Recorder<'a> {
         self.q8_cache.push(entry);
     }
 
+    // Existing submit/fence only. No polling, second queue submission or
+    // per-row host atomic. A new recording owns a fresh logical word.
+    fn fault_ptr(&self) -> *mut u32 {
+        unsafe { self.exec.staging_ptr.add(self.exec.staging_cap as usize).cast() }
+    }
+
+    fn expose_faults(&self) {
+        if !self.numeric_guard { return; }
+        let bar = [vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ)];
+        unsafe {
+            self.ctx.device.cmd_pipeline_barrier(self.exec.cmd_buf,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(), &bar, &[], &[]);
+        }
+    }
+
+    fn check_faults_after_wait(&self) -> Result<(), VkError> {
+        if self.numeric_guard {
+            let bits = unsafe { std::ptr::read_volatile(self.fault_ptr()) };
+            if bits != 0 { return Err(self.ctx.numerical_failure(bits)); }
+        }
+        Ok(())
+    }
+
+    fn dispatch_checked(&mut self, pipe: &PipelineBundle, buffers: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
+        if !self.numeric_guard {
+            unsafe { std::ptr::write_volatile(self.fault_ptr(), 0); }
+            self.numeric_guard = true;
+        }
+        self.dispatch_inner(pipe, buffers, pc, gx, gy, gz, true);
+    }
+
     pub(crate) fn dispatch_raw(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8], gx: u32, gy: u32, gz: u32) {
-        debug_assert!(bufs.len() <= 16);
+        self.dispatch_inner(pipe, bufs, pc, gx, gy, gz, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_inner(&mut self, pipe: &PipelineBundle, bufs: &[vk::Buffer], pc: &[u8],
+                      gx: u32, gy: u32, gz: u32, checked: bool) {
+        let binding_count = bufs.len() + usize::from(checked);
+        assert!(binding_count <= 16);
         self.q8_cache.clear();
         unsafe {
             let mut infos = [vk::DescriptorBufferInfo::default(); 16];
             for (i, &b) in bufs.iter().enumerate() {
                 infos[i] = vk::DescriptorBufferInfo::default().buffer(b).offset(0).range(vk::WHOLE_SIZE);
             }
+            if checked {
+                infos[bufs.len()] = vk::DescriptorBufferInfo::default().buffer(self.exec.staging_buf)
+                    .offset(self.exec.staging_cap).range(4);
+            }
             self.ctx
                 .device
                 .cmd_bind_pipeline(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
             if let Some(ref pd) = self.ctx.push_desc {
                 let mut writes = [vk::WriteDescriptorSet::default(); 16];
-                for i in 0..bufs.len() {
+                for i in 0..binding_count {
                     writes[i] = vk::WriteDescriptorSet::default()
                         .dst_binding(i as u32)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
@@ -183,7 +234,7 @@ impl<'a> Recorder<'a> {
                     vk::PipelineBindPoint::COMPUTE,
                     pipe.layout,
                     0,
-                    &writes[..bufs.len()],
+                    &writes[..binding_count],
                 );
             } else {
                 let layouts = [pipe.ds_layout];
@@ -197,14 +248,14 @@ impl<'a> Recorder<'a> {
                     )
                     .expect("descriptor set alloc")[0];
                 let mut writes = [vk::WriteDescriptorSet::default(); 16];
-                for i in 0..bufs.len() {
+                for i in 0..binding_count {
                     writes[i] = vk::WriteDescriptorSet::default()
                         .dst_set(ds)
                         .dst_binding(i as u32)
                         .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
                         .buffer_info(std::slice::from_ref(&infos[i]));
                 }
-                self.ctx.device.update_descriptor_sets(&writes[..bufs.len()], &[]);
+                self.ctx.device.update_descriptor_sets(&writes[..binding_count], &[]);
                 self.ctx
                     .device
                     .cmd_bind_descriptor_sets(self.exec.cmd_buf, vk::PipelineBindPoint::COMPUTE, pipe.layout, 0, &[ds], &[]);
@@ -242,17 +293,36 @@ impl<'a> Recorder<'a> {
     /// Can be called again: the part submitted by the previous split is waited for first (its command buffer is reused),
     /// so a long recording can be cut into several submissions (each one is a separate GPU job for the kernel's hang
     /// timeout, 2 s by default on recent amdgpu).
-    /// Every buffer the recording uses must outlive the whole recording (until `finish*` or the recorder's drop): the
-    /// first part is already running, and `Buffer::drop` only waits for async uploads, not for a split recording.
+    /// The context defers destruction of local buffers across the entire recording.
     pub fn split(&mut self) -> Result<(), VkError> {
+        self.ensure_recording()?;
+        self.failed = Some("abandoned recording");
+        self.split_inner()?;
+        self.failed = None;
+        Ok(())
+    }
+
+    // Existing void APIs defer their first error to the next split or
+    // finish. No invalid transfer is recorded and no suffix may be submitted.
+    fn transfer_guard(&mut self, valid: bool, cause: &'static str) -> bool {
+        if self.failed.is_some() { return false; }
+        if !valid { self.failed = Some(cause); }
+        valid
+    }
+
+    fn ensure_recording(&self) -> Result<(), VkError> {
+        if let Some(cause) = self.failed { return Err(VkError::InvalidCopy(cause)); }
+        self.ctx.check_health()
+    }
+
+    fn split_inner(&mut self) -> Result<(), VkError> {
         if !self.can_split() {
             return Ok(());
         }
         unsafe {
             let dev = &self.ctx.device;
             if self.exec.split_pending {
-                dev.wait_for_fences(&[self.exec.alt_fence], true, u64::MAX)?;
-                dev.reset_fences(&[self.exec.alt_fence])?;
+                self.ctx.complete_fence(self.exec.alt_fence, true)?;
                 self.exec.split_pending = false;
             }
             dev.end_command_buffer(self.exec.cmd_buf)?;
@@ -285,9 +355,26 @@ impl<'a> Recorder<'a> {
         Ok(())
     }
 
+    /// Only for a host dependency on the current split. A mapped word alone
+    /// does not prove execution completion or the previous read of the output.
+    pub fn split_for_host(&mut self) -> Result<(), VkError> {
+        self.ensure_recording()?;
+        if !self.can_split() { return Err(VkError::InvalidCopy("host split unavailable")); }
+        self.expose_faults();
+        self.split()?;
+        self.failed = Some("abandoned recording");
+        self.ctx.complete_fence(self.exec.alt_fence, true)?;
+        self.exec.split_pending = false;
+        self.check_faults_after_wait()?;
+        self.failed = None;
+        Ok(())
+    }
+
     /// Whether the GPU is still busy with what the last `split` submitted.
     pub fn split_running(&self) -> Result<bool, VkError> {
-        Ok(self.exec.split_pending && unsafe { !self.ctx.device.get_fence_status(self.exec.alt_fence)? })
+        self.ensure_recording()?;
+        Ok(self.exec.split_pending && !unsafe { self.ctx.device.get_fence_status(self.exec.alt_fence) }
+            .map_err(|e| self.ctx.retire_locked(e))?)
     }
 
     /// Whether `split` really submits (not while profiling, nor without push descriptors).
@@ -295,16 +382,46 @@ impl<'a> Recorder<'a> {
         self.exec.qpool == vk::QueryPool::null() && self.ctx.push_desc.is_some()
     }
 
-    /// The next submission of this recording (`split` or the final one) waits for copy-queue point `wait_copy` (see
-    /// `VkContext::copy_async`) before it starts and signals main point `signal_main` when it is done (0: none).
-    pub fn set_submit_sync(&mut self, wait_copy: u64, signal_main: u64) {
-        self.sync_wait = wait_copy;
-        self.sync_signal = signal_main;
+    /// Bind both destination sets once. Neither is allowed to be a source.
+    pub fn stage_banks(&mut self, sets: [&'a [Buffer; 3]; 2]) -> Result<(), VkError> {
+        self.ensure_recording()?;
+        if self.banks.is_some() || !self.can_split() || !self.ctx.has_copy_queue() {
+            return Err(VkError::InvalidCopy("ineligible staging banks"));
+        }
+        for (i, dst) in sets.iter().flat_map(|s| s.iter()).enumerate() {
+            if !std::ptr::eq(dst.ctx.as_ref(), self.ctx)
+                || sets.iter().flat_map(|s| s.iter()).take(i).any(|b| b.buf == dst.buf) {
+                return Err(VkError::InvalidCopy("foreign or overlapping banks"));
+            }
+        }
+        self.banks = Some(sets);
+        Ok(())
     }
 
-    /// Submits `bufs` on the main queue with the pending `set_submit_sync` waits / signals.
+    pub fn stage_copy(&mut self, bank: usize, src: [(&'a Buffer, u64); 3]) -> Result<(), VkError> {
+        self.ensure_recording()?;
+        let sets = self.banks.ok_or(VkError::InvalidCopy("unbound staging"))?;
+        let q = self.ctx.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        let done = q.main_submitted.load(std::sync::atomic::Ordering::Acquire);
+        let wait = self.stage.dependency(bank, done).ok_or(VkError::InvalidCopy("bank in use"))?;
+        if sets.iter().flat_map(|s| s.iter()).any(|d| src.iter().any(|(s, _)| s.buf == d.buf)) {
+            return Err(VkError::InvalidCopy("source is a staging bank"));
+        }
+        let batch: [_; 3] = std::array::from_fn(|i| (src[i].0, &sets[bank][i], src[i].1));
+        let point = self.ctx.copy_async(&batch, wait)?;
+        self.stage.issued(bank, point);
+        Ok(())
+    }
+
+    pub fn consume_stage(&mut self, bank: usize) -> Result<[u64; 4], VkError> {
+        self.ensure_recording()?;
+        let q = self.ctx.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        let done = q.main_submitted.load(std::sync::atomic::Ordering::Acquire);
+        self.stage.consume(bank, done).ok_or(VkError::InvalidCopy("missing or overlapping consumer"))
+    }
+
     unsafe fn submit_synced(&mut self, bufs: &[vk::CommandBuffer], fence: vk::Fence) -> Result<(), VkError> {
-        let (w, sg) = (std::mem::take(&mut self.sync_wait), std::mem::take(&mut self.sync_signal));
+        let [_, _, w, sg] = self.stage.pending.take().unwrap_or_default();
         match (&self.ctx.copyq, w > 0 || sg > 0) {
             (Some(q), true) => {
                 let waits = [q.copy_sem];
@@ -322,7 +439,7 @@ impl<'a> Recorder<'a> {
                     .command_buffers(bufs)
                     .signal_semaphores(&sigs[..ns])
                     .push_next(&mut ts);
-                self.ctx.device.queue_submit(self.ctx.queue, &[si], fence)?;
+                self.ctx.device.queue_submit(self.ctx.queue, &[si], fence).map_err(|e| self.ctx.submit_error(e))?;
                 if sg > 0 {
                     q.main_submitted.fetch_max(sg, std::sync::atomic::Ordering::Release);
                 }
@@ -330,7 +447,7 @@ impl<'a> Recorder<'a> {
             _ => self
                 .ctx
                 .device
-                .queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(bufs)], fence)?,
+                .queue_submit(self.ctx.queue, &[vk::SubmitInfo::default().command_buffers(bufs)], fence).map_err(|e| self.ctx.submit_error(e))?,
         }
         Ok(())
     }
@@ -341,15 +458,18 @@ impl<'a> Recorder<'a> {
         if data.is_empty() {
             return;
         }
-        assert!(dst_off.is_multiple_of(4) && data.len().is_multiple_of(4) && dst_off + data.len() as u64 <= dst.size);
+        let valid = dst_off.is_multiple_of(4) && data.len().is_multiple_of(4)
+            && self.ctx.check_span(dst, dst_off, data.len()).is_ok();
+        if !self.transfer_guard(valid, "invalid inline update") { return; }
         self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
             self.ctx.device.cmd_pipeline_barrier(
                 self.exec.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,
@@ -384,12 +504,32 @@ impl<'a> Recorder<'a> {
     /// (one submit instead of one per `download`). Falls back to separate downloads when the
     /// reads do not fit the staging buffer.
     pub fn finish_and_read(mut self, reads: &mut [(&Buffer, u64, &mut [u8])]) -> Result<(), VkError> {
-        let total: u64 = reads.iter().map(|r| (r.2.len() as u64).next_multiple_of(16)).sum();
+        self.ensure_recording()?;
         let ctx = self.ctx;
+        let mut total = 0u64;
+        for (src, off, out) in reads.iter() {
+            ctx.check_span(src, *off, out.len())?;
+            total = read_extent(total, out.len() as u64).ok_or(VkError::InvalidCopy("readback overflow"))?;
+        }
         if total > self.exec.staging_cap {
-            self.finish_and_wait()?;
-            for r in reads.iter_mut() {
-                ctx.download(r.0, r.1, r.2)?;
+            // Reserve before submission. No partial host results and no
+            // unlocked interval between logits, route receipt and counters.
+            let size = usize::try_from(total).map_err(|_| VkError::InvalidCopy("readback too large"))?;
+            let mut temp = Vec::new();
+            temp.try_reserve_exact(size).map_err(|_| VkError::InvalidCopy("readback allocation"))?;
+            temp.resize(size, 0u8);
+            self.end_submit()?;
+            let mut cursor = 0;
+            for (src, off, out) in reads.iter() {
+                let end = cursor + out.len();
+                ctx.download_locked(&self.exec, src, *off, &mut temp[cursor..end])?;
+                cursor = end;
+            }
+            cursor = 0;
+            for (_, _, out) in reads.iter_mut() {
+                let end = cursor + out.len();
+                out.copy_from_slice(&temp[cursor..end]);
+                cursor = end;
             }
             return Ok(());
         }
@@ -411,7 +551,6 @@ impl<'a> Recorder<'a> {
             let mut so = 0u64;
             for r in reads.iter() {
                 if !r.2.is_empty() {
-                    assert!(r.1 + r.2.len() as u64 <= r.0.size, "vk read out of bounds");
                     let region = [vk::BufferCopy::default().src_offset(r.1).dst_offset(so).size(r.2.len() as u64)];
                     ctx.device
                         .cmd_copy_buffer(self.exec.cmd_buf, r.0.buf, self.exec.staging_buf, &region);
@@ -445,17 +584,22 @@ impl<'a> Recorder<'a> {
     }
 
     pub(crate) fn end_submit(&mut self) -> Result<(), VkError> {
+        self.ensure_recording()?;
+        self.expose_faults();
         unsafe {
             self.ctx.device.end_command_buffer(self.exec.cmd_buf)?;
-            if self.sync_wait > 0 || self.sync_signal > 0 {
+            if !self.stage.all_consumed() { return Err(VkError::InvalidCopy("unconsumed bank")); }
+            if self.stage.pending.is_some() {
                 self.ctx.device.reset_fences(&[self.exec.fence])?;
                 let bufs = [self.exec.cmd_buf];
                 self.submit_synced(&bufs, self.exec.fence)?;
-                self.ctx.device.wait_for_fences(&[self.exec.fence], true, u64::MAX)?;
+                self.ctx.complete_fence(self.exec.fence, false)?;
             } else {
                 self.ctx.submit_wait(&self.exec)?;
             }
-            self.ctx.drain_async(&mut self.exec);
+            self.stage.last_copy = 0;
+            self.ctx.drain_async(&mut self.exec)?;
+            self.check_faults_after_wait()?;
             let n = self.exec.q_names.len();
             if n > 0 {
                 // (time, available): the fence has signalled, so a query that is not available now never will be (waiting
@@ -486,4 +630,17 @@ impl<'a> Recorder<'a> {
         }
         Ok(())
     }
+}
+
+fn read_extent(total: u64, bytes: u64) -> Option<u64> {
+    total.checked_add(bytes.checked_add(15)? & !15)
+}
+
+#[test]
+fn pe_readback_extent_has_two_overflow_boundaries() {
+    assert_eq!(read_extent(32, 0), Some(32));
+    assert_eq!(read_extent(32, 1), Some(48));
+    assert_eq!(read_extent(32, 16), Some(48));
+    assert_eq!(read_extent(0, u64::MAX), None);
+    assert_eq!(read_extent(u64::MAX - 15, 1), None);
 }

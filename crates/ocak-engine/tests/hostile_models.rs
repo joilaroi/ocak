@@ -1147,3 +1147,177 @@ fn fuzz_broken_models() {
     let v = |k: &str, d: u64| std::env::var(k).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
     fuzz(v("OCAK_FUZZ_SEED", 1000), v("OCAK_FUZZ_ITERS", 5000), true);
 }
+
+#[test]
+fn pe_cancel_keeps_weights_discards_prefix_and_matches_fresh_cpu() {
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.prompt = "abc".repeat(12).into();
+    req.max_tokens = 8;
+    for limit in [1, 3] {
+        let mut calls = 0;
+        let r = e.generate(&req, |_, _| { calls += 1; calls < limit }).unwrap();
+        assert_eq!(calls, limit);
+        assert_eq!(r.finish_reason, FinishReason::Cancelled);
+        assert!(!e.needs_replacement());
+        for prompt in ["abc".repeat(12), "def".repeat(10)] {
+            let next = GenRequest { prompt: prompt.into(), ..req.clone() };
+            let (mut fresh, _) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+            let actual = e.generate(&next, |_, _| true).unwrap();
+            let want = fresh.generate(&next, |_, _| true).unwrap();
+            assert_eq!(actual.tokens, want.tokens);
+            assert_eq!(actual.text, want.text);
+            assert_eq!(actual.finish_reason, want.finish_reason);
+            assert_eq!(actual.timings.cache_n, 0);
+        }
+    }
+}
+
+#[test]
+fn pe_nan_cause_survives_and_engine_is_reusable_cpu() {
+    let mut m = Model::tiny();
+    let embedding = m.tensors.iter_mut().find(|t| t.name == "token_embd.weight").unwrap();
+    embedding.data.fill(f32::NAN);
+    let (mut engine, mut req) = lone_request(m, BackendKind::CpuAvx2);
+    req.prompt = "abc".repeat(12).into();
+    req.max_tokens = 8;
+    for _ in 0..2 {
+        assert!(matches!(engine.generate(&req, |_, _| panic!("published NaN")), Err(ocak_engine::EngineError::Nan)));
+        assert!(!engine.needs_replacement());
+        assert_eq!(engine.pager_stats().hits, 0);
+    }
+}
+
+#[test]
+#[cfg(not(feature = "polaris-fp32"))]
+fn pe_foreign_slots_and_pending_logits_are_exclusive_cpu() {
+    let (mut a, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let (mut b, _) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let mut group = [a.open_slot(req.clone()).unwrap(), b.open_slot(req.clone()).unwrap()];
+    assert!(a.step_slots(&mut group, |_, _, _| panic!("late preflight")).is_err());
+    let [x, y] = group;
+    a.close_slot(x);
+    b.close_slot(y);
+    let mut p = a.begin_slot_chunked(req.clone()).unwrap();
+    assert!(b.advance_prefill(&mut p, 1).is_err());
+    assert!(a.advance_prefill(&mut p, usize::MAX).unwrap());
+    assert!(a.open_slot(req.clone()).is_err());
+    let a_slot = a.finish_slot(p).unwrap();
+    a.close_slot(a_slot);
+    let mut stale = a.begin_slot_chunked(req.clone()).unwrap();
+    a.clear_kv();
+    let mut live = [a.open_slot(req).unwrap()];
+    assert!(a.advance_prefill(&mut stale, 1).is_err());
+    a.abort_pending(stale);
+    assert!(a.step_slots(&mut live, |_, _, _| false).unwrap()[0]);
+    let [last] = live;
+    assert_eq!(a.close_slot(last).finish_reason, FinishReason::Cancelled);
+}
+
+#[path = "../../../polaris/host_sink_accounted.rs"]
+mod host_sink_accounted;
+
+#[test]
+fn pe_writer_failure_is_counted_even_at_shutdown() {
+    use ocak_engine::engine::observe::RunKey;
+    struct Writer(u8, usize);
+    impl std::io::Write for Writer {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 1 && self.1 != 0 { return Err(std::io::Error::other("disk")); }
+            if self.0 == 3 { panic!("writer"); }
+            self.1 += 1;
+            Ok(if self.0 == 1 { data.len().min(2) } else { data.len() })
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            if self.0 == 2 { Err(std::io::Error::other("flush")) } else { Ok(()) }
+        }
+    }
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.max_tokens = 4;
+    for mode in 0..=3 {
+        let mut sink = host_sink_accounted::attach_accounted(4, Writer(mode, 0)).unwrap();
+        let mut key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+            session:1, epoch:10, request:1 };
+        let r = e.generate_observed(&req, key.clone(), sink.observer(), |_, _| false).unwrap();
+        assert_eq!(r.finish_reason, FinishReason::Cancelled);
+        key.request += 1;
+        assert!(e.generate_observed(&req, key.clone(), sink.observer(), |_, _| panic!("stale")).is_err());
+        key.epoch += 1;
+        e.generate_observed(&req, key, sink.observer(), |_, _| true).unwrap();
+        let report = sink.finish();
+        assert_eq!((report.attempted, report.rejected_keys), (2, 1));
+        assert_eq!(report.unconfirmed, if mode == 0 { 0 } else { 2 });
+        assert_eq!(report.failure.is_some(), mode != 0);
+    }
+}
+
+#[test]
+fn pe_capture_rejection_has_a_terminal_without_execution() {
+    use ocak_engine::engine::observe::{HostObserver, RunKey};
+    let (mut e, req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    let key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+        session:2, epoch:4, request:3 };
+    let (tx, rx) = std::sync::mpsc::sync_channel(2);
+    let mut observer = HostObserver::new(tx);
+    let capture = ocak_engine::residency::Capture { key, generation:1, max_device_bytes:1,
+        tx:std::sync::mpsc::sync_channel(1).0 };
+    let (result, closure) = e.generate_with_routes(&req, capture, &mut observer, |_, _| panic!("executed"));
+    assert!(matches!(result, Err(ocak_engine::EngineError::Unsupported(_))));
+    assert!(closure.is_none());
+    let t = rx.try_recv().unwrap();
+    assert_eq!((t.callbacks, t.key.request), (0, 3));
+    assert!(rx.try_recv().is_err());
+    assert!(!e.needs_replacement());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn pe_caught_callback_panic_never_resumes_cpu() {
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.max_tokens = 4;
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = e.generate(&req, |_, _| panic!("consumer panic"));
+    })).is_err());
+    assert!(e.needs_replacement());
+    e.clear_kv();
+    let err = e.generate(&req, |_, _| panic!("reuse")).err().unwrap();
+    assert!(err.requires_reload());
+}
+
+#[test]
+#[cfg(panic = "unwind")]
+fn pe_no_clean_shutdown_after_missing_terminal() {
+    use ocak_engine::engine::observe::RunKey;
+    let (mut e, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+    req.max_tokens = 4;
+    let mut sink = host_sink_accounted::attach_accounted(2, std::io::sink()).unwrap();
+    let mut key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+        session:0, epoch:3, request:0 };
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let _ = e.generate_observed(&req, key.clone(), sink.observer(), |_,_| panic!("abort"));
+    })).is_err());
+    assert!(sink.observer().replacement_required());
+    assert_eq!(sink.observer().expected_epoch(), Some(4));
+    key.epoch = 4;
+    assert!(e.generate_observed(&req, key, sink.observer(), |_,_| true).is_err());
+    let r = sink.finish_within(std::time::Duration::from_secs(5));
+    assert_eq!((r.producer.attempted, r.producer.rejected_keys, r.producer.unconfirmed), (1,1,1));
+    assert!(!r.writer.complete);
+    assert_eq!(r.writer.received,0);
+}
+
+#[test]
+fn pe_no_clean_shutdown_during_writer_drop() {
+    use std::sync::mpsc::channel;
+    struct Stuck(std::sync::mpsc::Receiver<()>);
+    impl std::io::Write for Stuck {
+        fn write(&mut self, data:&[u8]) -> std::io::Result<usize> { Ok(data.len()) }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    impl Drop for Stuck { fn drop(&mut self) { let _ = self.0.recv(); } }
+    let (release, wait) = channel();
+    let sink = host_sink_accounted::attach_accounted(1, Stuck(wait)).unwrap();
+    let r = sink.finish_within(std::time::Duration::from_millis(10));
+    let _ = release.send(());
+    assert_eq!(r.status, "timeout");
+    assert!(!r.writer.complete && !r.writer.finished);
+}

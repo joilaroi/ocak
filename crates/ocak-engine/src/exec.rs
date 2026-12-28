@@ -6,6 +6,14 @@ pub enum EngineError {
     Admission(String),
     #[error("executor retired after partial execution: {0}")]
     Rebuild(String),
+    #[error("incomplete execution, discard executor ({0})")]
+    Interrupted(#[source] Box<EngineError>),
+    #[error("{cause} (cleanup also failed with {cleanup})")]
+    Cleanup {
+        #[source]
+        cause: Box<EngineError>,
+        cleanup: Box<EngineError>,
+    },
     #[error("unsupported model: {0}")]
     Unsupported(String),
     #[error("gguf: {0}")]
@@ -25,6 +33,8 @@ pub enum EngineError {
     /// No logit is a number: the model's state is broken, and every further token would be token 0.
     #[error("the model's output is not a number (NaN)")]
     Nan,
+    #[error("request cancelled")]
+    Cancelled,
 }
 
 /// What the sampler and the Vulkan argmax give instead of a token when no logit is a number.
@@ -34,19 +44,37 @@ impl EngineError {
     /// Discard engine-owned KV, snapshots and recurrent state as one unit.
     /// A recoverable failure is not a GPU loss. Never retry a published token.
     pub fn requires_reload(&self) -> bool {
-        matches!(self, Self::Rebuild(_)) || self.is_device_lost()
+        matches!(self, Self::Rebuild(_) | Self::Interrupted(_) | Self::Cleanup { .. })
+            || matches!(self, Self::Backend(s) if s.starts_with("vulkan context retired:") || s.contains("ERROR_INITIALIZATION_FAILED"))
+            || self.is_device_lost()
     }
 
     pub(crate) fn partial(self) -> Self {
-        if self.requires_reload() { self } else { Self::Rebuild(self.to_string()) }
+        if self.requires_reload() { self } else { Self::Interrupted(Box::new(self)) }
+    }
+
+    /// The triggering cause is independent of the action and any later drain error.
+    pub fn original(&self) -> &Self {
+        match self {
+            Self::Interrupted(e) | Self::Cleanup { cause: e, .. } => e.original(),
+            _ => self,
+        }
+    }
+
+    pub(crate) fn with_cleanup(self, cleanup: Self) -> Self {
+        Self::Cleanup { cause: Box::new(self), cleanup: Box::new(cleanup) }
     }
 
     /// True when the GPU device (or the driver context) is gone: after a driver reset every further
     /// call on the same device fails, so the engine must be dropped and reloaded.
     pub fn is_device_lost(&self) -> bool {
-        const MARKERS: [&str; 8] = [
+        match self {
+            Self::Interrupted(e) => return e.is_device_lost(),
+            Self::Cleanup { cause, cleanup } => return cause.is_device_lost() || cleanup.is_device_lost(),
+            _ => {}
+        }
+        const MARKERS: [&str; 7] = [
             "ERROR_DEVICE_LOST",
-            "ERROR_INITIALIZATION_FAILED",
             "unspecified launch failure",
             "illegal memory access",
             "hipErrorLaunchFailure",
@@ -102,6 +130,10 @@ pub trait Executor: Send {
     fn end_capture(&mut self) -> Option<crate::residency::Closure> { None }
     fn admission(&self) -> Option<&crate::placement_cost::Admission> { None }
     fn check_ready(&self) -> Result<(), EngineError> { Ok(()) }
+    /// Opt in only at a completed forward boundary. The owner invalidates all
+    /// KV references, leases and snapshots before allowing another admission.
+    /// This is never invoked as a way to revive a failed command stream.
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> { Ok(false) }
     fn name(&self) -> String;
     /// Running totals of the routed-expert VRAM caches (None without one); reads a few words of GPU state per layer.
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
@@ -526,4 +558,16 @@ fn pe_recovery_classes() {
     assert!(partial.requires_reload() && !partial.is_device_lost());
     let lost = EngineError::Backend("ERROR_DEVICE_LOST".into()).partial();
     assert!(lost.requires_reload() && lost.is_device_lost());
+}
+
+#[test]
+fn pe_cause_survives_retirement_and_drain() {
+    let bad = EngineError::Nan.partial();
+    assert!(matches!(bad.original(), EngineError::Nan));
+    assert!(bad.requires_reload() && !bad.is_device_lost());
+    let both = bad.with_cleanup(EngineError::Backend("ERROR_DEVICE_LOST".into()));
+    assert!(matches!(both.original(), EngineError::Nan));
+    assert!(both.is_device_lost());
+    let init = EngineError::Backend("ERROR_INITIALIZATION_FAILED".into());
+    assert!(init.requires_reload() && !init.is_device_lost());
 }

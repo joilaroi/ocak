@@ -269,8 +269,6 @@ struct CpuFfnIo {
     xn: ocak_vk::SharedBuffer,
     o: ocak_vk::SharedBuffer,
     seq: u32,
-    /// The layer whose neurons the CPU still has to compute, and its input's sequence number.
-    due: Option<(usize, u32)>,
     gate: Vec<f32>,
     up: Vec<f32>,
     act: Vec<f32>,
@@ -540,6 +538,19 @@ struct SlotScratch {
 }
 
 impl Executor for VkExec {
+    fn check_ready(&self) -> Result<(), EngineError> {
+        self.ctx.check_health().map_err(|e| EngineError::Backend(e.to_string()))
+    }
+
+    fn discard_sequence(&mut self) -> Result<bool, EngineError> {
+        if self.cfg.canvas.is_some() { return Ok(false); }
+        self.pending_image = None;
+        self.media_audio = false;
+        self.rope_delta = 0;
+        self.reset_recurrent()?;
+        Ok(true)
+    }
+
     fn expert_cache_totals(&self) -> Option<crate::expert_cache::CacheTotals> {
         let m = self.cfg.moe.as_ref()?;
         let mut t = crate::expert_cache::CacheTotals::default();

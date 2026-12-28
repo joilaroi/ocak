@@ -233,3 +233,11 @@ pub(crate) fn qwen4_vk_batch() -> usize {
     let vram: Option<u64> = None;
     qwen4_vk_batch_for(vram.unwrap_or(0))
 }
+
+/// Process-wide fail-stop gate. No driver query and no implicit reload.
+pub fn vulkan_admission_blocked() -> bool {
+    #[cfg(feature = "vulkan")]
+    { ocak_vk::vulkan_admission_blocked() }
+    #[cfg(not(feature = "vulkan"))]
+    { false }
+}

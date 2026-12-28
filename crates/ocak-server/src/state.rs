@@ -11,14 +11,77 @@ use ocak_sysfs::{
 use ocak_tok::template::resolve_template;
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
+/// Waiting for admission is cancellable. Once work is admitted, the task
+/// rather than the HTTP future owns the guard until publication or rollback.
+/// No detached waiter may later start a load for a cancelled request.
+async fn transition<T, F>(lock: &Arc<Mutex<()>>, operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, String>> + Send + 'static,
+{
+    let permit = Arc::clone(lock).lock_owned().await;
+    tokio::spawn(async move {
+        let _permit = permit;
+        operation.await
+    }).await.map_err(|e| format!("residency worker failed: {e}"))?
+}
+
+fn admit_load() -> Result<(), String> {
+    if ocak_engine::vulkan_admission_blocked() {
+        return Err("unsettled Vulkan work: new model loads suspended".into());
+    }
+    Ok(())
+}
+
+fn release_charge(g: &mut VramGovernor, id: &str, state: ModelResidencyState) {
+    if ocak_engine::vulkan_admission_blocked() {
+        // Keep the previous estimate. This is a conservative reservation,
+        // never a claim that the model still owns precisely these bytes.
+        g.quarantine(id);
+    } else {
+        g.set_state(id, 0, state, Instant::now());
+    }
+}
+
+fn estimate(model: u64, companion: u64) -> Result<u64, String> {
+    model.checked_add(companion).and_then(|v| v.checked_add(512 << 20))
+        .ok_or_else(|| "model admission size overflow".into())
+}
+
 pub(crate) struct ActiveNative {
     pub(crate) id: String,
     pub(crate) engine: NativeEngine,
+}
+
+pub(crate) struct NativeLease<'a> {
+    state: &'a AppState,
+    guard: tokio::sync::MutexGuard<'a, Option<ActiveNative>>,
+}
+
+impl std::ops::Deref for NativeLease<'_> {
+    type Target = Option<ActiveNative>;
+    fn deref(&self) -> &Self::Target { &self.guard }
+}
+
+impl std::ops::DerefMut for NativeLease<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.guard }
+}
+
+impl Drop for NativeLease<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            if let Some(id) = self.guard.as_ref().map(|a| a.id.clone()) {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.state.retire_native(&mut self.guard, &id);
+                }));
+            }
+        }
+    }
 }
 
 pub struct AppState {
@@ -33,7 +96,8 @@ pub struct AppState {
     pub mergen: MergenBridge,
     pub llama_bridge: ManagedLlamaBridge,
     pub(crate) governor: Mutex<VramGovernor>,
-    pub(crate) load_lock: Mutex<()>,
+    closing: AtomicBool,
+    pub(crate) load_lock: Arc<Mutex<()>>,
     pub(crate) native: Mutex<Option<ActiveNative>>,
     pub(crate) asr: Mutex<Option<(String, ocak_engine::audio::asr::AsrEngine)>>,
     /// Loaded Qwen3-VL vision encoder, keyed by the decoder model it belongs to.
@@ -267,10 +331,11 @@ impl AppState {
     }
 
     async fn ensure_vision(
-        &self,
+        self: &Arc<Self>,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
     ) -> Result<Arc<ocak_engine::vision::VisionEncoder>, String> {
+        self.accepting()?;
         {
             let slot = self.vision.lock().await;
             if let Some((id, enc)) = slot.as_ref() {
@@ -280,7 +345,17 @@ impl AppState {
             }
         }
         // Loading the encoder allocates device memory: serialize with model loads and sleeps.
-        let _load_guard = self.load_lock.lock().await;
+        let state = Arc::clone(self);
+        let entry = entry.clone();
+        let mmproj = mmproj.to_path_buf();
+        transition(&self.load_lock, async move {
+            state.accepting()?;
+            admit_load()?;
+            state.ensure_vision_locked(&entry, &mmproj).await
+        }).await
+    }
+
+    async fn ensure_vision_locked(&self, entry: &CatalogEntry, mmproj: &std::path::Path) -> Result<Arc<ocak_engine::vision::VisionEncoder>, String> {
         let mut slot = self.vision.lock().await;
         if let Some((id, enc)) = slot.as_ref() {
             if *id == entry.id {
@@ -305,10 +380,11 @@ impl AppState {
 
     /// The audio encoder in `mmproj` (Gemma 4 E2B / E4B / 12B), None when the projector has none.
     async fn ensure_audio(
-        &self,
+        self: &Arc<Self>,
         entry: &CatalogEntry,
         mmproj: &std::path::Path,
     ) -> Result<Option<Arc<ocak_engine::audio::gemma::AudioEncoder>>, String> {
+        self.accepting()?;
         {
             let slot = self.audio.lock().await;
             if let Some((id, enc)) = slot.as_ref() {
@@ -318,7 +394,17 @@ impl AppState {
             }
         }
         // Loading the GPU encoder allocates device memory: serialize with model loads and sleeps.
-        let _load_guard = self.load_lock.lock().await;
+        let state = Arc::clone(self);
+        let entry = entry.clone();
+        let mmproj = mmproj.to_path_buf();
+        transition(&self.load_lock, async move {
+            state.accepting()?;
+            admit_load()?;
+            state.ensure_audio_locked(&entry, &mmproj).await
+        }).await
+    }
+
+    async fn ensure_audio_locked(&self, entry: &CatalogEntry, mmproj: &std::path::Path) -> Result<Option<Arc<ocak_engine::audio::gemma::AudioEncoder>>, String> {
         let mut slot = self.audio.lock().await;
         if let Some((id, enc)) = slot.as_ref() {
             if *id == entry.id {
@@ -345,7 +431,7 @@ impl AppState {
     /// Decodes the images and audio clips of a chat request and runs the vision / audio encoder on each. The error carries the HTTP
     /// status: 400 for something the client sent, 500 for a failing model.
     pub(crate) async fn prepare_images(
-        &self,
+        self: &Arc<Self>,
         entry: &CatalogEntry,
         messages: &[serde_json::Value],
         tool_results_first: bool,
@@ -439,9 +525,18 @@ impl AppState {
         Ok(found.into_iter().flatten().collect())
     }
 
+    fn accepting(&self) -> Result<(), String> {
+        if self.closing.load(Ordering::Acquire) { return Err("server shutting down".into()); }
+        Ok(())
+    }
+
     /// Stops all llama-server bridge processes (called on shutdown: `AppState` itself is kept
     /// alive by background tasks, so the handles' `Drop` would never run).
     pub async fn shutdown(&self) {
+        // An admitted HTTP load can outlive its client. Join the residency
+        // critical section before draining, and refuse any queued successor.
+        self.closing.store(true, Ordering::Release);
+        let _permit = self.load_lock.lock().await;
         let handles: Vec<_> = self.bridges.lock().await.drain().map(|(_, h)| h).collect();
         let _ = tokio::task::spawn_blocking(move || {
             for mut h in handles {
@@ -496,7 +591,8 @@ impl AppState {
             mergen: MergenBridge::default(),
             llama_bridge: ManagedLlamaBridge::default(),
             governor: Mutex::new(gov),
-            load_lock: Mutex::new(()),
+            closing: AtomicBool::new(false),
+            load_lock: Arc::new(Mutex::new(())),
             native: Mutex::new(None),
             asr: Mutex::new(None),
             vision: Mutex::new(None),
@@ -528,6 +624,7 @@ impl AppState {
             let mut iv = tokio::time::interval(Duration::from_secs(1));
             loop {
                 iv.tick().await;
+                if st.closing.load(Ordering::Acquire) { return; }
                 let idle = {
                     let g = st.governor.lock().await;
                     // On an APU the model is back in a second or two; a chosen timeout is left alone.
@@ -550,8 +647,8 @@ impl AppState {
                         st.governor.lock().await.touch(&id, Instant::now());
                         continue;
                     }
-                    tracing::info!(model = %id, "idle timeout reached -> WarmSleep (releasing GPU)");
-                    st.sleep_model(&id).await;
+                    let _permit = st.load_lock.lock().await;
+                    st.sleep_checked(&id, true).await;
                 }
             }
         });
@@ -573,7 +670,8 @@ impl AppState {
     }
 
     pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
-        let clean = id.trim_end_matches(".gguf");
+        let clean = id.trim().trim_end_matches(".gguf");
+        if clean.trim().is_empty() { return None; }
         let catalog = self.catalog();
         catalog
             .iter()
@@ -594,16 +692,57 @@ impl AppState {
 
     /// Puts `id` to warm sleep. Serialized with model loads; callers already holding `load_lock`
     /// (the `ensure_*` paths) use `sleep_model_locked` instead.
-    pub async fn sleep_model(&self, id: &str) {
-        let _load_guard = self.load_lock.lock().await;
-        self.sleep_model_locked(id).await;
+    pub async fn sleep_model(self: &Arc<Self>, id: &str) {
+        let state = Arc::clone(self);
+        let id = id.to_owned();
+        if let Err(e) = transition(&self.load_lock, async move {
+            state.sleep_model_locked(&id).await;
+            Ok(())
+        }).await {
+            tracing::error!(error = %e, "sleep interrupted");
+        }
     }
 
-    pub(crate) async fn sleep_model_locked(&self, id: &str) {
+    // Transfer the same permit to a blocking file operation only after
+    // teardown completes. A cancelled waiter can never start that operation.
+    pub(crate) async fn sleep_exclusive(self: &Arc<Self>, id: String)
+        -> Result<tokio::sync::OwnedMutexGuard<()>, String>
+    {
+        let permit = Arc::clone(&self.load_lock).lock_owned().await;
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            state.sleep_model_locked(&id).await;
+            admit_load()?;
+            Ok(permit)
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    async fn sleep_model_locked(&self, id: &str) {
+        self.sleep_checked(id, false).await;
+    }
+
+    async fn sleep_checked(&self, id: &str, idle: bool) {
         let mut unloaded = false;
         {
-            let mut nat = self.native.lock().await;
-            if nat.as_ref().map(|a| a.id.as_str()) == Some(id) {
+            let mut nat = if idle {
+                let Ok(guard) = self.native.try_lock() else { return };
+                guard
+            } else { self.native.lock().await };
+            // Revalidate after load serialization. A stale watchdog tick must
+            // not evict a reloaded model or erase a newly admitted touch.
+            let check = if idle {
+                let g = self.governor.lock().await;
+                let limit = if g.cfg.sleep_idle_seconds == DEFAULT_SLEEP_SECS
+                    && ocak_sysfs::on_battery() && ocak_engine::amd_apu_selected() {
+                    BATTERY_SLEEP_SECS
+                } else { g.cfg.sleep_idle_seconds };
+                if !g.idle_candidates_with_limit(Instant::now(), limit).iter().any(|x| x == id) { return; }
+                Some(g)
+            } else { None };
+            let matches = nat.as_ref().is_some_and(|a| a.id == id);
+            if matches { self.withdraw_native(); }
+            drop(check);
+            if matches {
                 // Persisting the prefix cache (GPU reads, compression, disk) and tearing the device
                 // down take seconds: do it on a blocking thread so the async runtime keeps serving
                 // other requests. The lock stays held so no model loads while this one is still
@@ -616,9 +755,6 @@ impl AppState {
                     .await;
                     unloaded = true;
                 }
-                *self.active_meta.write().unwrap() = None;
-                self.active_max_ctx.store(0, Ordering::Relaxed);
-                *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         {
@@ -659,7 +795,7 @@ impl AppState {
             let _ = tokio::task::spawn_blocking(move || h.stop()).await;
         }
         let mut g = self.governor.lock().await;
-        g.set_state(id, 0, ModelResidencyState::WarmSleep, Instant::now());
+        release_charge(&mut g, id, ModelResidencyState::WarmSleep);
     }
 
     /// On an APU (unified memory), the usable budget fluctuates with other desktop apps' RAM usage.
@@ -676,7 +812,8 @@ impl AppState {
         }
     }
 
-    pub async fn ensure_asr(&self, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
+    pub async fn ensure_asr(self: &Arc<Self>, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
+        self.accepting()?;
         {
             let asr = self.asr.lock().await;
             if asr.as_ref().map(|(aid, _)| aid.as_str()) == Some(entry.id.as_str()) {
@@ -684,7 +821,17 @@ impl AppState {
                 return Ok(());
             }
         }
-        let _load_guard = self.load_lock.lock().await;
+        let state = Arc::clone(self);
+        let entry = entry.clone();
+        let mmproj = mmproj.map(|p| p.to_path_buf());
+        transition(&self.load_lock, async move {
+            state.accepting()?;
+            admit_load()?;
+            state.ensure_asr_locked(&entry, mmproj.as_deref()).await
+        }).await
+    }
+
+    async fn ensure_asr_locked(&self, entry: &CatalogEntry, mmproj: Option<&std::path::Path>) -> Result<(), String> {
         {
             let asr = self.asr.lock().await;
             if asr.as_ref().map(|(aid, _)| aid.as_str()) == Some(entry.id.as_str()) {
@@ -693,7 +840,7 @@ impl AppState {
             }
         }
         let mm_size = mmproj.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
-        let est = entry.size_bytes + mm_size + 512 * 1024 * 1024;
+        let est = estimate(entry.size_bytes, mm_size)?;
         let evict = {
             let mut g = self.governor.lock().await;
             self.refresh_uma_budget(&mut g);
@@ -715,6 +862,7 @@ impl AppState {
                 .await
                 .set_state(&old_id, 0, ModelResidencyState::WarmSleep, Instant::now());
         }
+        admit_load()?;
         self.governor
             .lock()
             .await
@@ -731,10 +879,8 @@ impl AppState {
             Ok(e) => e,
             Err(e) => {
                 // Do not keep the estimate reserved for a model that never loaded.
-                self.governor
-                    .lock()
-                    .await
-                    .set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+                let mut g = self.governor.lock().await;
+                release_charge(&mut g, &entry.id, ModelResidencyState::ColdCatalog);
                 return Err(e);
             }
         };
@@ -782,14 +928,25 @@ impl AppState {
         self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
     }
 
+    /// Blocking workers retire before releasing the exact instance they borrowed.
+    pub(crate) fn watch_native<'a>(&'a self, guard: tokio::sync::MutexGuard<'a, Option<ActiveNative>>) -> NativeLease<'a> {
+        NativeLease { state: self, guard }
+    }
+
+    fn withdraw_native(&self) {
+        *self.active_meta.write().unwrap_or_else(|e| e.into_inner()) = None;
+        self.active_max_ctx.store(0, Ordering::Release);
+        *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.batcher.cancel_idle_timer();
+    }
+
     pub(crate) fn retire_native(&self, guard: &mut Option<ActiveNative>, id: &str) {
+        if guard.as_ref().is_none_or(|a| a.id != id) { return; }
+        self.withdraw_native();
+        let old = guard.take();
         tracing::error!(model = %id, "native state retired; reload required on next request");
-        *guard = None;
-        *self.active_meta.write().unwrap() = None;
-        self.active_max_ctx.store(0, Ordering::Relaxed);
-        self.governor
-            .blocking_lock()
-            .set_state(id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+        drop(old);
+        release_charge(&mut self.governor.blocking_lock(), id, ModelResidencyState::ColdCatalog);
     }
 
     /// Renders `msgs` with the loaded model's chat template.
@@ -816,36 +973,43 @@ impl AppState {
         ocak_tok::template::render_resolved_effort(fam, jinja.as_deref(), msgs, true, enable_thinking, effort)
     }
 
-    pub async fn ensure_native(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
+    pub async fn ensure_native(self: &Arc<Self>, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
+        self.accepting()?;
         if is_speech_arch(&entry.arch) {
             return Err(format!(
                 "`{}` turns speech into text and cannot chat; send audio to /v1/audio/transcriptions",
                 entry.id
             ));
         }
-        // Fast lock-free check so concurrent requests can join the continuous batcher immediately!
-        let fast = self.active_meta.read().unwrap().clone();
-        if let Some((id, fam, multi, _)) = fast {
-            if id == entry.id {
-                if let Ok(mut g) = self.governor.try_lock() {
-                    g.touch(&entry.id, Instant::now());
+        // A hit and its touch are ordered against watchdog withdrawal.
+        // Never hold the governor across a wait for native or load_lock.
+        {
+            let mut g = self.governor.lock().await;
+            if let Some((id, fam, multi, _)) = self.active_meta.read().unwrap().clone() {
+                if id == entry.id {
+                    g.touch(&id, Instant::now());
+                    return Ok((fam, multi));
                 }
-                return Ok((fam, multi));
             }
         }
         // Serialize model loads so two cold requests never double-load and OOM VRAM
-        let _load_guard = self.load_lock.lock().await;
-        let cached = self.active_meta.read().unwrap().clone();
-        if let Some((id, fam, multi, _)) = cached {
-            if id == entry.id {
-                self.governor.lock().await.touch(&entry.id, Instant::now());
-                return Ok((fam, multi));
-            }
-        }
+        let state = Arc::clone(self);
+        let entry = entry.clone();
+        transition(&self.load_lock, async move {
+            state.accepting()?;
+            admit_load()?;
+            state.ensure_native_locked(&entry).await
+        }).await
+    }
+
+    async fn ensure_native_locked(&self, entry: &CatalogEntry) -> Result<(ocak_tok::TemplateFamily, bool), String> {
         {
             let nat = self.native.lock().await;
             if let Some(a) = nat.as_ref() {
                 if a.id == entry.id {
+                    if a.engine.needs_replacement() {
+                        return Err("retired native instance cannot be republished".into());
+                    }
                     let (fam, jinja) = resolve_for(&a.engine.tokenizer);
                     let multi = a.engine.supports_multi_slot();
                     let opens = ocak_tok::template::opens_think_on_request(a.engine.tokenizer.chat_template());
@@ -880,7 +1044,7 @@ impl AppState {
             ocak_engine::DraftChoice::Model { path, .. } => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
             _ => 0,
         };
-        let est = entry.size_bytes + draft_bytes + 512 * 1024 * 1024;
+        let est = estimate(entry.size_bytes, draft_bytes)?;
         let evict = {
             let mut g = self.governor.lock().await;
             self.refresh_uma_budget(&mut g);
@@ -900,6 +1064,7 @@ impl AppState {
             self.sleep_model_locked(&old).await;
         }
         *self.active_meta.write().unwrap() = None;
+        admit_load()?;
         self.governor
             .lock()
             .await
@@ -931,10 +1096,8 @@ impl AppState {
             Ok(e) => e,
             Err(e) => {
                 // Do not keep the estimate reserved for a model that never loaded.
-                self.governor
-                    .lock()
-                    .await
-                    .set_state(&entry.id, 0, ModelResidencyState::ColdCatalog, Instant::now());
+                let mut g = self.governor.lock().await;
+                release_charge(&mut g, &entry.id, ModelResidencyState::ColdCatalog);
                 return Err(e);
             }
         };
@@ -954,26 +1117,22 @@ impl AppState {
             },
         );
         let multi = eng.supports_multi_slot();
-        self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Relaxed);
-        self.cache_engine_status(&entry.id, &eng);
         {
+            // No await after installing the engine until publication is complete.
             let mut native = self.native.lock().await;
-            // A reload of the same model must not inherit the previous engine's idle deadline.
+            let mut governor = self.governor.lock().await;
             self.batcher.cancel_idle_timer();
-            *native = Some(ActiveNative {
-                id: entry.id.clone(),
-                engine: eng,
-            });
+            self.cache_engine_status(&entry.id, &eng);
+            self.active_max_ctx.store(eng.max_ctx() as u64, Ordering::Release);
+            *native = Some(ActiveNative { id: entry.id.clone(), engine: eng });
+            governor.set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
+            *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
         }
-        *self.active_meta.write().unwrap() = Some((entry.id.clone(), fam, multi, opens));
-        self.governor
-            .lock()
-            .await
-            .set_state(&entry.id, vram, ModelResidencyState::ActiveGpu, Instant::now());
         Ok((fam, multi))
     }
 
-    pub async fn ensure_bridge(&self, entry: &CatalogEntry) -> Result<String, String> {
+    pub async fn ensure_bridge(self: &Arc<Self>, entry: &CatalogEntry) -> Result<String, String> {
+        self.accepting()?;
         {
             let br = self.bridges.lock().await;
             if let Some(h) = br.get(&entry.id) {
@@ -981,7 +1140,16 @@ impl AppState {
                 return Ok(h.base_addr());
             }
         }
-        let _load_guard = self.load_lock.lock().await;
+        let state = Arc::clone(self);
+        let entry = entry.clone();
+        transition(&self.load_lock, async move {
+            state.accepting()?;
+            admit_load()?;
+            state.ensure_bridge_locked(&entry).await
+        }).await
+    }
+
+    async fn ensure_bridge_locked(&self, entry: &CatalogEntry) -> Result<String, String> {
         {
             let br = self.bridges.lock().await;
             if let Some(h) = br.get(&entry.id) {
@@ -989,7 +1157,7 @@ impl AppState {
                 return Ok(h.base_addr());
             }
         }
-        let est = entry.size_bytes + 512 * 1024 * 1024;
+        let est = estimate(entry.size_bytes, 0)?;
         let evict = {
             let mut g = self.governor.lock().await;
             self.refresh_uma_budget(&mut g);
@@ -1008,7 +1176,10 @@ impl AppState {
                 .find(|c| c.is_mmproj && c.arch == "clip" && c.path.parent() == Some(dir))
                 .map(|c| c.path.as_path())
         });
-        let port = self.next_bridge_port.fetch_add(1, Ordering::Relaxed) as u16;
+        let port = self.next_bridge_port.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n <= u16::MAX as u64).then(|| n + 1)
+        }).map_err(|_| "bridge port range exhausted".to_string())? as u16;
+        admit_load()?;
         let handle = self
             .llama_bridge
             .spawn_model(&entry.id, &entry.path, mmproj, &self.presets, port)
@@ -1214,7 +1385,12 @@ impl AppState {
     /// Updates the preferred GPU (`None` / `"auto"` = automatic). If a model is currently resident,
     /// unloads it so the next load initializes on the newly selected GPU. Returns `Ok(true)` if an
     /// active model was unloaded.
-    pub(crate) async fn set_gpu(&self, selector: Option<String>) -> Result<bool, String> {
+    pub(crate) async fn set_gpu(self: &Arc<Self>, selector: Option<String>) -> Result<bool, String> {
+        let state = Arc::clone(self);
+        transition(&self.load_lock, async move { state.set_gpu_locked(selector).await }).await
+    }
+
+    async fn set_gpu_locked(&self, selector: Option<String>) -> Result<bool, String> {
         let clean = selector
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"));
@@ -1225,7 +1401,6 @@ impl AppState {
         if prev == clean {
             return Ok(false);
         }
-        let _load_guard = self.load_lock.lock().await;
         let mut unloaded = false;
         let active_id = self.active_meta.read().unwrap().as_ref().map(|m| m.0.clone());
         if let Some(id) = active_id {
@@ -1314,4 +1489,41 @@ pub struct StatusSnapshot {
     pub models: Vec<ModelStatus>,
     /// Effective settings of the currently resident native model (after VRAM/RAM clamping).
     pub active: Option<ActiveEngineStatus>,
+}
+
+#[cfg(test)]
+mod transition_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    #[test]
+    fn estimated_load_never_wraps() {
+        assert!(estimate(u64::MAX, 1).is_err());
+        assert!(estimate(u64::MAX - 1, 0).is_err());
+        assert_eq!(estimate(1, 2).unwrap(), (512 << 20) + 3);
+    }
+
+    #[tokio::test]
+    async fn cancelled_request_cannot_release_an_admitted_load() {
+        let lock = Arc::new(Mutex::new(()));
+        let client = Arc::clone(&lock);
+        let (started, ready) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        let (done, committed) = oneshot::channel();
+        let waiter = tokio::spawn(async move {
+            transition(&client, async move {
+                started.send(()).unwrap();
+                wait.await.unwrap();
+                done.send(()).unwrap();
+                Ok(())
+            }).await
+        });
+        ready.await.unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(lock.try_lock().is_err());
+        resume.send(()).unwrap();
+        committed.await.unwrap();
+        let _permit = lock.lock().await;
+    }
 }

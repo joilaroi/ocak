@@ -281,6 +281,16 @@ pub enum Generated {
     Slot(Box<ActiveSlot>),
 }
 
+/// Never let a successful cleanup hide the triggering error, or lose a
+/// failed cleanup behind a different triggering error.
+fn settled<T>(work: Result<T, EngineError>, cleanup: Result<(), EngineError>) -> Result<T, EngineError> {
+    match (work, cleanup) {
+        (Err(cause), Err(e)) => Err(cause.with_cleanup(e)),
+        (Ok(_), Err(e)) => Err(e.partial()),
+        (r, Ok(())) => r,
+    }
+}
+
 /// Allocates KV pages up to position `pos`.
 fn ensure_page(pager: &mut RadixPager, pages: &mut Vec<u32>, pos: usize) -> Result<(), EngineError> {
     let need = pos / PAGE_TOKENS + 1;
@@ -305,6 +315,8 @@ pub struct NativeEngine {
     /// Most drafted tokens per verify step (`LOOKUP_MAX_DRAFTS` without a draft model).
     draft_cap: usize,
     pager: RadixPager,
+    slot_owner: Arc<()>,
+    final_prefill: Option<Arc<()>>,
     pager_epoch: u64,
     /// Recurrent-state snapshots at page-aligned prompt prefixes (hybrid models only).
     rec: RecSnapCache,
@@ -749,6 +761,8 @@ impl NativeEngine {
             mtp,
             native_mtp,
             pager: RadixPager::new(n_pages),
+            slot_owner: Arc::new(()),
+            final_prefill: None,
             pager_epoch: 0,
             rec_ok,
             rec: RecSnapCache::new(rec_budget),
@@ -838,9 +852,21 @@ impl NativeEngine {
         false
     }
 
+    /// Any panic crossing a mutable execution boundary poisons the instance
+    /// even if a library client catches it outside the server.
+    fn guarded<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(self)))
+            .unwrap_or_else(|payload| {
+                self.retired = true;
+                std::panic::resume_unwind(payload)
+            })
+    }
+
     pub fn check_session(&self) -> Result<(), EngineError> {
         if self.retired { return Err(EngineError::Rebuild("retired session".into())); }
-        self.exec.check_ready()
+        self.exec.check_ready()?;
+        if self.final_prefill.is_some() { return Err(EngineError::SlotsBusy); }
+        Ok(())
     }
 
     pub fn admission(&self) -> Option<&crate::placement_cost::Admission> { self.exec.admission() }
@@ -891,7 +917,37 @@ impl NativeEngine {
         last_open.is_some() && last_open > last_close
     }
 
+    /// The caller can distinguish a clean cancellation from an executor
+    /// requiring replacement without guessing from a finish reason.
+    pub fn needs_replacement(&self) -> bool {
+        self.retired || self.exec.check_ready().is_err()
+    }
+
+    /// Discard without persisting. Never reset a shared pager under another
+    /// slot. Unsupported execution modes remain retired, including on panic.
+    fn discard_solo(&mut self) -> Result<bool, EngineError> {
+        if self.retired { return Ok(false); }
+        self.retired = true;
+        self.exec.check_ready()?;
+        if Arc::strong_count(&self.slot_owner) != 1 || self.hybrid_pending
+            || self.draft.is_some() || self.has_dflash() || self.has_mtp()
+            || self.exec.self_drafts() != 0 || self.swa_solo.is_some() {
+            return Ok(false);
+        }
+        if !self.exec.discard_sequence()? { return Ok(false); }
+        self.exec.set_tap_steps(false);
+        let _ = self.exec.take_layer_taps();
+        self.forget_prefixes()?;
+        if let Some((plan, leases)) = &mut self.swa {
+            *leases = crate::swa_pool::SwaLeases::new(plan.n_leases);
+        }
+        self.exec.check_ready()?;
+        self.retired = false;
+        Ok(true)
+    }
+
     pub fn clear_kv(&mut self) {
+        if self.needs_replacement() { self.retired = true; return; }
         #[cfg(feature = "vulkan")]
         if let Some(df) = self.dflash.as_mut() {
             df.reset();
@@ -903,6 +959,12 @@ impl NativeEngine {
                 eprintln!("ocak: could not save KV cache to {}: {e}", path.display());
             }
         }
+        if self.forget_prefixes().is_err() { self.retired = true; }
+    }
+
+    fn forget_prefixes(&mut self) -> Result<(), EngineError> {
+        let next = self.pager_epoch.checked_add(1)
+            .ok_or_else(|| EngineError::Rebuild("pager epoch exhausted".into()))?;
         self.pager.clear();
         self.rec.clear();
         self.linear_cached.clear();
@@ -910,16 +972,18 @@ impl NativeEngine {
         for p in std::mem::take(&mut self.parked) {
             self.exec.drop_parked(p.id);
         }
-        self.pager_epoch = self.pager_epoch.wrapping_add(1);
+        self.final_prefill = None;
+        self.pager_epoch = next;
         self.kv_cache_loaded = false;
         self.kv_file = None;
+        Ok(())
     }
 
     /// Capacity and grace period (ms) for returning a grown context to its base once the batch
     /// loop drains. `None` when the executor does not shrink on idle or a KV cache file is in use.
     pub fn idle_shrink_target(&self) -> Option<(usize, u64)> {
         // A pending prompt owns the working state. Never discard it or a file-backed cache.
-        if self.hybrid_pending || self.kv_cache_path.is_some() {
+        if self.needs_replacement() || Arc::strong_count(&self.slot_owner) != 1 || self.hybrid_pending || self.kv_cache_path.is_some() {
             return None;
         }
         self.exec.idle_shrink_target()
@@ -934,7 +998,11 @@ impl NativeEngine {
         };
         // Reuse normal invalidation, including draft state, layer taps and the pager epoch.
         self.clear_kv();
-        self.exec.reserve_context(0, true)?;
+        self.check_session()?;
+        if let Err(e) = self.exec.reserve_context(0, true) {
+            self.retired = true;
+            return Err(e.partial());
+        }
         Ok(self.kv_capacity() == target)
     }
 
@@ -959,6 +1027,7 @@ impl NativeEngine {
     /// writes its sliding-window keys into a lease of its own instead of a retained one a continuation would adopt.
     fn scratch_eval<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, EngineError>) -> Result<T, EngineError> {
         self.check_session()?;
+        if self.hybrid_pending { return Err(EngineError::SlotsBusy); }
         self.linear_cached.clear();
         self.linear_snap = None;
         let lease = match &mut self.swa {
@@ -968,9 +1037,15 @@ impl NativeEngine {
         if let Some(l) = lease {
             self.exec.set_swa_lease(l);
         }
-        let r = f(self);
+        let r = self.guarded(f);
         self.swa_end(lease, None);
-        r
+        match r {
+            Err(e) if e.requires_reload() || matches!(&e, EngineError::Backend(_) | EngineError::Nan) => {
+                self.retired = true;
+                Err(e.partial())
+            }
+            other => other,
+        }
     }
 
     /// Evaluates `tokens` and returns `(logits, final_hidden)` (used by MTP drafter verification).
@@ -980,7 +1055,7 @@ impl NativeEngine {
 
     fn eval_logits_and_hidden_inner(&mut self, tokens: &[u32]) -> Result<(Vec<f32>, Vec<f32>), EngineError> {
         self.exec.reset_recurrent()?;
-        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
+        self.exec.set_rope_delta(0)?; // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut res = Ok(());
         for (pos, &tok) in tokens.iter().enumerate() {
@@ -1014,7 +1089,7 @@ impl NativeEngine {
 
     fn eval_logits_inner(&mut self, tokens: &[u32]) -> Result<Vec<f32>, EngineError> {
         self.exec.reset_recurrent()?;
-        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
+        self.exec.set_rope_delta(0)?; // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let res = self.exec.forward_batch(
             tokens,
@@ -1092,7 +1167,7 @@ impl NativeEngine {
             tokens.truncate(self.max_ctx);
         }
         self.exec.reset_recurrent()?;
-        let _ = self.exec.set_rope_delta(0); // a vision slot may have left a non-zero delta
+        self.exec.set_rope_delta(0)?; // a vision slot may have left a non-zero delta
         let pages = self.alloc_pages(tokens.len().div_ceil(PAGE_TOKENS))?;
         let mut sum = vec![0f32; self.cfg.n_embd];
         let mut res = Ok(());

@@ -44,7 +44,7 @@ type JobParts = (
     oneshot::Sender<Result<GenResult, String>>,
 );
 
-/// The GPU went away: the caller drops the engine.
+/// The instance cannot be reused. Device loss is one possible cause.
 struct ReloadRequired;
 
 /// A request being decoded in a slot.
@@ -176,11 +176,8 @@ impl BatchCoordinator {
             st.prompt_tokens_total
                 .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
         }
-        // Do not retain a cancelled solo prefix or replay tokens already sent.
-        let reload = match &res {
-            Err(e) => e.requires_reload(),
-            Ok(gr) => gr.finish_reason == ocak_engine::FinishReason::Cancelled,
-        };
+        // The engine owns recovery. Cancellation alone is not a reload order.
+        let reload = engine.needs_replacement() || matches!(&res, Err(e) if e.requires_reload());
         if let (Some(tx), Ok(gr)) = (&lp_tx, &res) {
             for l in &gr.logprobs {
                 let _ = tx.send(l.clone());
@@ -261,7 +258,7 @@ impl BatchCoordinator {
             }
             let Some(st) = weak.upgrade() else { return };
             tokio::task::spawn_blocking(move || {
-                let mut guard = st.native.blocking_lock();
+                let mut guard = st.watch_native(st.native.blocking_lock());
                 let Some(active) = guard.as_mut() else { return };
                 // A submit can race the timeout, even finishing a whole turn before we get the lock.
                 // Only the original, still-open receiver authorizes this shrink.
@@ -300,28 +297,25 @@ impl BatchCoordinator {
         true
     }
 
+    fn abandon_queue(&self) -> VecDeque<BatchJob> {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        self.job_active.store(false, Ordering::Release);
+        self.running.store(false, Ordering::Release);
+        std::mem::take(&mut *q)
+    }
+
     fn run_loop(&self, st: Arc<AppState>) {
-        // If the loop unwinds (engine panic), clear `running` so the next submit can respawn it instead of
-        // leaving every later request queued forever, and drop the engine: its live slots and pending
-        // prompts were lost mid-flight (leaked KV pages, recurrent slots, hybrid_pending), and the
-        // tokio mutex does not poison, so the next request would otherwise run on corrupt state.
-        struct RunningGuard<'a>(&'a AtomicBool, &'a Arc<AppState>);
+        struct RunningGuard<'a>(&'a BatchCoordinator);
         impl Drop for RunningGuard<'_> {
             fn drop(&mut self) {
                 if std::thread::panicking() {
-                    if let Ok(mut g) = self.1.native.try_lock() {
-                        if let Some(a) = g.take() {
-                            let id = a.id.clone();
-                            // A second panic while unwinding would abort the process.
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(a)));
-                            self.1.retire_native(&mut g, &id);
-                        }
+                    for job in self.0.abandon_queue() {
+                        let _ = job.done_tx.send(Err("native worker interrupted before admission".into()));
                     }
-                    self.0.store(false, Ordering::Release);
                 }
             }
         }
-        let _running_guard = RunningGuard(&self.running, &st);
+        let _running_guard = RunningGuard(self);
         /// A request whose prompt is still being evaluated chunk by chunk between other slots' decode steps.
         struct PendingJob {
             slot: PendingSlot,
@@ -339,16 +333,11 @@ impl BatchCoordinator {
             let Some(first_job) = first else {
                 self.job_active.store(false, Ordering::Release);
                 self.schedule_idle_shrink(&st);
-                self.running.store(false, Ordering::Release);
-                // Double-check against a race between pop_front and store(false)
-                if self.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
-                    break;
-                }
-                if self
-                    .running
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
+                // An arrival either sees a live owner or takes over an empty
+                // queue. No old worker can erase the next worker's running flag.
+                let q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    self.running.store(false, Ordering::Release);
                     break;
                 }
                 continue;
@@ -379,6 +368,7 @@ impl BatchCoordinator {
                 }
                 guard = st.native.blocking_lock();
             }
+            let mut guard = st.watch_native(guard);
             let Some(active) = guard.as_mut() else {
                 let _ = first_job.done_tx.send(Err("native engine not loaded".into()));
                 continue;
@@ -687,7 +677,18 @@ impl BatchCoordinator {
                                 lp_sent = slot.logprobs().len();
                             }
                             if is_done {
-                                let gr = active.engine.close_slot(slot);
+                                if slot.numerical_failure() {
+                                    active.engine.close_slot(slot);
+                                    let _ = done_tx.send(Err(ocak_engine::EngineError::Nan.to_string()));
+                                    continue;
+                                }
+                                let gr = match active.engine.try_close_slot(slot) {
+                                    Ok(gr) => gr,
+                                    Err(e) => {
+                                        let _ = done_tx.send(Err(e.to_string()));
+                                        continue;
+                                    }
+                                };
                                 st.tokens_generated_total
                                     .fetch_add(gr.timings.predicted_n as u64, Ordering::Relaxed);
                                 st.kv_radix_hits_total.fetch_add(gr.timings.cache_n as u64, Ordering::Relaxed);
@@ -704,6 +705,9 @@ impl BatchCoordinator {
                                     done_tx,
                                 });
                             }
+                        }
+                        if active.engine.needs_replacement() {
+                            retire_batch!("slot closure retired the executor");
                         }
                     }
                     Err(e) => {
@@ -733,6 +737,16 @@ impl BatchCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandoned_worker_permits_a_new_owner() {
+        let c = BatchCoordinator::new();
+        c.running.store(true, Ordering::Release);
+        c.job_active.store(true, Ordering::Release);
+        assert!(c.abandon_queue().is_empty());
+        assert!(!c.job_active.load(Ordering::Acquire));
+        assert!(c.running.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_ok());
+    }
 
     #[test]
     fn idle_timer_is_single_use() {
