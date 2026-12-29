@@ -20,6 +20,7 @@ fn multipart_delimiter(body: &[u8]) -> Option<&[u8]> {
     (end > 2 && end < 200).then(|| &body[..end])
 }
 
+#[cfg(test)]
 /// Byte offset where the multipart part containing `pos` ends (just before the next delimiter),
 /// or the end of the body when it is not multipart.
 fn multipart_part_end(body: &[u8], pos: usize) -> usize {
@@ -179,32 +180,26 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
         );
     }
     let standalone = ocak_gguf::catalog::is_speech_arch(&entry.arch);
-    // Native path: the audio file, then the projector alongside the model. A WAV is found by its RIFF header (also
-    // streamed ones whose size field is 0); anything else (MP3, FLAC, Ogg Vorbis / Opus, M4A / AAC, ALAC, WebM) is the
-    // multipart `file` part, or the whole body when the request is not multipart.
-    let riff_pos = body.windows(12).position(|w| &w[0..4] == b"RIFF" && &w[8..12] == b"WAVE");
-    let audio: Option<(Vec<u8>, Option<String>)> = if let Some(riff_pos) = riff_pos {
-        // The RIFF size field bounds the file: inside multipart, the closing boundary follows it.
-        let riff_size = body
-            .get(riff_pos + 4..riff_pos + 8)
-            .and_then(|s| s.try_into().ok())
-            .map(u32::from_le_bytes)
-            .unwrap_or(0) as usize;
-        // Streamed WAVs write 0 or 0xFFFFFFFF as the size: use everything up to the end of the part.
-        let wav_end = if riff_size < 4 || riff_size == u32::MAX as usize {
-            multipart_part_end(&body, riff_pos)
-        } else {
-            riff_pos.saturating_add(riff_size).saturating_add(8).min(body.len())
-        };
-        Some((body[riff_pos..wav_end].to_vec(), Some("wav".into())))
-    } else if multipart_delimiter(&body).is_some() {
-        multipart_file(&body).map(|(r, ext)| (body[r].to_vec(), ext))
-    } else {
-        (!body.is_empty()).then(|| (body.to_vec(), None))
-    };
-    if let Some((audio_bytes, ext_hint)) = audio {
+    if let Some((range, ext_hint)) = audio_upload(&body) {
+        let audio_bytes = body.slice(range);
         let mmproj_path = ocak_engine::audio::asr::find_mmproj(&entry.path).filter(|_| !standalone);
         if standalone || mmproj_path.is_some() {
+            // Validate native input before model selection can evict a live executor.
+            // A cancelled async caller cannot release a still-running decoder's
+            // permit. Bound the new pre-load PCM lifetime, including engine waits.
+            static PCM: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+            let Ok(permit) = PCM.try_acquire() else {
+                return oai_error(StatusCode::SERVICE_UNAVAILABLE, "ASR input busy");
+            };
+            let decoded = tokio::task::spawn_blocking(move || {
+                (permit, ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref()))
+            }).await;
+            let (permit, samples) = match decoded {
+                Ok((permit, Ok(v))) if !v.is_empty() && v.iter().all(|x| x.is_finite()) => (permit, v),
+                Ok((_, Ok(_))) => return oai_error(StatusCode::BAD_REQUEST, "empty or non-finite audio"),
+                Ok((_, Err(e))) => return oai_error(StatusCode::BAD_REQUEST, e.to_string()),
+                Err(e) => return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+            };
             if let Err(e) = st.ensure_asr(&entry, mmproj_path.as_deref()).await {
                 if standalone {
                     return oai_error(StatusCode::INTERNAL_SERVER_ERROR, e);
@@ -214,6 +209,7 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                 let st_c = Arc::clone(&st);
                 let model_id = entry.id.clone();
                 let res = tokio::task::spawn_blocking(move || {
+                    let _permit = permit;
                     let mut guard = st_c.asr.blocking_lock();
                     let Some((aid, eng)) = guard.as_mut() else {
                         return Err("ASR engine unloaded".to_string());
@@ -221,8 +217,7 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                     if aid != &model_id {
                         return Err("ASR model swapped".to_string());
                     }
-                    let out = ocak_engine::audio::decode::decode_audio_mono_16k_hinted(&audio_bytes, ext_hint.as_deref())
-                        .and_then(|samples| eng.transcribe(&samples, language.as_deref()));
+                    let out = eng.transcribe(&samples, language.as_deref());
                     match out {
                         Ok(text) => {
                             st_c.governor.blocking_lock().touch(&model_id, Instant::now());
@@ -251,8 +246,7 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                 }
             }
         }
-    }
-    if standalone {
+    } else {
         return oai_error(StatusCode::BAD_REQUEST, "no audio file in the request");
     }
     let ct = headers
@@ -370,4 +364,30 @@ mod tests {
         let end = multipart_part_end(&b, riff);
         assert!(b[riff..end].ends_with(b"evil"), "{:?}", String::from_utf8_lossy(&b[riff..end]));
     }
+}
+
+// Prefer the declared file part. A RIFF signature inside a text field
+// must not select audio or extend the payload past a multipart boundary.
+fn audio_upload(body: &[u8]) -> Option<(std::ops::Range<usize>, Option<String>)> {
+    if multipart_delimiter(body).is_some() {
+        multipart_file(body).filter(|(r, _)| !r.is_empty())
+    } else {
+        (!body.is_empty()).then_some((0..body.len(), None))
+    }
+}
+
+#[test]
+fn pe_audio_upload_is_scoped_to_the_nonempty_file() {
+    assert!(audio_upload(b"").is_none());
+    assert_eq!(audio_upload(b"raw"), Some((0..3, None)));
+    let field = b"--B\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nRIFFxxxxWAVE\r\n--B--\r\n";
+    assert!(audio_upload(field).is_none());
+    let mut data = b"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x.wav\"\r\n\r\n".to_vec();
+    let mut empty = data.clone();
+    empty.extend_from_slice(b"\r\n--B--\r\n");
+    assert!(audio_upload(&empty).is_none());
+    data.extend_from_slice(b"RIFFxxxxWAVE\r\n--B--\r\n");
+    let (r, hint) = audio_upload(&data).unwrap();
+    assert_eq!(&data[r], b"RIFFxxxxWAVE");
+    assert_eq!(hint.as_deref(), Some("wav"));
 }
