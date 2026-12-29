@@ -1321,3 +1321,47 @@ fn pe_no_clean_shutdown_during_writer_drop() {
     assert_eq!(r.status, "timeout");
     assert!(!r.writer.complete && !r.writer.finished);
 }
+
+#[test]
+fn pe_scoped_writer_seals_the_emitted_bytes_and_refuses_a_bad_key() {
+    use ocak_engine::engine::observe::RunKey;
+    use sha2::{Digest, Sha256};
+    use std::sync::{Arc, Mutex};
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            let n = data.len().min(7); // many short writes, one frame
+            self.0.lock().unwrap().extend_from_slice(&data[..n]);
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+    }
+    for reject in [false, true] {
+        let (mut engine, mut req) = lone_request(Model::tiny(), BackendKind::CpuAvx2);
+        req.max_tokens = 4;
+        let output = Arc::new(Mutex::new(Vec::new()));
+        let mut sink = host_sink_accounted::attach_scoped(2, Capture(output.clone()), b"context", b"plan").unwrap();
+        let key = RunKey { run:"r".into(), model_sha256:"b".repeat(64), build:"dev".into(),
+            session:1, epoch:10, request:1 };
+        engine.generate_observed(&req, key.clone(), sink.observer(), |_, _| false).unwrap();
+        if reject {
+            assert!(engine.generate_observed(&req, key, sink.observer(), |_, _| panic!("stale")).is_err());
+        }
+        let r = sink.finish_within(std::time::Duration::from_secs(5));
+        assert_eq!(r.receipt.writer.complete, !reject);
+        assert_eq!(r.receipt.producer.rejected_keys, u64::from(reject));
+        if reject {
+            assert!(r.stream_sha256.is_none());
+            continue;
+        }
+        let line = output.lock().unwrap();
+        assert_eq!(line.last(), Some(&10));
+        assert_eq!((r.lines, r.bytes), (1, line.len() as u64));
+        let mut h = Sha256::new();
+        for part in [b"pe.stream/1-dev".as_slice(), b"context", b"plan", line.as_slice()] {
+            h.update((part.len() as u64).to_be_bytes());
+            h.update(part);
+        }
+        assert_eq!(r.stream_sha256, Some(format!("{:x}", h.finalize())));
+    }
+}
