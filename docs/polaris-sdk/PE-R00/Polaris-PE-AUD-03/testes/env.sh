@@ -1,0 +1,4 @@
+export PATH=/home/claude/w/cbin:/home/claude/w/tc/bin:$PATH
+export CARGO_TARGET_DIR=/home/claude/w/tgt CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0 CARGO_INCREMENTAL=0
+export CARGO_PROFILE_DEV_OPT_LEVEL=0 CARGO_PROFILE_TEST_OPT_LEVEL=0
+export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json LP_NATIVE_VECTOR_WIDTH=1024

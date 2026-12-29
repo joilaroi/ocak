@@ -1,0 +1,11 @@
+﻿problema,achados_ou_evidencia,efeito_no_estado
+P01,aud-vulkan-*.log; PE3-O2,mantém aberto: falta injeção de falhas e serviço real
+P02,"contraprovas novas, sem mutação nativa",mantém aberto
+P03,PE3-05; PE3-07; isolamento não auditado a fundo,mantém aberto
+P04,PE3-06; retenção F4 limitada,mantém aberto: sem pico medido
+P05,77 testes Vulkan iguais A05/A06,mantém aberto: não cobre normal/router em serviço
+P07,softmax NaN/Inf testado; sem critério numérico,mantém aberto
+P08,660 SPIR-V válidos por perfil; lavapipe subgroup 64 nas contraprovas,mantém aberto: LDS e Wave64 reais por verificar
+P12,PE3-01 a PE3-04,mantém aberto; requer acordo Engine/Monitor
+P15,secção 6,mantém aberto
+"P06, P09-P11, P13, P14",não avaliados,sem alteração

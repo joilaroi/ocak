@@ -1,0 +1,19 @@
+id,hipotese,dependencias,metrica,risco,aceitar,abandonar
+W0,Identidade física e OC6e-R2,W0,hash baseline caps DXDiag temperatura,baseline incorreta,identidade e Inv5 gate,hash/config mismatch
+W1,Reconciliação budgets,LUID W0,DXGI Vulkan PDH GPU-Z QPC,ambitos misturados,same PID LUID unit,unknown metric NA
+W2,Ledger reproduz request peak,W1,alloc id size type req alignment,dupla contagem,match live bytes,missing events
+W3,Cache por configuração,W0-W2,2560/6912 OFF vs 2560/6940 ON; B 2412 ou7168 se room; hits peak TG,VRAM RAM pressão,hash same and robust gain,pressure/quality
+W4,Profiling causal,W0-W2,CPU GPU intervals submit wait PLE head Delta indexer,overhead,profile off ABBA,trace loss/unstable
+W5,Bandwidth microbench,W1,link xN upload download local/GTT validated bytes,overcommit,small allocations valid,timeout/device lost
+W6,Verify conditional OFF,W0-W2,cap actual before after MTP/lookup toggle rollback,stale snapshots,63 allocations removed logical and hashes,quality/cap/fence
+W7,Staging overlap,W3-W5,stage0/1/2 peak PP,extra 246MiB,room and robust speed,pressure
+W8,Growth peak,W2,W0 4K→64K tier actual req time,old/new coexist,match model guard,allocation failure
+W9,Same-size heap migration,W8,type ID old/new output,partial resize,explicit correct copy and type,wrong type/stale
+W10,GGUF/GTT duplication,W1-W2,file working set host commit GTT usage,evict active weights,tracked separate,hard fault tails
+W11,PLE fault profile,W4 W10,ETW file-specific hard faults prefetch ABBA,thrash,net latency improvement,extra IO/pressure
+W12,CPU GPU contention,W4-W5,CPU threads BW GPU GTT/PLE p95,shared RAM saturation,stable lower critical path,quality regress
+W13,Selective cache,W3 routing trace,weighted hits misses transfer and p95,eviction,measured net savings,insufficient hit
+W14,Concurrent sessions,W2 W8,active/parked state bytes p99 rollback,other session interference,all states valid,admission violation
+W15,Moderate pressure & recovery,W2 W8,synthetic failure and normal workload budget,device lost,orderly fail and logs,never deliberate OOM
+W16,Planner adaptive,W3-W15,greedy/alternate exact and hysteresis,thrash,benefit vs validated baseline,quality or peak
+W17,Integrated candidates,W16 and Inv5,accepted TG PP TTFT quality long context,nonadditive gains,robust repeated improvement,regression

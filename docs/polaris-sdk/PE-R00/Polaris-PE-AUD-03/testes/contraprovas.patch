@@ -1,0 +1,157 @@
+diff --git a/crates/ocak-engine/tests/pe_aud_int1.rs b/crates/ocak-engine/tests/pe_aud_int1.rs
+new file mode 100644
+index 0000000..7001672
+--- /dev/null
++++ b/crates/ocak-engine/tests/pe_aud_int1.rs
+@@ -0,0 +1,30 @@
++#[path = "../../../polaris/host_sink_accounted.rs"]
++#[allow(dead_code)] mod eng;
++#[path = "../../../polaris/aud_host_sink_monitor.rs"]
++#[allow(dead_code)] mod mon;
++use std::io::{self, Write};
++use std::time::Duration;
++
++struct Fine;
++impl Write for Fine { fn write(&mut self, b:&[u8])->io::Result<usize>{Ok(b.len())} fn flush(&mut self)->io::Result<()>{Ok(())} }
++struct DropBoom;
++impl Write for DropBoom { fn write(&mut self, b:&[u8])->io::Result<usize>{Ok(b.len())} fn flush(&mut self)->io::Result<()>{Ok(())} }
++impl Drop for DropBoom { fn drop(&mut self){ std::thread::sleep(Duration::from_millis(200)); panic!("finalizacao falhou") } }
++
++#[test]
++fn aud_zero_attempts() {
++    let e = eng::attach_accounted(4, Fine).unwrap().finish_within(Duration::from_secs(2));
++    let (obs, sink) = mon::attach_accounted(4, Fine).unwrap();
++    let m = sink.close(obs, Duration::from_secs(2));
++    println!("zero tentativas: engine.complete={} monitor.complete={}", e.writer.complete, m.complete);
++    assert!(!e.writer.complete && m.complete);
++}
++
++#[test]
++fn aud_writer_drop_failure() {
++    let e = eng::attach_accounted(4, DropBoom).unwrap().finish_within(Duration::from_secs(2));
++    let (obs, sink) = mon::attach_accounted(4, DropBoom).unwrap();
++    let m = sink.close(obs, Duration::from_secs(2));
++    println!("panic no Drop: engine={} finished={} | monitor complete={} finished={}", e.status, e.writer.finished, m.complete, m.finished);
++    assert!(!e.writer.finished && m.complete);
++}
+diff --git a/crates/ocak-server/src/state.rs b/crates/ocak-server/src/state.rs
+index e051a4f..7c7b1dd 100644
+--- a/crates/ocak-server/src/state.rs
++++ b/crates/ocak-server/src/state.rs
+@@ -1527,3 +1527,22 @@ mod transition_tests {
+         let _permit = lock.lock().await;
+     }
+ }
++
++#[cfg(test)]
++mod pe_aud {
++    use super::*;
++    /// F1: com uma transição admitida que não termina, shutdown() não regressa.
++    #[tokio::test]
++    async fn aud_shutdown_has_no_bound() {
++        let st = AppState::new(ServerConfig::default());
++        let lock = Arc::clone(&st.load_lock);
++        let stuck = tokio::spawn(async move {
++            transition(&lock, std::future::pending::<Result<(), String>>()).await
++        });
++        tokio::time::sleep(Duration::from_millis(100)).await;
++        stuck.abort(); // o cliente desliga; o trabalho admitido continua
++        let r = tokio::time::timeout(Duration::from_secs(8), st.shutdown()).await;
++        println!("shutdown regressou em 8 s: {}", r.is_ok());
++        assert!(r.is_err());
++    }
++}
+diff --git a/crates/ocak-vk/src/lib.rs b/crates/ocak-vk/src/lib.rs
+index 6ecce55..6b6b61b 100644
+--- a/crates/ocak-vk/src/lib.rs
++++ b/crates/ocak-vk/src/lib.rs
+@@ -51,3 +51,6 @@ impl From<vk::Result> for VkError {
+         VkError::Vk(r)
+     }
+ }
++
++#[cfg(test)]
++mod pe_aud;
+diff --git a/crates/ocak-vk/src/pe_aud.rs b/crates/ocak-vk/src/pe_aud.rs
+new file mode 100644
+index 0000000..c2da159
+--- /dev/null
++++ b/crates/ocak-vk/src/pe_aud.rs
+@@ -0,0 +1,77 @@
++//! PE-AUD-03: contraprovas independentes (só na cópia de laboratório).
++use crate::*;
++
++fn deferred(c: &VkContext) -> usize { c.lifetimes.lock().unwrap().deferred.len() }
++
++/// F4 saudável: destino largado após upload_async fica retido até à drenagem seguinte.
++#[test]
++fn aud_upload_pin_is_released_by_next_drain() {
++    let c = VkContext::new().unwrap();
++    let d = c.create_device_buffer(1 << 20).unwrap();
++    c.upload_async(&d, 0, &vec![1u8; 1 << 20]).unwrap();
++    drop(d);
++    let before = deferred(&c);
++    c.upload_flush().unwrap();
++    println!("retidos antes={before} depois={}", deferred(&c));
++    assert!(before >= 1);
++    assert_eq!(deferred(&c), 0);
++}
++
++/// F4 retirado: com o contexto retirado, a retenção dura até ao fim do contexto, no máximo 2 destinos.
++#[test]
++fn aud_retired_context_keeps_at_most_two_upload_destinations() {
++    let c = VkContext::new().unwrap();
++    let v: Vec<_> = (0..6).map(|_| c.create_device_buffer(4096).unwrap()).collect();
++    for b in &v { c.upload_async(b, 0, &[7u8; 4096]).unwrap(); }
++    let _ = c.numerical_failure(1); // caminho real: wait idle + RETIRED
++    drop(v);
++    let n = deferred(&c);
++    let flush = c.upload_flush();
++    println!("retidos={n} depois_flush={} flush={flush:?} bloqueio={}", deferred(&c), vulkan_admission_blocked());
++    assert!(n <= 2);
++    assert!(!vulkan_admission_blocked());
++}
++
++fn route(logits: &[f32], n_exp: u32, split: bool) -> (Result<(), VkError>, Result<(), VkError>) {
++    let c = VkContext::new().unwrap();
++    let l = c.create_gtt_buffer_from_slice(bytemuck::cast_slice(logits)).unwrap();
++    let ids = c.create_gtt_buffer(4096).unwrap();
++    let w = c.create_gtt_buffer(4096).unwrap();
++    let mut r = c.begin();
++    r.moe_topk_softmax_batch(&l, &ids, &w, n_exp, 2, 1.0, None, (logits.len() as u32) / n_exp);
++    if split { r.split().unwrap(); r.barrier(); }
++    let first = r.finish_and_wait();
++    (first, c.check_health())
++}
++
++/// Controlo positivo/negativo do sinalizador numérico, com e sem split.
++#[test]
++fn aud_numeric_guard_detects_nonfinite_and_is_quiet_on_finite() {
++    for split in [false, true] {
++        let ok = route(&[0.0, 1.0, 2.0, 3.0, -1.0, -2.0, 0.0, -0.0], 4, split);
++        println!("finito split={split}: {ok:?}");
++        assert!(ok.0.is_ok() && ok.1.is_ok());
++        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
++            // o valor inválido está na segunda linha do lote
++            let r = route(&[0.0, 1.0, 2.0, 3.0, -1.0, bad, 0.0, 1.0], 4, split);
++            println!("{bad} split={split}: {r:?}");
++            assert!(matches!(r.0, Err(VkError::Numerical(..))) && r.1.is_err());
++        }
++    }
++}
++
++/// Gravação abandonada depois de split: o sinal não é lido nem contamina a gravação seguinte.
++#[test]
++fn aud_abandoned_fault_does_not_leak_into_next_recording() {
++    let c = VkContext::new().unwrap();
++    let bad = c.create_gtt_buffer_from_slice(bytemuck::cast_slice(&[f32::NAN, 1.0, 2.0, 3.0])).unwrap();
++    let good = c.create_gtt_buffer_from_slice(bytemuck::cast_slice(&[0.0f32, 1.0, 2.0, 3.0])).unwrap();
++    let ids = c.create_gtt_buffer(4096).unwrap();
++    let w = c.create_gtt_buffer(4096).unwrap();
++    { let mut r = c.begin(); r.moe_topk_softmax_batch(&bad, &ids, &w, 4, 2, 1.0, None, 1); r.split().unwrap(); }
++    let mut r = c.begin();
++    r.moe_topk_softmax_batch(&good, &ids, &w, 4, 2, 1.0, None, 1);
++    let res = r.finish_and_wait();
++    println!("seguinte={res:?} saude={:?}", c.check_health());
++    assert!(res.is_ok());
++}

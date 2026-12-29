@@ -1,0 +1,22 @@
+    Finished `test` profile [unoptimized] target(s) in 0.10s
+     Running unittests src/lib.rs (/home/claude/w/tgt/debug/deps/ocak_vk-c6ea22995fe95424)
+
+running 4 tests
+test pe_aud::aud_abandoned_fault_does_not_leak_into_next_recording ... seguinte=Ok(()) saude=Ok(())
+ok
+test pe_aud::aud_numeric_guard_detects_nonfinite_and_is_quiet_on_finite ... finito split=false: (Ok(()), Ok(()))
+NaN split=false: (Err(Numerical(1, None)), Err(Retired(ERROR_UNKNOWN, None)))
+inf split=false: (Err(Numerical(1, None)), Err(Retired(ERROR_UNKNOWN, None)))
+-inf split=false: (Err(Numerical(1, None)), Err(Retired(ERROR_UNKNOWN, None)))
+finito split=true: (Ok(()), Ok(()))
+NaN split=true: (Err(Numerical(1, None)), Err(Retired(ERROR_UNKNOWN, None)))
+inf split=true: (Err(Numerical(1, None)), Err(Retired(ERROR_UNKNOWN, None)))
+-inf split=true: (Err(Numerical(1, None)), Err(Retired(ERROR_UNKNOWN, None)))
+ok
+test pe_aud::aud_retired_context_keeps_at_most_two_upload_destinations ... retidos=2 depois_flush=2 flush=Err(Retired(ERROR_UNKNOWN, None)) bloqueio=false
+ok
+test pe_aud::aud_upload_pin_is_released_by_next_drain ... retidos antes=1 depois=0
+ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 79 filtered out; finished in 58.06s
+

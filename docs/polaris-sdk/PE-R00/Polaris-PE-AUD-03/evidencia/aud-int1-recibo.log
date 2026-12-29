@@ -1,0 +1,5 @@
+campos do recibo: ['attempted', 'channel_drops', 'complete_lines', 'confirmed', 'failure', 'received', 'rejected_keys', 'unconfirmed', 'complete', 'discarded', 'error', 'finished', 'flushed', 'producer_dropped', 'received', 'rejected', 'written']
+o mesmo objeto de recibo fecha a execução A {'closed': True, 'terminals': 2, 'qualification': False, 'delivery_checked': False}
+o mesmo objeto de recibo fecha a execução B {'closed': True, 'terminals': 2, 'qualification': False, 'delivery_checked': False}
+unconfirmed=1 recusado: unclosed or inconsistent terminal stream
+failure recusado: unclosed or inconsistent terminal stream

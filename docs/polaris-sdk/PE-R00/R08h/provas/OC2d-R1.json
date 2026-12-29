@@ -1,0 +1,227 @@
+[
+  {
+    "id": "01-A",
+    "perfil": "A",
+    "vram": 2304,
+    "gtt": 6912,
+    "inicio": "2026-12-20T23:22:41.738321",
+    "gpu": 10,
+    "cpu": 0,
+    "host": 30,
+    "cache": 0,
+    "rx": 6785.0352,
+    "tg": 16.348851057243866,
+    "pp": 41.737666913454,
+    "cos_min": 0.9330015987738194,
+    "controlo": true,
+    "tokens": 27,
+    "logits": [
+      "88ef94026ab619a4a8d1155660985c315f23252384a27e6180c50a06635bbe79",
+      "bff43e4995ab665a509bf5205102230b9c5b35bf6916dc796a6ed63247dc8f7f",
+      "d88f109043f8090e630956d583903ae8e32c2ab52344bb7e5a319fd79786ca71"
+    ],
+    "respostas": [
+      "391",
+      "O comboio viajou uma hora entre o Porto e Coimbra.",
+      "def quadrado(x):\n    return x * x"
+    ],
+    "despachos": [
+      5994,
+      19954,
+      17158
+    ],
+    "tg_391": 15.878846518245323,
+    "tg_texto": 16.58339040783532,
+    "tg_codigo": 16.208776109207072,
+    "resumo_conhecido": true,
+    "precisao_0999": false,
+    "ram_min": 7712,
+    "compromisso_min": 11889,
+    "vm": 2100,
+    "hm": 6900,
+    "slots": 0,
+    "fim": "2026-12-20T23:22:54.057065"
+  },
+  {
+    "id": "02-A",
+    "perfil": "A",
+    "vram": 2304,
+    "gtt": 6912,
+    "inicio": "2026-12-20T23:22:58.059286",
+    "gpu": 10,
+    "cpu": 0,
+    "host": 30,
+    "cache": 0,
+    "rx": 6726.6406,
+    "tg": 16.424720396509784,
+    "pp": 41.48729576319261,
+    "cos_min": 0.9330015987738194,
+    "controlo": true,
+    "tokens": 27,
+    "logits": [
+      "88ef94026ab619a4a8d1155660985c315f23252384a27e6180c50a06635bbe79",
+      "bff43e4995ab665a509bf5205102230b9c5b35bf6916dc796a6ed63247dc8f7f",
+      "d88f109043f8090e630956d583903ae8e32c2ab52344bb7e5a319fd79786ca71"
+    ],
+    "respostas": [
+      "391",
+      "O comboio viajou uma hora entre o Porto e Coimbra.",
+      "def quadrado(x):\n    return x * x"
+    ],
+    "despachos": [
+      5994,
+      19954,
+      17158
+    ],
+    "tg_391": 16.058985725167588,
+    "tg_texto": 16.46433685323969,
+    "tg_codigo": 16.48021797035928,
+    "resumo_conhecido": true,
+    "precisao_0999": false,
+    "ram_min": 7689,
+    "compromisso_min": 11902,
+    "vm": 2100,
+    "hm": 6900,
+    "slots": 0,
+    "fim": "2026-12-20T23:23:10.355621"
+  },
+  {
+    "id": "03-A",
+    "perfil": "A",
+    "vram": 2304,
+    "gtt": 6912,
+    "inicio": "2026-12-20T23:23:14.356865",
+    "gpu": 10,
+    "cpu": 0,
+    "host": 30,
+    "cache": 0,
+    "rx": 6726.5859,
+    "tg": 16.574832884247446,
+    "pp": 42.90375107495649,
+    "cos_min": 0.9330015987738194,
+    "controlo": true,
+    "tokens": 27,
+    "logits": [
+      "88ef94026ab619a4a8d1155660985c315f23252384a27e6180c50a06635bbe79",
+      "bff43e4995ab665a509bf5205102230b9c5b35bf6916dc796a6ed63247dc8f7f",
+      "d88f109043f8090e630956d583903ae8e32c2ab52344bb7e5a319fd79786ca71"
+    ],
+    "respostas": [
+      "391",
+      "O comboio viajou uma hora entre o Porto e Coimbra.",
+      "def quadrado(x):\n    return x * x"
+    ],
+    "despachos": [
+      5994,
+      19954,
+      17158
+    ],
+    "tg_391": 16.038235152603807,
+    "tg_texto": 16.65586384420669,
+    "tg_codigo": 16.630965527334656,
+    "resumo_conhecido": true,
+    "precisao_0999": false,
+    "ram_min": 7747,
+    "compromisso_min": 11974,
+    "vm": 2100,
+    "hm": 6900,
+    "slots": 0,
+    "fim": "2026-12-20T23:23:26.352229"
+  },
+  {
+    "id": "04-B",
+    "perfil": "B",
+    "vram": 2560,
+    "gtt": 6528,
+    "inicio": "2026-12-20T23:23:30.353067",
+    "gpu": 12,
+    "cpu": 0,
+    "host": 28,
+    "cache": 0,
+    "rx": 7194.75,
+    "tg": 16.736128832984157,
+    "pp": 43.31327272544437,
+    "cos_min": 0.9330015987738194,
+    "controlo": true,
+    "tokens": 27,
+    "logits": [
+      "88ef94026ab619a4a8d1155660985c315f23252384a27e6180c50a06635bbe79",
+      "bff43e4995ab665a509bf5205102230b9c5b35bf6916dc796a6ed63247dc8f7f",
+      "d88f109043f8090e630956d583903ae8e32c2ab52344bb7e5a319fd79786ca71"
+    ],
+    "respostas": [
+      "391",
+      "O comboio viajou uma hora entre o Porto e Coimbra.",
+      "def quadrado(x):\n    return x * x"
+    ],
+    "despachos": [
+      5994,
+      19954,
+      17158
+    ],
+    "tg_391": 16.14703707252065,
+    "tg_texto": 16.817084709208025,
+    "tg_codigo": 16.807742196127098,
+    "resumo_conhecido": true,
+    "precisao_0999": false,
+    "ram_min": 8196,
+    "compromisso_min": 11940,
+    "vm": 2512,
+    "hm": 6488,
+    "slots": 0,
+    "fim": "2026-12-20T23:23:42.401756"
+  },
+  {
+    "id": "05-C",
+    "perfil": "C",
+    "vram": 2624,
+    "gtt": 6912,
+    "inicio": "2026-12-20T23:23:46.403305",
+    "gpu": 11,
+    "cpu": 0,
+    "host": 29,
+    "cache": 29,
+    "rx": 7307.6328,
+    "tg": 17.724054200157745,
+    "pp": 41.13303268442283,
+    "cos_min": 0.9330015987738194,
+    "controlo": true,
+    "tokens": 27,
+    "logits": [
+      "88ef94026ab619a4a8d1155660985c315f23252384a27e6180c50a06635bbe79",
+      "bff43e4995ab665a509bf5205102230b9c5b35bf6916dc796a6ed63247dc8f7f",
+      "d88f109043f8090e630956d583903ae8e32c2ab52344bb7e5a319fd79786ca71"
+    ],
+    "respostas": [
+      "391",
+      "O comboio viajou uma hora entre o Porto e Coimbra.",
+      "def quadrado(x):\n    return x * x"
+    ],
+    "despachos": [
+      6255,
+      21085,
+      18115
+    ],
+    "tg_391": 15.919434923737947,
+    "tg_texto": 18.361994287724823,
+    "tg_codigo": 17.54608439188063,
+    "resumo_conhecido": true,
+    "precisao_0999": false,
+    "ram_min": 7920,
+    "compromisso_min": 11562,
+    "vm": 2274,
+    "hm": 6726,
+    "slots": 12,
+    "fim": "2026-12-20T23:23:58.690160"
+  },
+  {
+    "id": "06-D",
+    "perfil": "D",
+    "vram": 2688,
+    "gtt": 6912,
+    "inicio": "2026-12-20T23:24:02.691876",
+    "erro": "Margem de VRAM insuficiente",
+    "grave": true,
+    "fim": "2026-12-20T23:24:02.694157"
+  }
+]

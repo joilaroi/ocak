@@ -1,0 +1,11 @@
+   Compiling ocak-federation v0.19.0 (/home/claude/w/lab/crates/ocak-federation)
+   Compiling ocak-server v0.19.0 (/home/claude/w/lab/crates/ocak-server)
+    Finished `test` profile [unoptimized] target(s) in 12.24s
+     Running unittests src/lib.rs (/home/claude/w/tgt/debug/deps/ocak_server-8e1e9d038057cf98)
+
+running 1 test
+test state::pe_aud::aud_shutdown_has_no_bound ... shutdown regressou em 8 s: false
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 114 filtered out; finished in 8.12s
+

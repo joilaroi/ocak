@@ -1,0 +1,16 @@
+   Compiling ocak-engine v0.19.0 (/home/claude/w/lab/crates/ocak-engine)
+    Finished `test` profile [unoptimized] target(s) in 4.03s
+     Running tests/pe_aud_int1.rs (/home/claude/w/tgt/debug/deps/pe_aud_int1-f387d990a4ede6bd)
+
+running 2 tests
+test aud_writer_drop_failure ... 
+thread 'pmon-host' (10525) panicked at crates/ocak-engine/tests/pe_aud_int1.rs:12:94:
+finalizacao falhou
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+panic no Drop: engine=disconnected finished=false | monitor complete=true finished=true
+ok
+test aud_zero_attempts ... zero tentativas: engine.complete=false monitor.complete=true
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+

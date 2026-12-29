@@ -1,0 +1,19 @@
+C11-ROUTING|A esperança de reutilização resulta da distribuição uniforme. Para estimar bytes evitados, medir rotas e validar a lista realmente aceite.
+C11-LOCAL|A igualdade com B1 no mesmo esquema aritmético foi local. Exigir cobertura, geração, capacidade e ordem antes de integrar.
+C12-SAMPLER|O comportamento de desempate pertence ao ramo e à revisão. Confirmar histórico, RNG e equivalência depois das penalizações.
+C13-GROUP-LOCAL|Os casos locais do construtor não certificam todos os shaders. Rejeitar IDs inválidos, duplicados e excesso de capacidade.
+C13-LM-LOCAL|A igualdade com logits materializados nas fatias não prova o vencedor no vocabulário integral. Verificar empates e recurso à referência.
+C13-ISA|Conservar contagens estáticas por variante. Recolher o binário do driver e validar a variante escolhida no percurso real.
+C13-SYNC|As regras de visibilidade continuam válidas. A sua aplicação depende de produtores, rotas, filas e gerações concretos.
+C14-GROW|O retorno por tamanho igual é um facto de código. Confirmar heap de destino, pico antigo mais novo e recuperação após falha.
+C14-CAUSAL|A fronteira de visibilidade é local. Verificar a cauda e blocos completos após rejeição e reutilização do estado.
+C14-ATTN-LOCAL|Amostras Vulkan CPU delimitam erro local. Testar contexto ocupado, máscara e estado no alvo.
+C14-INDEX|O índice validado localmente não fixa o desempate do sampler. Confirmar IDs no pin e no layout efetivos.
+C14-ISA|Spills e contagens pertencem aos módulos compilados. Exigir semântica correta antes da medição física.
+C14-GRAPH-R05|A correção para 36 B por 32 valores é independente do tempo. Confirmar páginas, picos e custos conjuntos.
+C15-PLE-CAUSAL|Os testes por posição não cobrem por si só cancelamento, rollback e sessões concorrentes.
+C15-PLE-ISA|A igualdade nos coeficientes testados não mede page faults nem latência do lote. Separar sessões frias e quentes.
+C16-RESERVE|Os conflitos do patch permanecem no pin estudado. Rever cap, lookup, modo OFF e pico antes de o reutilizar.
+C16-WDDM|A semântica dos contadores não demonstra residência física. Conciliar processo, adaptador, heap e instante.
+C16-ALLOC|Os pedidos lógicos preservam o seu valor descritivo. Medir requisitos alinhados e distribuição efetiva antes de inferir margem.
+C16-GROW|O modelo de coexistência não garante uma migração segura. Testar heap, referências vivas, rollback e falha parcial.

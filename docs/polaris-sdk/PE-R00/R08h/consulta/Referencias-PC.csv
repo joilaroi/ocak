@@ -1,0 +1,207 @@
+﻿PC,ID,estado_citado,estado_R08c,uso,limite
+PC-A01,C06-INVENTORY,valid,valid,uso no âmbito,Conservar geometria e somas como inventário declarado. A confirmação dos pesos requer identidade GGUF.
+PC-A01,C14-HEAD,valid,valid,uso no âmbito,A20 §5. Identidade histórica apenas na revisão indicada.
+PC-A01,C15-PLE-CAUSAL,valid,valid,uso no âmbito,A12 §3. Concordância na transcrição do hash não prova integração do estado causal.
+PC-A02,C03-MTP-HIDDEN,historical,historical,apenas histórico,"Arquivo histórico. Não usar como premissa operacional. Corrigir a atenuação de A01 e A02 pela escrita efetiva de eh. Separar ausência de warm, lote e pendente. A extensão do efeito no texto fica em aberto."
+PC-A02,C11-HIDDEN,valid,valid,uso no âmbito,"Corrigir a atenuação de A01 e A02 pela escrita efetiva de eh. Separar ausência de warm, lote e pendente. A extensão do efeito no texto fica em aberto."
+PC-A02,C16-HIDDEN,valid,conditional,exige condição,"Corrigir a atenuação de A01 e A02 pela escrita efetiva de eh. Separar ausência de warm, lote e pendente. A extensão do efeito no texto fica em aberto."
+PC-A02,C03-MTP-LOSSLESS,valid,valid,uso no âmbito,"Exigir paridade de histórico, estado e logits em cada linha e reversão. A taxa de aceitação isolada é insuficiente."
+PC-A03,C11-SAMPLING,valid,conditional,exige condição,Restringir o argumento sample-match a D+M. Retirar a simulação como prova de equivalência do sampler e exigir replay com entradas idênticas.
+PC-A03,C11-STATE-EQ,valid,valid,uso no âmbito,Restringir o argumento sample-match a D+M. Retirar a simulação como prova de equivalência do sampler e exigir replay com entradas idênticas.
+PC-A03,C11-REPLAY,conditional,conditional,exige condição,"A09 §1 e A10 A2. Poupança lógica d3 de cerca de 123,735 MiB depende de preservar tudo o que o replay consome."
+PC-A03,C16-VERIFY-PROTO,conditional,conditional,exige condição,Preservar 4896 contraexemplos. Descontar as 5120 cópias como prova de execução híbrida e limitar os modelos sequenciais ao protocolo lógico.
+PC-A04,C11-STATE-EQ,valid,valid,uso no âmbito,Restringir o argumento sample-match a D+M. Retirar a simulação como prova de equivalência do sampler e exigir replay com entradas idênticas.
+PC-A04,C14-REPLAY,valid,valid,uso no âmbito,Preservar os 36 casos locais. Não inferir capacidade nativa de verify a partir de B8 ou B16.
+PC-A04,C14-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-A05,C14-KV-SCALE,valid,valid,uso no âmbito,"Corrigir a variação relativa para 2/34 = 5,88%. O formato KV usa 36 B por 32 valores."
+PC-A05,C14-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-A05,C16-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-A06,C14-DELTA-STABILITY,valid,valid,uso no âmbito,A20 §5. Contração da parte linear não limita o termo afim.
+PC-A06,C14-CHUNK-UNSAFE,valid,valid,uso no âmbito,Manter stock chunkwise desligado. Há contraprova emulada com valores finitos. Alternativa condicionada a referência e contexto longo.
+PC-A06,C14-CHUNK-SAFE,conditional,conditional,exige condição,Manter stock chunkwise desligado. Há contraprova emulada com valores finitos. Alternativa condicionada a referência e contexto longo.
+PC-A07,C14-ATTN-LOCAL,valid,valid,uso no âmbito,A20 §5. Envenenamento de posições futuras local. Subgroup64 continua pendente.
+PC-A07,C14-INDEX,valid,valid,uso no âmbito,Fixar política de empate do sampler por ramo. Para o indexador rever o critério local sem transpor a política Rust.
+PC-A07,C14-CAUSAL,valid,valid,uso no âmbito,A20 §5. Fronteira 2051/2052 por linha. Verificar no motor com prefixos iguais.
+PC-A07,C04-QREG,conditional,conditional,exige condição,Manter QREG em estudo. A18 declara expressamente a falta de auditoria própria nesta área.
+PC-A08,C12-SAMPLER,valid,valid,uso no âmbito,Fixar política de empate do sampler por ramo. Para o indexador rever o critério local sem transpor a política Rust.
+PC-A08,C11-SAMPLING,valid,conditional,exige condição,Restringir o argumento sample-match a D+M. Retirar a simulação como prova de equivalência do sampler e exigir replay com entradas idênticas.
+PC-A08,C12-GREEDY-PATH,valid,valid,uso no âmbito,A09 §1. Ausência de override no pin não exclui argmax especial do MTP.
+PC-E01,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-E01,C15-SCHED,conditional,conditional,exige condição,Recusar decisão sobre overlap a partir de um modelo que só permite igualdade ou melhoria. Incluir contenção antes de calibrar.
+PC-E01,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-E02,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-E02,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-E02,C14-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-E03,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-E03,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-E03,C16-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-E04,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-E04,C15-RING,valid,conditional,exige condição,Preservar 4896 contraexemplos. Descontar as 5120 cópias como prova de execução híbrida e limitar os modelos sequenciais ao protocolo lógico.
+PC-E04,C16-ALLOC,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-E05,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-E05,C16-WDDM,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-E06,C15-SCHED,conditional,conditional,exige condição,Recusar decisão sobre overlap a partir de um modelo que só permite igualdade ou melhoria. Incluir contenção antes de calibrar.
+PC-E06,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-E06,C16-PLAN,conditional,conditional,exige condição,Adiar decisão da base. A estratégia H carece de controlo comparável. Monitor R1 não sustenta rankings e a comparação ISA pode seguir em paralelo.
+PC-H01,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-H01,C15-HYBRID-SUM,valid,conditional,exige condição,Preservar 4896 contraexemplos. Descontar as 5120 cópias como prova de execução híbrida e limitar os modelos sequenciais ao protocolo lógico.
+PC-H01,C15-SCHED,conditional,conditional,exige condição,Recusar decisão sobre overlap a partir de um modelo que só permite igualdade ou melhoria. Incluir contenção antes de calibrar.
+PC-H02,C15-CPU-Q8,valid,valid,uso no âmbito,Separar routed B1 de shared e saída. Impor finitude antes de quantizar e Q8 desligado na referência controlada.
+PC-H02,C15-CPU-AVX,conditional,conditional,exige condição,Exigir erro pós-ativação e pós-soma além do produto. Não transferir aceleração entre máquinas.
+PC-H02,C12-Q5K-COUNTER,valid,valid,uso no âmbito,Separar o resultado local da decisão greedy. O caso de empate refuta equivalência universal e não estima incidência no Ora.
+PC-H03,C15-CPU-AVX,conditional,conditional,exige condição,Exigir erro pós-ativação e pós-soma além do produto. Não transferir aceleração entre máquinas.
+PC-H03,C15-HYBRID-SUM,valid,conditional,exige condição,Preservar 4896 contraexemplos. Descontar as 5120 cópias como prova de execução híbrida e limitar os modelos sequenciais ao protocolo lógico.
+PC-H03,C15-SCHED,conditional,conditional,exige condição,Recusar decisão sobre overlap a partir de um modelo que só permite igualdade ou melhoria. Incluir contenção antes de calibrar.
+PC-K01,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-K01,C07-FACTOR,valid,valid,uso no âmbito,Conservar identidade real por grupo de escala. Exigir controlo separado da reassociação e quantização.
+PC-K01,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K01,C09-GEOM,conditional,conditional,exige condição,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.
+PC-K02,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-K02,C08-MAXB1,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K02,C12-LM-MODEL,conditional,conditional,exige condição,Recalcular custos só com aceitação válida e capacidade efetivamente alocada. Cenários ilustrativos continuam condicionais.
+PC-K03,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K03,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K03,C09-GEOM,conditional,conditional,exige condição,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.
+PC-K04,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K04,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-K04,C09-GEOM,conditional,conditional,exige condição,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.
+PC-K05,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K05,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K05,C10-FP32-LANES,valid,valid,uso no âmbito,Restringir as 16 lanes úteis a dqi32 K512. Preservar a refutação da leitura FP32.
+PC-K06,C09-ROUTE-CONTRACT,valid,conditional,exige condição,"Manter a validade normativa. Condicionar o cumprimento ao shader e validação da capacidade. I13 limita contagem e escrita, os três outros snapshots não têm essa guarda local."
+PC-K06,C13-PRODUCER,valid,valid,uso no âmbito,Distinguir a reserva de scratch do trabalho HC descartado. Com MMQ desligado a remoção deste trabalho em particular não produz ganho.
+PC-K06,C13-GU-LOCAL,valid,valid,uso no âmbito,Restringir igualdade aos casos locais. Pares compostos entre camadas não cobrem seleção de múltiplos experts reais.
+PC-K06,C11-ROUTING,valid,valid,uso no âmbito,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.
+PC-K07,C10-SIGNED,valid,valid,uso no âmbito,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-K07,C10-PAIR,valid,valid,uso no âmbito,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-K07,R01-LAYOUT-BUDGET,valid,valid,uso no âmbito,"Distinguir layout substitutivo de coexistência durante conversão, incluindo fallback e etiquetas por geração."
+PC-K07,C15-CPU-STRIDE,valid,valid,uso no âmbito,Corrigir o ponto de falha consoante o sentido do stride. Correção histórica documentada não identifica o binário nem demonstra correção no stock.
+PC-K08,C15-CPU-STRIDE,valid,valid,uso no âmbito,Corrigir o ponto de falha consoante o sentido do stride. Correção histórica documentada não identifica o binário nem demonstra correção no stock.
+PC-K08,C15-CPU-Q8,valid,valid,uso no âmbito,Separar routed B1 de shared e saída. Impor finitude antes de quantizar e Q8 desligado na referência controlada.
+PC-K08,C15-CPU-AVX,conditional,conditional,exige condição,Exigir erro pós-ativação e pós-soma além do produto. Não transferir aceleração entre máquinas.
+PC-K08,C12-Q5K-CENTER,valid,valid,uso no âmbito,Separar o resultado local da decisão greedy. O caso de empate refuta equivalência universal e não estima incidência no Ora.
+PC-K09,C15-CPU-Q8,valid,valid,uso no âmbito,Separar routed B1 de shared e saída. Impor finitude antes de quantizar e Q8 desligado na referência controlada.
+PC-K09,C15-SCHED,conditional,conditional,exige condição,Recusar decisão sobre overlap a partir de um modelo que só permite igualdade ou melhoria. Incluir contenção antes de calibrar.
+PC-K09,C09-ROUTE-CONTRACT,valid,conditional,exige condição,"Manter a validade normativa. Condicionar o cumprimento ao shader e validação da capacidade. I13 limita contagem e escrita, os três outros snapshots não têm essa guarda local."
+PC-K10,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K10,C07-INT8-LANES,valid,valid,uso no âmbito,Restringir as 16 lanes úteis a dqi32 K512. Preservar a refutação da leitura FP32.
+PC-K10,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-K11,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K11,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-K11,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K12,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K12,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-K12,C13-NONADDITIVE,conditional,conditional,exige condição,"Preservar o modelo não aditivo. 258 de 324 pares pioram segundo parâmetros simulados, sem estimativa de frequência física."
+PC-K13,C09-ROUTE-CONTRACT,valid,conditional,exige condição,"Manter a validade normativa. Condicionar o cumprimento ao shader e validação da capacidade. I13 limita contagem e escrita, os três outros snapshots não têm essa guarda local."
+PC-K13,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-K13,C13-PRODUCER,valid,valid,uso no âmbito,Distinguir a reserva de scratch do trabalho HC descartado. Com MMQ desligado a remoção deste trabalho em particular não produz ganho.
+PC-K14,C11-Q4K-CENTER,valid,valid,uso no âmbito,Manter o contraexemplo Q4_K como reportado. A prova real de condicionamento não garante o limiar FP32.
+PC-K14,C11-DISPATCH,conditional,conditional,exige condição,Restringir DIRECT à capacidade 64 na variante estudada. O cálculo da classe usa divisão por 64.
+PC-K14,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-K15,C15-CPU-AVX,conditional,conditional,exige condição,Exigir erro pós-ativação e pós-soma além do produto. Não transferir aceleração entre máquinas.
+PC-K15,C15-CPU-Q8,valid,valid,uso no âmbito,Separar routed B1 de shared e saída. Impor finitude antes de quantizar e Q8 desligado na referência controlada.
+PC-K15,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-K16,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K16,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-K16,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-K17,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K17,C08-SPARSE,conditional,conditional,exige condição,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K17,C14-INDEX,valid,valid,uso no âmbito,Fixar política de empate do sampler por ramo. Para o indexador rever o critério local sem transpor a política Rust.
+PC-K18,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K18,C08-SPARSE,conditional,conditional,exige condição,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-K18,C14-INDEX,valid,valid,uso no âmbito,Fixar política de empate do sampler por ramo. Para o indexador rever o critério local sem transpor a política Rust.
+PC-K18,C14-CAUSAL,valid,valid,uso no âmbito,A20 §5. Fronteira 2051/2052 por linha. Verificar no motor com prefixos iguais.
+PC-M01,C06-INVENTORY,valid,valid,uso no âmbito,Conservar geometria e somas como inventário declarado. A confirmação dos pesos requer identidade GGUF.
+PC-M01,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M01,C15-PLE-FAULT,valid,valid,uso no âmbito,"A12 §3. 16,25 referências de página esperadas não são hard faults."
+PC-M02,C15-PLE-SIZE,valid,valid,uso no âmbito,A12 §3. Manter dimensão e offsets. Não confundir linhas consultadas com leituras físicas.
+PC-M02,C15-PLE-FAULT,valid,valid,uso no âmbito,"A12 §3. 16,25 referências de página esperadas não são hard faults."
+PC-M02,C15-RAM,valid,conditional,exige condição,Retirar 14500 MiB de experts da grelha Ora. Conservar totais dos shards e distinguir commit de residência.
+PC-M02,C16-WDDM,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-M03,C06-INVENTORY,valid,valid,uso no âmbito,Conservar geometria e somas como inventário declarado. A confirmação dos pesos requer identidade GGUF.
+PC-M03,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M03,C15-PLE-FAULT,valid,valid,uso no âmbito,"A12 §3. 16,25 referências de página esperadas não são hard faults."
+PC-M04,C06-INVENTORY,valid,valid,uso no âmbito,Conservar geometria e somas como inventário declarado. A confirmação dos pesos requer identidade GGUF.
+PC-M04,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M05,C10-SIGNED,valid,valid,uso no âmbito,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-M05,C12-Q5K-LAYOUT,valid,valid,uso no âmbito,A09 §3.3. Decoder corroborado. Nem todas as fixtures foram repetidas.
+PC-M05,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M06,C12-Q5K-LAYOUT,valid,valid,uso no âmbito,A09 §3.3. Decoder corroborado. Nem todas as fixtures foram repetidas.
+PC-M06,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-M06,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M07,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-M07,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M08,C10-SIGNED,valid,valid,uso no âmbito,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-M08,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-M08,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-M09,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-M09,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-R01,C16-ALLOC,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-R01,C16-WDDM,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-R01,C16-RESERVE,valid,valid,uso no âmbito,Registar conflito adicional de engine.rs nos pins correspondentes. A proposta de reserva pode limitar lookup e deixa OFF por resolver.
+PC-R02,C16-CACHE,conditional,conditional,exige condição,"Fixar overlap, cache e slots. Existência da família de cópia não demonstra sobreposição útil. O controlo 6912 e o candidato 6940 mudam dois fatores."
+PC-R02,C02-PLACEMENT-OPT,conditional,conditional,exige condição,Substituir a distribuição fixa pelo host_set calculado para cada configuração. O ensaio 05-C excedeu a margem em 28 MiB.
+PC-R02,C09-ROUTE-CONTRACT,valid,conditional,exige condição,"Manter a validade normativa. Condicionar o cumprimento ao shader e validação da capacidade. I13 limita contagem e escrita, os três outros snapshots não têm essa guarda local."
+PC-R03,C16-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-R03,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-R03,C14-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-R03,C16-RESERVE,valid,valid,uso no âmbito,Registar conflito adicional de engine.rs nos pins correspondentes. A proposta de reserva pode limitar lookup e deixa OFF por resolver.
+PC-R04,C16-CACHE,conditional,conditional,exige condição,"Fixar overlap, cache e slots. Existência da família de cópia não demonstra sobreposição útil. O controlo 6912 e o candidato 6940 mudam dois fatores."
+PC-R04,C02-PLACEMENT-OPT,conditional,conditional,exige condição,Substituir a distribuição fixa pelo host_set calculado para cada configuração. O ensaio 05-C excedeu a margem em 28 MiB.
+PC-R04,C16-PLAN,conditional,conditional,exige condição,Adiar decisão da base. A estratégia H carece de controlo comparável. Monitor R1 não sustenta rankings e a comparação ISA pode seguir em paralelo.
+PC-R05,C16-GROW,valid,valid,uso no âmbito,"Exigir contabilidade do pico antigo mais novo e confirmação do heap, inclusive perante falha parcial."
+PC-R05,C16-ALLOC,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-R05,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-R05,C16-PLAN,conditional,conditional,exige condição,Adiar decisão da base. A estratégia H carece de controlo comparável. Monitor R1 não sustenta rankings e a comparação ISA pode seguir em paralelo.
+PC-R06,C15-CACHE,conditional,conditional,exige condição,"A12 §3. Traces sintéticos, sem ganho demonstrado no gather aquecido."
+PC-R06,C15-SCHED,conditional,conditional,exige condição,Recusar decisão sobre overlap a partir de um modelo que só permite igualdade ou melhoria. Incluir contenção antes de calibrar.
+PC-R06,C16-CACHE,conditional,conditional,exige condição,"Fixar overlap, cache e slots. Existência da família de cópia não demonstra sobreposição útil. O controlo 6912 e o candidato 6940 mudam dois fatores."
+PC-R06,C16-HIST-COST,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-R07,C15-PLE-FAULT,valid,valid,uso no âmbito,"A12 §3. 16,25 referências de página esperadas não são hard faults."
+PC-R07,C15-RAM,valid,conditional,exige condição,Retirar 14500 MiB de experts da grelha Ora. Conservar totais dos shards e distinguir commit de residência.
+PC-R07,C15-WIN,conditional,conditional,exige condição,A12 §3. Compilação MinGW não valida execução Windows nem cadência de amostragem.
+PC-R08,C16-ALLOC,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-R08,C16-RESERVE,valid,valid,uso no âmbito,Registar conflito adicional de engine.rs nos pins correspondentes. A proposta de reserva pode limitar lookup e deixa OFF por resolver.
+PC-R08,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-R09,C15-RING,valid,conditional,exige condição,Preservar 4896 contraexemplos. Descontar as 5120 cópias como prova de execução híbrida e limitar os modelos sequenciais ao protocolo lógico.
+PC-R09,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-R09,C16-PLAN,conditional,conditional,exige condição,Adiar decisão da base. A estratégia H carece de controlo comparável. Monitor R1 não sustenta rankings e a comparação ISA pode seguir em paralelo.
+PC-V01,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-V01,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V01,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-V02,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-V02,C13-PRODUCER,valid,valid,uso no âmbito,Distinguir a reserva de scratch do trabalho HC descartado. Com MMQ desligado a remoção deste trabalho em particular não produz ganho.
+PC-V02,C13-ALIAS,valid,valid,uso no âmbito,Não creditar bytes de ativações cujo armazenamento continua necessário ao DeltaNet.
+PC-V03,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V03,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-V03,C13-SYNC,valid,valid,uso no âmbito,Manter as regras de memória e a refutação da barreira global. O verificador manual não observa corridas internas ao dispatch.
+PC-V04,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-V04,C16-WDDM,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-V05,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V05,C11-FIXED-ISA,conditional,conditional,exige condição,"A09 §1. Contagens conferidas em matriz, sem nova compilação. Benefício temporal aberto."
+PC-V05,C12-ISA,valid,valid,uso no âmbito,A09 §1. Contagem de artefactos não valida os limites de lançamento da GPU.
+PC-V06,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-V06,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V07,C09-GEOM,conditional,conditional,exige condição,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.
+PC-V07,C10-CANDIDATES,conditional,conditional,exige condição,"Preservar a bijeção. Tratar factor16 e pair sem dicionário como controlos. A diferença de 0,06 pontos depende da implementação."
+PC-V07,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V08,C09-GEOM,conditional,conditional,exige condição,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.
+PC-V08,C13-CANDIDATES,conditional,conditional,exige condição,"Preservar o modelo não aditivo. 258 de 324 pares pioram segundo parâmetros simulados, sem estimativa de frequência física."
+PC-V08,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-V09,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-V09,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-V09,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V10,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-V10,C11-STATE-EQ,valid,valid,uso no âmbito,Restringir o argumento sample-match a D+M. Retirar a simulação como prova de equivalência do sampler e exigir replay com entradas idênticas.
+PC-V10,C15-CPU-STRIDE,valid,valid,uso no âmbito,Corrigir o ponto de falha consoante o sentido do stride. Correção histórica documentada não identifica o binário nem demonstra correção no stock.
+PC-V11,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-V11,C05-OC6E-R2,conditional,conditional,exige condição,Manter a validação física em aberto. Concordância OC5c com OC3b fica como histórico.
+PC-V12,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-V12,C16-WDDM,valid,valid,uso no âmbito,Restringir ledger a pedidos lógicos. Confirmar orçamento por processo e adaptador antes de inferir pressão física.
+PC-V12,C16-HIST-COST,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-V13,C04-FP32-PATCH,valid,valid,uso no âmbito,Fixar a revisão dos shaders. A contagem 445 vale no conjunto antigo e não cobre o novo sparse Float16.
+PC-V13,C13-CANDIDATES,conditional,conditional,exige condição,"Preservar o modelo não aditivo. 258 de 324 pares pioram segundo parâmetros simulados, sem estimativa de frequência física."
+PC-V13,C08-ISA-FACT,valid,valid,uso no âmbito,Retirar a atribuição à emulação explícita. Comparar ciclos com desenrolamento equivalente antes de ordenar candidatos.
+PC-V14,C05-QUALITY,valid,valid,uso no âmbito,"Exigir dimensões iguais, finitude prévia e decisão do sampler separada da tolerância numérica. A hipótese das sentinelas não foi eliminada por prova geral."
+PC-V14,C06-MODEL,conditional,conditional,exige condição,Retirar limites de débito derivados e interpretações causais das regressões. Mudanças simultâneas de PB e contagem de chunks impedem isolamento.
+PC-V14,C09-GEOM,conditional,conditional,exige condição,Manter a esperança para distribuição uniforme. A frequência de reutilização real exige trace.

@@ -1,0 +1,79 @@
+buffer::pe_recording_and_two_upload_halves_pin_independently ok 
+context::device_select_tests::select_by_index_and_substring ok 
+context::device_select_tests::select_default_prefers_discrete_amd ok 
+context::device_select_tests::select_rejects_bad_index_or_name ok 
+context::pe_precision_policy ok 
+coopmat::tests::only_rdna4_with_radv ok 
+coopmat::tests::sets_follow_the_format_order ok 
+coopmat_attn::tests::only_full_attention_with_head_dim_128 ok 
+pipelines::pe_interface_limits ok 
+pipelines::pe_pipelines::aud_carregamento ignored 
+pipelines::polaris_module_filter ok 
+recorder::moe::pe_group ok 
+recorder::ops::transfer_extents_do_not_wrap_or_overlap ok 
+recorder::pe_readback_extent_has_two_overflow_boundaries ok 
+select::tests::dense_matmuls_pinned_before_rdna3 ok 
+select::tests::mmq_prefill_disabled_only_on_amd_apus_without_int8_dot ok 
+select::tests::splitk_target_scales_down_on_amd_apus ok 
+select::tests::tiled_matmul_threshold_by_gpu ok 
+shader_limits::shader_limits ok 
+stage::pe_bank_requires_submission ok 
+tests::activation_tanh_arguments_are_clamped ok 
+tests::moe_expert_cache_matches_lru_model ok 
+tests::submit_roundtrip_latency ignored 
+tests::tiled_matmuls_have_no_subgroup_operations ok 
+tests::vk_add_rms_norm_quant_matches_plain ok 
+tests::vk_argmax_first_max ok 
+tests::vk_attention_bidir_matches_cpu ok 
+tests::vk_attention_one_matches_cpu ok 
+tests::vk_attention_one_wide_matches_cpu ok 
+tests::vk_attention_prefill_bench ignored 
+tests::vk_attention_prefill_coopmat_matches_batch ok 
+tests::vk_attention_prefill_matches_batch FAIL(101) attention_prefill mismatch nh=16 nkv=4 hd=128 pos0=37 ntok=75 sw=0 softcap=0: max err 0.027926259
+tests::vk_attention_wide_matches_cpu ok 
+tests::vk_canvas_sample_and_soft_embedding ok 
+tests::vk_context_create_drop_twice ok 
+tests::vk_context_init_bench ignored 
+tests::vk_copy_queue_bench ignored 
+tests::vk_decode_shapes_bench ignored 
+tests::vk_dflash_attn_matches_cpu ok 
+tests::vk_dflash_topk16_matches_cpu ok 
+tests::vk_download_bench ignored 
+tests::vk_elementwise_rope_embed_and_paged_attention FAIL(101) assertion failed: (out_cpu[i] - out_gpu[i]).abs() < 1e-4
+tests::vk_embed_batch_matches_single ok 
+tests::vk_held_attention_merges_match_bitwise ok 
+tests::vk_inkling_attn_prefill_matches_batch ok 
+tests::vk_inkling_shaders_match_cpu ok 
+tests::vk_kv_layout_attention_matches_rounded_reference FAIL(101) nh 8 nkv 2 hd 128 pos0 37 batch 1: max abs error 0.53399557 (layout Q8)
+tests::vk_m4_hybrid_shortconv_and_deltanet_match_cpu FAIL(101) deltanet[1]: cpu=0.001960971 gpu=0.0064112525
+tests::vk_mamba2_conv_scan_match_cpu FAIL(101) mamba2 nh=8 hd=64 ds=128 [0]: cpu=0.031826355 gpu=0.028270546
+tests::vk_mamba2_scan_bench ignored 
+tests::vk_matvec_batch_matches_single_bitwise ok 
+tests::vk_mla_attention_rows_match_single_bitwise ok 
+tests::vk_mla_attn_prefill_bench ignored 
+tests::vk_mla_attn_prefill_matches_split FAIL(101) mla flash pos=0 idx=16384: 0.297077 vs 0.10388105
+tests::vk_mla_mha_prefill_bench ignored 
+tests::vk_mla_mha_prefill_matches_reference ok 
+tests::vk_moe_topk_softmax_matches_cpu FAIL(101) token 0 w[0]: 0.1674197 vs 0.14836915
+tests::vk_paired_attention_matches_single_bitwise ok 
+tests::vk_qmm_grouped_bench ignored 
+tests::vk_qmm_grouped_matches_qmv FAIL(101) grouped(list) Q4K mmq=false idx=1: 181.9523 vs -77.09805
+tests::vk_qmm_int8_matches_qmv FAIL(101) int8 qmm vs qmv mismatch for Q4K idx=7: -384.20615 vs 458.7869
+tests::vk_qmm_matches_qmv FAIL(101) qmm vs qmv mismatch for Q4K idx=0: qmm=-434.31897 qmv=-1780.3062
+tests::vk_qmm_tiled_bench ignored 
+tests::vk_qmm_tiled_matches_qmv FAIL(101) tiled qmm vs qmv mismatch for Q4K k=512 m=70 idx=0: qmm=-170.4192 qmv=-423.21277
+tests::vk_qmv_all_types_match_cpu FAIL(101) F32 k 512 row 0: cpu=1.4649048 gpu=4.968873 err=3.5039682
+tests::vk_qmv_id_matches_classic FAIL(139) 
+tests::vk_qmv_int8_matches_classic FAIL(101) int8 qmv Q4K batch=1 idx=1: -49.37977 vs 528.20667
+tests::vk_qmv_multi_matches_classic FAIL(101) qmv_multi Q4K batch=1 idx=0: -47.85882 vs 246.16797
+tests::vk_qwen4_attn_sparse_all_blocks_equals_dense FAIL(101) max abs difference 0.12772673
+tests::vk_qwen4_attn_sparse_bench ignored 
+tests::vk_qwen4_indexer_matches_cpu FAIL(101) assertion `left == right` failed: token 0 selection
+tests::vk_recurrent_batch_matches_cpu ok 
+tests::vk_rms_norm_quant_matches_plain ok 
+tests::vk_row_tiled_matvec_matches_single_bitwise ok 
+tests::vk_small_batch_bench ignored 
+tests::vk_split_decode_attention_matches_cpu FAIL(101) (nh 16, nkv 2, hd 128, pos 700): max err 0.021649186
+tests::vk_vision_down_matmul_large_activations ignored 
+tests::vk_vision_encoder_ops_are_deterministic ignored 
+tests::vk_vision_encoder_ops_at_large_n ignored 

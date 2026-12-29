@@ -1,0 +1,10 @@
+51348296ae06958cf28696594a49c5d9c88b672f 8db48f55231c7fc38879c2a1257cbcd228a6f7f7 origin/pe/fundacao-a05, pe/fundacao-a05
+469572e9fec41c7ccc2be061231d78f22b03bacf 85f482fa21e1ec77e378e301c9f675b44dda0f24 HEAD -> pe/fundacao-a06
+65a42f5dbd930df7baee55bf54ea113a0d0e086a42a33bd1c45e0b735264272c  Polaris-PE-A05.zip
+1ef2676466c47e5a3f046d2c3143958f8dbdc0a5ab38dc167b1b7d9e4214dcf5  a05/PE-A05.bundle
+cd043535d636a23bd383226dbfd6691faea1a1aa22e2b9bd42f9136c4d50cf02  upload/Polaris-Monitor-INT1(1).zip
+a5bd06b5fbfd847de6aee2bc97854123513723fd6c6d329fb1cfde463379a350  upload/RELATORIO-Q-INT1(1).md
+2e0bfc62021290cfb403482242224b9015fd748f3a274e7dd0a7c91a4f09ae6d  upload/Polaris-PE-MAT-02-entrega(1).zip
+cb74ab6f23cf11641cbe35137644bf08409b34541352f92d455b378071a0af45  project_sources/22-Polaris-MD-v1.25.zip
+bec52840e21f36eb1b24274ab02236af4f91cca5f6a460af1f4cbe4a13660915  coord6.csv
+a6b10b1d20437e0f2aabdf854658bdd218bce8d33937e5f64574d84d4ed627bc  mon6/Polaris-Monitor-INT1/monitor/evidencia/int1/attach/attach_accounted.diff

@@ -1,0 +1,124 @@
+   Compiling ocak-federation v0.19.0 (/home/claude/w/lab/crates/ocak-federation)
+   Compiling ocak-server v0.19.0 (/home/claude/w/lab/crates/ocak-server)
+    Finished `test` profile [unoptimized] target(s) in 25.90s
+     Running unittests src/lib.rs (/home/claude/w/tgt/debug/deps/ocak_server-8e1e9d038057cf98)
+
+running 115 tests
+test batch::tests::abandoned_worker_permits_a_new_owner ... ok
+test batch::tests::idle_timer_is_single_use ... ok
+test batch::tests::overlap_window_is_sticky_but_expires ... ok
+test batch::tests::stale_timer_cannot_claim_a_later_idle_period ... ok
+test batch::tests::submit_cancels_an_expired_timer_before_engine_lock ... ok
+test documents::file_checks::extract_files ... ignored, needs OCAK_DOC_CHECK
+test documents::hostile::documents_damaged_files_fail_cleanly ... ok
+test documents::hostile::documents_fuzz ... ignored, long: OCAK_FUZZ_SEED, OCAK_FUZZ_ITERS
+test documents::hostile::documents_hostile_pdf_one ... ignored, names each file before reading it
+test documents::hostile::documents_hostile_pdfs_fail_cleanly ... ok
+test documents::hostile::documents_pdf_loops_keep_their_text ... ok
+test documents::html::tests::html_becomes_text ... ok
+test documents::html::tests::many_skipped_tags_take_linear_time_and_uppercase_tags_work ... ok
+test documents::legacy::tests::damaged_files_do_not_panic ... ok
+test documents::legacy::tests::deeply_nested_fields_are_linear_and_keep_their_results ... ok
+test documents::legacy::tests::excel_workbook ... ok
+test documents::legacy::tests::old_and_protected_files_are_refused_with_a_reason ... ok
+test documents::legacy::tests::powerpoint_presentation ... ok
+test documents::legacy::tests::word_document ... ok
+test documents::office::tests::cell_references_stay_within_excels_columns ... ok
+test documents::pdfimg::tests::damaged_pdfs_do_not_panic ... ok
+test documents::pdfimg::tests::fax_jbig2_and_jpx_scans_are_refused_by_name ... ok
+test documents::pdfimg::tests::inflating_streams_are_refused_before_they_are_expanded ... ok
+test documents::pdfimg::tests::inherited_resources_forms_and_the_largest_image ... ok
+test documents::pdfimg::tests::jpeg_scans_pass_through_untouched ... ok
+test documents::pdfimg::tests::page_cap_and_total ... ok
+test documents::pdfimg::tests::raw_pixels_come_out_exactly ... ok
+test documents::rtf::tests::rtf_becomes_text ... ok
+test documents::tests::a_pdf_with_a_text_layer_is_not_a_scan ... ok
+test documents::tests::legacy_office_files_are_read_through_extract ... ok
+test documents::tests::scanned_pdf_becomes_page_images_for_a_vision_model ... ok
+test documents::tests::scanned_pdf_in_an_anthropic_document_block_gives_anthropic_image_blocks ... ok
+test documents::tests::scanned_pdf_pages_share_the_image_limit_with_the_request ... ok
+test documents::tests::short_text_pdfs_are_not_mistaken_for_scans ... ok
+test documents::tests::text_docx_and_parts_become_text ... ok
+test documents::xml::tests::tokens_attrs_and_entities ... ok
+test documents::zip::tests::resolves_relative_targets ... ok
+test documents::zip::tests::the_entries_of_one_archive_share_an_inflate_budget ... ok
+test hf::tests::file_names_cannot_leave_the_models_directory ... ok
+test hf::tests::jobs_survive_a_restart_as_interrupted ... ok
+test hf::tests::model_stem_groups_quantizations_of_one_model ... ok
+test hf::tests::names_quants_and_repos ... ok
+test hf::tests::split_models_are_grouped_by_directory_prefix_and_count ... ok
+test reasoning::tests::gemma_thinking_channel_splits_in_both_splitters ... ok
+test reasoning::tests::inkling_stream_never_leaks_the_tool_call ... ok
+test reasoning::tests::inkling_tool_call_message_is_not_reasoning ... ok
+test reasoning::tests::mistral_think_brackets_split_in_both_splitters ... ok
+test reasoning::tests::splits_and_streams_harmony_messages ... ok
+test reasoning::tests::splits_muse_messages ... ok
+test reasoning::tests::splits_qwen_xing_and_inkling_reasoning ... ok
+test reasoning::tests::streams_muse_messages ... ok
+test routes::attachments::tests::ids_and_eviction ... ok
+test routes::audio::tests::multipart_fields_ignore_file_bytes ... ok
+test routes::audio::tests::multipart_file_finds_the_upload_and_its_extension ... ok
+test routes::audio::tests::streamed_wav_extent_stops_at_the_part_boundary ... ok
+test routes::audio::tests::transcript_formats ... ok
+test routes::chats::tests::chat_id_validation_blocks_traversal ... ok
+test starter::tests::built_in_headers_answer_like_the_files ... ok
+test starter::tests::built_in_headers_parse ... ok
+test starter::tests::picks_suit_the_pc ... ok
+test state::pe_aud::aud_shutdown_has_no_bound ... ok
+test state::transition_tests::cancelled_request_cannot_release_an_admitted_load ... ok
+test state::transition_tests::estimated_load_never_wraps ... ok
+test tests::a_split_model_is_one_catalog_entry_and_is_deleted_whole ... ok
+test tests::attachments_round_trip_by_content_hash ... ok
+test tests::chat_with_images_native_qwen3vl ... ok
+test tests::chat_with_images_native_qwen3vl_hip ... ok
+test tests::delete_model_removes_only_the_exact_file ... ok
+test tests::document_estimate_counts_without_loading_the_model ... ok
+test tests::draft_choice_resolution_from_presets ... ok
+test tests::end_to_end_openai_anthropic_embeddings_radix_kv_and_warm_sleep ... ok
+test tests::gemma4_template_renders_native_tool_turns ... ok
+test tests::image_parts_and_seed_helpers ... ok
+test tests::loopback_host_and_origin_are_strict ... ok
+test tests::loopback_large_bodies_reach_handlers ... ok
+test tests::loopback_security_middleware_enforces_host_and_auth ... ok
+test tests::loopback_upstream_relay_forwards_fields_and_restreams ... ok
+test tests::named_tool_choice_must_reference_a_declared_tool ... ok
+test tests::openai_json_schema_is_enforced ... ok
+test tests::openai_logprobs ... ok
+test tests::openai_seed_n_and_unsupported_inputs ... ok
+test tests::prompts_render_with_the_template_of_the_requested_model ... ok
+test tests::slow_sse_does_not_stall_batch_and_swap_queues_cleanly ... ok
+test tools::tests::a_call_wrapped_twice_still_parses ... ok
+test tools::tests::atem_calls_parse_with_schema_types ... ok
+test tools::tests::gate_holds_back_a_bare_qwen_xml_call ... ok
+test tools::tests::gcml_calls_parse_with_their_types ... ok
+test tools::tests::gemma_calls_parse_the_models_argument_syntax ... ok
+test tools::tests::harmony_calls_parse_and_detect ... ok
+test tools::tests::inkling_calls_parse_and_history_renders_natively ... ok
+test tools::tests::json_repair_fixes_the_slips_seen_in_agent_runs ... ok
+test tools::tests::lfm_python_calls_round_trip ... ok
+test tools::tests::malformed_string_arguments_stay_text ... ok
+test tools::tests::minicpm5_xml_tool_call_and_cdata_parse ... ok
+test tools::tests::named_prefill_parses_as_a_call ... ok
+test tools::tests::qwen35_history_matches_the_models_template ... ok
+test tools::tests::qwen_xml_calls_parse_canonical_and_deviating_forms ... ok
+test tools::tests::qwen_xml_history_and_tools_block_use_the_models_layout ... ok
+test tools::tests::qwen_xml_reply_with_several_or_sloppily_wrapped_blocks ... ok
+test tools::tests::spark_arg_key_calls_parse ... ok
+test tools::tests::strict_tool_schema_enforcement ... ok
+test tools::tests::tool_call_gate_streams_text_before_the_tag_only ... ok
+test tools::tests::tool_call_roundtrip_and_parsing ... ok
+test tools::tests::tool_choice_parsing_and_filtering ... ok
+test tools::tests::tool_tags_in_history_tokenize_as_added_tokens ... ok
+test tools::tests::unclosed_final_call_is_accepted_only_when_complete ... ok
+test tools::tests::xing_calls_parse_with_schema_typed_values ... ok
+test tools::tests::xing_history_is_structured_and_renders_natively ... ok
+test tools::tests::zyphra_calls ... ok
+test vision::tests::audio_parts_keep_their_place_among_images ... ok
+test vision::tests::damaged_images_fail_cleanly ... ok
+test vision::tests::extracts_and_decodes_openai_and_anthropic_images ... ok
+test vision::tests::rejects_remote_urls_bad_data_and_garbage ... ok
+test vision::tests::rejects_unknown_and_unreadable_audio ... ok
+test vision::tests::tool_result_images_come_first_when_results_lead ... ok
+
+test result: ok. 112 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 46.24s
+

@@ -1,0 +1,8 @@
+﻿id,severidade,localizacao,evidencia,origem,criterio_resolucao
+PE3-01,Média,polaris/int1_gate.py close,demonstrado: aud-int1-recibo.log,A06,recibo de outra execução é recusado
+PE3-02,Média,Monitor interop/host_sink.rs attach_accounted,demonstrado: aud-int1-adaptadores.log,Monitor INT1,panic no Drop dá complete=false
+PE3-03,Média,Monitor interop/host_sink.rs Closing,demonstrado: aud-int1-cancelamento.log,Monitor INT1; contrato anterior ao A06,recusa do produtor impede complete
+PE3-04,Baixa,Monitor interop/host_sink.rs close,demonstrado: aud-int1-adaptadores.log,Monitor INT1,zero tentativas dá complete=false
+PE3-05,Baixa,ocak-server/src/state.rs shutdown,demonstrado: aud-shutdown.log,A06,encerramento com prazo sem libertar recursos incertos
+PE3-06,Baixa,ocak-server/src/state.rs ensure_asr_locked,estático,mitigação A06 incompleta,quarentena preservada
+PE3-07,Baixa,ocak-server/src/state.rs prepare_images,estático,herdado (A05),só retira a mesma instância
