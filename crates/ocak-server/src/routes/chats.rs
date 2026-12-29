@@ -72,6 +72,13 @@ pub(crate) async fn chat_put(State(st): State<Arc<AppState>>, AxPath(id): AxPath
         Ok(v) if v.is_object() => v,
         _ => return err(StatusCode::BAD_REQUEST, "invalid JSON chat object"),
     };
+    #[derive(serde::Deserialize)]
+    struct Identity { id: String }
+    // Parse the original bytes as well. A Value alone silently collapses
+    // duplicate id keys, letting an ambiguous document reach storage.
+    if !matches!(serde_json::from_slice::<Identity>(&body), Ok(v) if v.id == id) {
+        return err(StatusCode::BAD_REQUEST, "chat id in body must match the URL id");
+    }
     let bytes = match serde_json::to_vec(&parsed) {
         Ok(b) => b,
         Err(e) => return err(StatusCode::BAD_REQUEST, &e.to_string()),
@@ -139,5 +146,29 @@ mod tests {
         assert!(!valid_chat_id("../etc/passwd"));
         assert!(!valid_chat_id("a/b"));
         assert!(!valid_chat_id("a.json"));
+    }
+    #[tokio::test]
+    async fn put_rejects_a_chat_id_that_differs_from_the_url() {
+        let dir = std::env::temp_dir().join(format!("ocak-chats-id-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            ..Default::default()
+        });
+        for body in [br#"{"id":"other"}"#.as_slice(), br#"{"title":"missing id"}"#.as_slice(), br#"{"id":"other","id":"wanted"}"#.as_slice()] {
+            let resp = chat_put(State(state.clone()), AxPath("wanted".into()), Bytes::from(body.to_vec())).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+        assert!(!dir.join(".ocak-chats").join("wanted.json").exists());
+        let resp = chat_put(
+            State(state),
+            AxPath("wanted".into()),
+            Bytes::from_static(br#"{"id":"wanted","title":"ok"}"#),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(dir.join(".ocak-chats").join("wanted.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
