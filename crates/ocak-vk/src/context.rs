@@ -75,6 +75,7 @@ pub struct VkContext {
     pub(crate) q8_scratch: vk::Buffer,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
+    transition: Mutex<Option<Window>>,
     pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
     charged: std::sync::atomic::AtomicBool,
     pub(crate) health: std::sync::atomic::AtomicU8,
@@ -1028,6 +1029,7 @@ impl VkContext {
                 attn_scratch_mem,
                 q8_scratch,
                 q8_scratch_mem,
+                transition: Mutex::new(None),
                 lifetimes: Mutex::new(Default::default()),
                 health: std::sync::atomic::AtomicU8::new(0),
                 copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
@@ -1116,14 +1118,14 @@ impl VkContext {
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
         self.check_health()?;
         let size = bytes.max(16);
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         Ok(Buffer {
@@ -1131,6 +1133,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         })
     }
 
@@ -1142,21 +1145,22 @@ impl VkContext {
         let size = (data.len() as u64).max(16);
         if self.is_amd_apu() {
             let direct = unsafe {
-                alloc_raw_buffer(
+                alloc_tracked(
                     &self.device,
                     &self.mem_props,
                     size,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                     vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    &self.share_families,
+                    &self.share_families, Some(self),
                 )
             };
-            if let Ok((buf, mem)) = direct {
+            if let Ok((buf, mem, allocation)) = direct {
                 let buffer = Buffer {
                     ctx: Arc::clone(self),
                     buf,
                     mem,
                     size,
+                    allocation,
                 };
                 unsafe {
                     if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
@@ -1176,14 +1180,14 @@ impl VkContext {
     pub fn create_gtt_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
         self.check_health()?;
         let size = bytes.max(16);
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         Ok(Buffer {
@@ -1191,6 +1195,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         })
     }
 
@@ -1200,13 +1205,13 @@ impl VkContext {
         self.check_health()?;
         let size = (data.len() as u64).max(16);
         unsafe {
-            let (buf, mem) = alloc_raw_buffer(
+            let (buf, mem, allocation) = alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?;
             // Own the allocation first so a failing map frees it (Buffer's Drop) instead of leaking.
             let buffer = Buffer {
@@ -1214,6 +1219,7 @@ impl VkContext {
                 buf,
                 mem,
                 size,
+                allocation,
             };
             let ptr = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? as *mut u8;
             par_copy(data.as_ptr(), ptr, data.len());
@@ -1230,14 +1236,14 @@ impl VkContext {
         if size > isize::MAX as u64 {
             return Err(VkError::InvalidCopy("shared mapping exceeds Rust slice limit"));
         }
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         let buffer = Buffer {
@@ -1245,6 +1251,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         };
         let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
         Ok(SharedBuffer {
@@ -1736,4 +1743,83 @@ impl VkContext {
             Some(format!("{:04x}:{:02x}:{:02x}.{}", pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function))
         }
     }
+}
+
+// Short synchronous resize window, owned by this exact logical device. Debits
+// are irreversible until scope exit, including failed attempts. Neither Drop
+// nor a change in reported usage can mint credit during a transition.
+#[derive(Debug)]
+struct Window {
+    heaps: Vec<(bool, u64)>,
+    physical: Option<u64>,
+}
+
+impl Window {
+    fn debit(&mut self, heap: usize, bytes: u64) -> Option<()> {
+        let (local, room) = self.heaps.get_mut(heap)?;
+        let after = room.checked_sub(bytes)?;
+        if *local {
+            if let Some(total) = &mut self.physical {
+                *total = total.checked_sub(bytes)?;
+            }
+        }
+        *room = after;
+        Some(())
+    }
+}
+
+#[must_use]
+pub struct AllocationWindow<'a>(&'a VkContext);
+
+impl Drop for AllocationWindow<'_> {
+    fn drop(&mut self) {
+        *self.0.transition.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+impl VkContext {
+    /// Serialise cooperating transitions. All concurrent ordinary buffer
+    /// allocations on this context also pay the actual selected heap.
+    pub fn allocation_window(&self, floor: u64, physical: Option<u64>) -> Result<AllocationWindow<'_>, VkError> {
+        self.check_health()?;
+        let mut slot = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err(VkError::InvalidCopy("memory transition busy"));
+        }
+        // Verify extension support before chaining the budget structure.
+        self.local_heap_budget().ok_or(VkError::InvalidCopy("no local heap budget"))?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self._phys, &mut props); }
+        let mp = props.memory_properties;
+        let heaps = mp.memory_heaps[..mp.memory_heap_count as usize].iter().enumerate().map(|(i,h)| {
+            let local = h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            let room = budget.heap_budget[i].min(h.size).saturating_sub(budget.heap_usage[i]);
+            (local, if local { room.saturating_sub(floor) } else { room })
+        }).collect();
+        *slot = Some(Window { heaps, physical: physical.map(|n| n.saturating_sub(floor)) });
+        Ok(AllocationWindow(self))
+    }
+
+    pub(crate) fn debit_transition(&self, heap: usize, bytes: u64) -> Result<(), VkError> {
+        let mut slot = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(window) = slot.as_mut() {
+            window.debit(heap, bytes).ok_or(VkError::InvalidCopy("heap transition limit"))?;
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn transition_debits_actual_heap_and_never_credits_drop() {
+    let mut w = Window { heaps: vec![(true, 20), (false, 200), (true, 30)], physical: Some(25) };
+    assert_eq!(w.debit(0, 21), None);
+    assert_eq!(w.debit(1, 200), Some(()));
+    assert_eq!(w.debit(0, 20), Some(()));
+    assert_eq!(w.debit(2, 6), None);
+    assert_eq!(w.heaps[2].1, 30);
+    assert_eq!(w.debit(2, 5), Some(()));
+    assert_eq!(w.debit(0, 1), None);
+    assert_eq!(w.debit(3, 0), None);
+    assert_eq!(w.debit(1, u64::MAX), None);
 }

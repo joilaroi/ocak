@@ -24,6 +24,19 @@ pub(crate) unsafe fn alloc_raw_buffer(
     flags: vk::MemoryPropertyFlags,
     families: &[u32],
 ) -> Result<(vk::Buffer, vk::DeviceMemory), VkError> {
+    let (b, m, _) = alloc_tracked(dev, mp, size, usage, flags, families, None)?;
+    Ok((b, m))
+}
+
+pub(crate) unsafe fn alloc_tracked(
+    dev: &Device,
+    mp: &vk::PhysicalDeviceMemoryProperties,
+    size: u64,
+    usage: vk::BufferUsageFlags,
+    flags: vk::MemoryPropertyFlags,
+    families: &[u32],
+    owner: Option<&VkContext>,
+) -> Result<(vk::Buffer, vk::DeviceMemory, Option<(usize, u64)>), VkError> {
     // 16 bytes of tail padding: shaders read packed bytes as 32-bit words and may touch the word
     // after the last byte they use (e.g. `bytes4` in dequant_i8.glsl at the end of a tensor).
     // Descriptors bind WHOLE_SIZE, so the padding is in range.
@@ -40,6 +53,13 @@ pub(crate) unsafe fn alloc_raw_buffer(
         dev.destroy_buffer(buf, None);
         return Err(VkError::NoMemoryType);
     };
+    let heap = mp.memory_types[mem_type as usize].heap_index as usize;
+    if let Some(ctx) = owner {
+        if let Err(e) = ctx.debit_transition(heap, req.size) {
+            dev.destroy_buffer(buf, None);
+            return Err(e);
+        }
+    }
     // Out-of-memory here is routine (VRAM -> GTT fallback), so release the buffer on failure.
     let mem = match dev.allocate_memory(
         &vk::MemoryAllocateInfo::default()
@@ -58,7 +78,7 @@ pub(crate) unsafe fn alloc_raw_buffer(
         dev.free_memory(mem, None);
         return Err(e.into());
     }
-    Ok((buf, mem))
+    Ok((buf, mem, Some((heap, req.size))))
 }
 
 pub struct Buffer {
@@ -66,9 +86,15 @@ pub struct Buffer {
     pub(crate) buf: vk::Buffer,
     pub(crate) mem: vk::DeviceMemory,
     pub(crate) size: u64,
+    pub(crate) allocation: Option<(usize, u64)>,
 }
 
 impl Buffer {
+    /// Actual selected heap and VkMemoryRequirements::size. Borrowed handles carry no charge.
+    pub fn allocation_on(&self, owner: &VkContext) -> Option<(usize, u64)> {
+        if std::ptr::eq(self.ctx.as_ref(), owner) { self.allocation } else { None }
+    }
+
     pub fn size(&self) -> u64 {
         self.size
     }
