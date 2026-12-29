@@ -38,4 +38,3 @@ async function run(chats, remote, source=src) {
   }
   console.log('PASS production loadServerChats, 7 scenarios, 2 mutants');
 })().catch(e=>{ console.error(e);process.exitCode=1; });
-

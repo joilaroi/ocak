@@ -52,4 +52,3 @@ def verify(context, plan, lines, outer, *, opening_pin, receipt_pin, delivery=No
         need(hashlib.sha256(delivery).hexdigest() == sha(delivery_pin), "delivery pin")
     result = close(lines, bindings, seal["receipt"], None if delivery is None else load(delivery))
     return dict(result, authenticated=False, freshness_proved=False)
-

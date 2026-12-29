@@ -85,4 +85,3 @@ if __name__ == "__main__":
     v[3]["lines"] = 0
     refuse(v,"coverage")
     print("PASS 3 positive, 13 negative. Synthetic producer and witness only.")
-
