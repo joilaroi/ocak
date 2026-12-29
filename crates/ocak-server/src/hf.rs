@@ -521,9 +521,10 @@ fn launch(st: &Arc<AppState>, repo: &str, files: Vec<JobFile>) -> Result<Value, 
             std::fs::metadata(part_path(&f.dest)).map(|m| m.len().min(f.size)).unwrap_or(0)
         }
     };
-    let need: u64 = files.iter().map(|f| f.size - have(f)).sum();
+    let need = files.iter().try_fold(0u64, |sum, f| sum.checked_add(f.size - have(f)))
+        .ok_or("download size overflow")?;
     if let Some(free) = free_bytes(&dir) {
-        if need + (1 << 30) > free {
+        if need.checked_add(1 << 30).is_none_or(|n| n > free) {
             return Err(format!(
                 "not enough disk space: {:.1} GB needed, {:.1} GB free",
                 need as f64 / 1e9,
@@ -616,39 +617,63 @@ fn run(st: &Arc<AppState>, job: &Arc<Job>) {
     tracing::info!(repo = %job.repo, models = n, "download finished, catalog rescanned");
 }
 
-fn file_sha256(path: &Path) -> Option<String> {
+// A missing file may be fetched. Unknown identity, I/O errors and
+// mismatches are distinct refusals. No automatic deletion or replacement.
+fn existing_valid(f: &JobFile) -> Result<bool, String> {
     use sha2::{Digest, Sha256};
-    let mut r = std::fs::File::open(path).ok()?;
+    let expected = f.sha256.as_deref().filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| format!("{}: missing or invalid SHA-256", f.name))?;
+    let meta = match std::fs::symlink_metadata(&f.dest) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: metadata: {e}", f.name)),
+    };
+    if !meta.is_file() || meta.len() != f.size {
+        return Err(format!("{}: destination conflict, preserved", f.name));
+    }
+    let mut r = std::fs::File::open(&f.dest).map_err(|e| format!("{}: open: {e}", f.name))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = r.read(&mut buf).ok()?;
-        if n == 0 {
-            break;
-        }
+        let n = r.read(&mut buf).map_err(|e| format!("{}: read: {e}", f.name))?;
+        if n == 0 { break; }
         h.update(&buf[..n]);
     }
-    Some(format!("{:x}", h.finalize()))
+    if !format!("{:x}", h.finalize()).eq_ignore_ascii_case(expected) {
+        return Err(format!("{}: existing checksum mismatch, preserved", f.name));
+    }
+    Ok(true)
 }
 
-/// Downloads one file to `<dest>.part` (resuming a partial one), checks size and SHA-256, renames it into place.
+/// Install only at an unoccupied name. No clobber fallback on filesystems
+/// without hard links. Requires a private, single-writer staging directory.
+fn install_part(part: &Path, dest: &Path, cancel: &AtomicBool) -> Result<(), String> {
+    std::fs::OpenOptions::new().write(true).open(part).and_then(|f| f.sync_all())
+        .map_err(|e| format!("part sync: {e}"))?;
+    if cancel.load(Ordering::Acquire) { return Err("cancelled".into()); }
+    std::fs::hard_link(part, dest).map_err(|e| format!("install without replacement failed: {e}"))?;
+    std::fs::remove_file(part).map_err(|e| format!("installed, staging cleanup failed: {e}"))
+}
+
 fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    if std::fs::metadata(&f.dest).ok().is_some_and(|m| m.len() == f.size) {
-        // Same size is not proof: a corrupt or different file of that size would never be fetched again. Hugging Face
-        // publishes the digest of GGUF files, so check it.
-        match &f.sha256 {
-            Some(want) if file_sha256(&f.dest).as_deref() != Some(want.as_str()) => {
-                let _ = std::fs::remove_file(&f.dest);
-            }
-            _ => return Ok(()), // already downloaded
-        }
-    }
+    if existing_valid(f)? { return Ok(()); }
     if let Some(d) = f.dest.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let part = part_path(&f.dest);
-    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+    let mut have = match std::fs::symlink_metadata(&part) {
+        Ok(m) if m.is_file() => {
+            #[cfg(unix)]
+            if std::os::unix::fs::MetadataExt::nlink(&m) != 1 {
+                return Err("shared staging file".into());
+            }
+            m.len()
+        }
+        Ok(_) => return Err("invalid staging object".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(format!("part metadata: {e}")),
+    };
     if have > f.size {
         have = 0;
     }
@@ -749,6 +774,9 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
             };
             stalled = 0;
             let n = buf.len();
+            if n as u64 > f.size - have {
+                return Err("the server sent more data than the file size".into());
+            }
             file.write_all(&buf[..n]).map_err(|e| format!("write failed: {e}"))?;
             hasher.update(&buf[..n]);
             have += n as u64;
@@ -774,18 +802,15 @@ fn fetch(job: &Job, f: &JobFile, base: u64) -> Result<(), String> {
     *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Verifying;
     if let Some(want) = &f.sha256 {
         let got = format!("{:x}", hasher.finalize());
-        if &got != want {
+        if !got.eq_ignore_ascii_case(want) {
             let _ = std::fs::remove_file(&part);
             return Err(format!("{}: checksum mismatch, the file was discarded", f.name));
         }
     }
-    // On disk before it gets its name, so a power loss cannot leave a damaged file that looks complete.
-    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(&part) {
-        let _ = file.sync_all();
+    if std::fs::metadata(&part).map_err(|e| e.to_string())?.len() != f.size {
+        return Err("staged size changed".into());
     }
-    *job.state.lock().unwrap_or_else(|e| e.into_inner()) = JobState::Running;
-    std::fs::rename(&part, &f.dest).map_err(|e| format!("rename failed: {e}"))?;
-    Ok(())
+    install_part(&part, &f.dest, &job.cancel)
 }
 
 fn job_json(j: &Job) -> Value {
@@ -1131,4 +1156,29 @@ mod tests {
         assert_eq!(model_id("m-Q4-00001-of-00002.gguf"), "m-Q4");
         assert_eq!(model_id("m-F16.gguf"), "m-F16");
     }
+}
+
+#[test]
+fn pe_hf_existing_and_late_conflict_are_non_destructive() {
+    use sha2::{Digest, Sha256};
+    let dir = std::env::temp_dir().join(format!("pe-no-clobber-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let mut f = JobFile { path: "x".into(), name: "x".into(), dest: dir.join("x"),
+        size: 3, sha256: Some(format!("{:x}", Sha256::digest(b"abc"))) };
+    let part = part_path(&f.dest);
+    assert!(!existing_valid(&f).unwrap());
+    std::fs::write(&part, b"abc").unwrap();
+    assert!(install_part(&part, &f.dest, &AtomicBool::new(true)).is_err());
+    assert!(!f.dest.exists());
+    std::fs::write(&f.dest, b"xyz").unwrap();
+    assert!(existing_valid(&f).unwrap_err().contains("checksum mismatch"));
+    assert!(install_part(&part, &f.dest, &AtomicBool::new(false)).is_err());
+    assert_eq!(std::fs::read(&f.dest).unwrap(), b"xyz");
+    std::fs::remove_file(&f.dest).unwrap();
+    install_part(&part, &f.dest, &AtomicBool::new(false)).unwrap();
+    assert!(existing_valid(&f).unwrap());
+    f.sha256 = None;
+    assert!(existing_valid(&f).is_err());
+    assert_eq!(std::fs::read(&f.dest).unwrap(), b"abc");
+    std::fs::remove_dir_all(dir).unwrap();
 }
