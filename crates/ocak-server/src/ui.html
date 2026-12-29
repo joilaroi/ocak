@@ -1186,7 +1186,13 @@ async function loadServerChats() {
     if (!current() && chats.length) currentId = chats[0].id;
     saveChats(false);
     renderList(); renderThread(); renderContextMeter();
-    for (const c of toPush.slice(0, 25)) syncChatToServer(c);
+    const survivors = new Set(chats);
+    let remaining = 25;
+    for (const c of toPush) {
+      if (!survivors.delete(c)) continue;
+      syncChatToServer(c);
+      if (--remaining === 0) break;
+    }
   } catch {}
 }
 function saveChats(syncCurrent = true) {
