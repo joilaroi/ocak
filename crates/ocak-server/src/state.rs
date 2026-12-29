@@ -669,6 +669,16 @@ impl AppState {
         n
     }
 
+    /// Administrative routes require one canonical, case-sensitive id.
+    /// No aliases, filename transformations, paths or discovery fallback.
+    pub(crate) fn administrative_model(&self, id: &str) -> Option<CatalogEntry> {
+        if id.is_empty() || id.trim() != id { return None; }
+        let catalog = self.catalog();
+        let mut hits = catalog.iter().filter(|e| e.id == id && !e.is_mmproj);
+        let hit = hits.next()?;
+        hits.next().is_none().then(|| hit.clone())
+    }
+
     pub fn find_model(&self, id: &str) -> Option<CatalogEntry> {
         let clean = id.trim().trim_end_matches(".gguf");
         if clean.trim().is_empty() { return None; }

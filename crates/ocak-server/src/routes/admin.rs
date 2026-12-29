@@ -42,7 +42,7 @@ pub(crate) async fn ocak_events(State(st): State<Arc<AppState>>) -> Sse<impl fut
 }
 
 pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let Some(entry) = st.find_model(&id) else {
+    let Some(entry) = st.administrative_model(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": "model not found" }))).into_response();
     };
     let res = if ocak_gguf::catalog::is_speech_arch(&entry.arch) {
@@ -59,7 +59,7 @@ pub(crate) async fn ocak_load(State(st): State<Arc<AppState>>, AxPath(id): AxPat
 }
 
 pub(crate) async fn ocak_sleep(State(st): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> Response {
-    let Some(entry) = st.find_model(&id) else {
+    let Some(entry) = st.administrative_model(&id) else {
         return (StatusCode::NOT_FOUND, Json(json!({ "error": format!("unknown model '{id}'") }))).into_response();
     };
     st.sleep_model(&entry.id).await;

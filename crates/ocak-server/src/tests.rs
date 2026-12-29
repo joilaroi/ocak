@@ -1300,3 +1300,33 @@ async fn prompts_render_with_the_template_of_the_requested_model() {
         (4096, 131072, 0)
     );
 }
+
+#[tokio::test]
+async fn legacy_model_routes_need_the_whole_id() {
+    let dir = std::env::temp_dir().join(format!("ocak-legacy-model-lookup-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    tiny_gguf(&dir.join("alpha-Q4.gguf"));
+    tiny_gguf(&dir.join("beta-Q4.gguf"));
+    let app = build_router(AppState::new(ServerConfig {
+        models_dirs: vec![dir.clone()],
+        backend: BackendKind::CpuAvx2,
+        ..Default::default()
+    }));
+    // A part of a model's name must not load or sleep another model.
+    for op in ["load", "sleep"] {
+        let (st, body) = call(&app, "POST", &format!("/v1/ocak/models/beta/{op}"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{op}: {body}");
+    }
+    let (st, body) = call(&app, "POST", "/v1/ocak/models/alpha-Q4/sleep", None).await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(body.contains("warm_sleep"), "{body}");
+    for bad in ["ALPHA-Q4", "alpha-Q4.gguf", "Q4"] {
+        let (st, _) = call(&app, "POST", &format!("/v1/ocak/models/{bad}/sleep"), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+    }
+    // The whole id reaches the loader (the fake model then fails to load on its own path).
+    let (st, body) = call(&app, "POST", "/v1/ocak/models/alpha-Q4/load", None).await;
+    assert_ne!(st, StatusCode::NOT_FOUND, "{body}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
