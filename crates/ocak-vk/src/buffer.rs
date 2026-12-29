@@ -54,12 +54,15 @@ pub(crate) unsafe fn alloc_tracked(
         return Err(VkError::NoMemoryType);
     };
     let heap = mp.memory_types[mem_type as usize].heap_index as usize;
-    if let Some(ctx) = owner {
-        if let Err(e) = ctx.debit_transition(heap, req.size) {
+    // Keep an in-flight marker until allocation and bind (or cleanup)
+    // return. No transition mutex is held across vkAllocateMemory.
+    let _pending = match owner.map(|ctx| ctx.debit_transition(heap, req.size)).transpose() {
+        Ok(pending) => pending,
+        Err(e) => {
             dev.destroy_buffer(buf, None);
             return Err(e);
         }
-    }
+    };
     // Out-of-memory here is routine (VRAM -> GTT fallback), so release the buffer on failure.
     let mem = match dev.allocate_memory(
         &vk::MemoryAllocateInfo::default()

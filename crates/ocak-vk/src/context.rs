@@ -75,7 +75,7 @@ pub struct VkContext {
     pub(crate) q8_scratch: vk::Buffer,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
-    transition: Mutex<Option<Window>>,
+    transition: Mutex<AllocationState>,
     pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
     charged: std::sync::atomic::AtomicBool,
     pub(crate) health: std::sync::atomic::AtomicU8,
@@ -1029,7 +1029,7 @@ impl VkContext {
                 attn_scratch_mem,
                 q8_scratch,
                 q8_scratch_mem,
-                transition: Mutex::new(None),
+                transition: Mutex::new(AllocationState::default()),
                 lifetimes: Mutex::new(Default::default()),
                 health: std::sync::atomic::AtomicU8::new(0),
                 copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
@@ -1768,12 +1768,37 @@ impl Window {
     }
 }
 
+#[derive(Default)]
+struct AllocationState {
+    window: Option<Window>,
+    active: usize,
+}
+
+impl AllocationState {
+    fn idle(&self) -> bool { self.active == 0 && self.window.is_none() }
+
+    fn start(&mut self, heap: usize, bytes: u64) -> Option<()> {
+        let active = self.active.checked_add(1)?;
+        if let Some(window) = self.window.as_mut() { window.debit(heap, bytes)?; }
+        self.active = active;
+        Some(())
+    }
+}
+
+pub(crate) struct PendingAllocation<'a>(&'a VkContext);
+
+impl Drop for PendingAllocation<'_> {
+    fn drop(&mut self) {
+        self.0.transition.lock().unwrap_or_else(|e| e.into_inner()).active -= 1;
+    }
+}
+
 #[must_use]
 pub struct AllocationWindow<'a>(&'a VkContext);
 
 impl Drop for AllocationWindow<'_> {
     fn drop(&mut self) {
-        *self.0.transition.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.0.transition.lock().unwrap_or_else(|e| e.into_inner()).window = None;
     }
 }
 
@@ -1783,7 +1808,7 @@ impl VkContext {
     pub fn allocation_window(&self, floor: u64, physical: Option<u64>) -> Result<AllocationWindow<'_>, VkError> {
         self.check_health()?;
         let mut slot = self.transition.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.is_some() {
+        if !slot.idle() {
             return Err(VkError::InvalidCopy("memory transition busy"));
         }
         // Verify extension support before chaining the budget structure.
@@ -1797,16 +1822,14 @@ impl VkContext {
             let room = budget.heap_budget[i].min(h.size).saturating_sub(budget.heap_usage[i]);
             (local, if local { room.saturating_sub(floor) } else { room })
         }).collect();
-        *slot = Some(Window { heaps, physical: physical.map(|n| n.saturating_sub(floor)) });
+        slot.window = Some(Window { heaps, physical: physical.map(|n| n.saturating_sub(floor)) });
         Ok(AllocationWindow(self))
     }
 
-    pub(crate) fn debit_transition(&self, heap: usize, bytes: u64) -> Result<(), VkError> {
+    pub(crate) fn debit_transition(&self, heap: usize, bytes: u64) -> Result<PendingAllocation<'_>, VkError> {
         let mut slot = self.transition.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(window) = slot.as_mut() {
-            window.debit(heap, bytes).ok_or(VkError::InvalidCopy("heap transition limit"))?;
-        }
-        Ok(())
+        slot.start(heap, bytes).ok_or(VkError::InvalidCopy("heap transition limit"))?;
+        Ok(PendingAllocation(self))
     }
 }
 
@@ -1822,4 +1845,20 @@ fn transition_debits_actual_heap_and_never_credits_drop() {
     assert_eq!(w.debit(0, 1), None);
     assert_eq!(w.debit(3, 0), None);
     assert_eq!(w.debit(1, u64::MAX), None);
+}
+
+#[test]
+fn pe_snapshot_cannot_overtake_a_pending_allocation() {
+    let mut s = AllocationState::default();
+    assert!(s.idle());
+    s.start(0, 100).unwrap();
+    assert!(!s.idle());
+    s.active -= 1;
+    assert!(s.idle());
+    s.window = Some(Window { heaps: vec![(true, 4)], physical: None });
+    assert_eq!(s.start(0, 5), None);
+    assert_eq!(s.active, 0);
+    s.start(0, 4).unwrap();
+    s.window = None;
+    assert!(!s.idle());
 }
