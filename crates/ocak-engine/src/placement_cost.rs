@@ -129,9 +129,10 @@ pub fn uniform_slots(room: u64, layers: usize, experts: usize, largest: u64) -> 
     if layers == 0 || largest == 0 {
         return 0;
     }
-    let fixed = cache_bytes(experts, 1, largest).and_then(|b| b.checked_sub(largest + 8));
+    let Some(stride) = largest.checked_add(8) else { return 0 };
+    let fixed = cache_bytes(experts, 1, largest).and_then(|b| b.checked_sub(stride));
     let Some(left) = fixed.and_then(|f| (room / layers as u64).checked_sub(f)) else { return 0 };
-    (left / (largest + 8)).min(experts.min(128) as u64) as usize
+    (left / stride).min(experts.min(128) as u64) as usize
 }
 
 /// Validate a complete gate/up/down transfer before recording its first tensor.
@@ -156,4 +157,12 @@ fn placement_edges() {
     assert_eq!(stage_triplet([8, 4, 12], 3, [24, 12, 36], [24, 12, 36]), Some([24, 12, 36]));
     assert_eq!(stage_triplet([8, 4, 12], 3, [24, 12, 36], [24, 12, 35]), None);
     assert_eq!(stage_triplet([4, 4, u64::MAX], 4, [u64::MAX; 3], [u64::MAX; 3]), None);
+}
+
+#[test]
+fn pe_slot_stride_never_wraps() {
+    assert_eq!(uniform_slots(u64::MAX, 1, 128, u64::MAX), 0);
+    assert_eq!(uniform_slots(7344, 1, 128, 48), 121);
+    assert_eq!(uniform_slots(1200, 1, 128, 48), 12);
+    assert_eq!(uniform_slots(1199, 1, 128, 48), 11);
 }

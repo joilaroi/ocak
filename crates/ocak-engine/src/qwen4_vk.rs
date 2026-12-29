@@ -5106,6 +5106,8 @@ fn pe_snapshot() {
 
 #[derive(Default, Debug)]
 struct Transition {
+    gross: u64,
+    replacement: u64,
     release: u64,
     reinvest: u64,
     stage: u64,
@@ -5139,9 +5141,13 @@ impl PlanInputs {
                 Place::Resident => Some(size),
                 Place::Host(n) => crate::placement_cost::cache_bytes(self.experts, n, size.checked_div(self.experts as u64)?),
             };
-            c.release = c.release.checked_add(bytes(a)?)?;
-            c.reinvest = c.reinvest.checked_add(bytes(b)?)?;
+            let (x, y) = (bytes(a)?, bytes(b)?);
+            c.gross = c.gross.checked_add(x.saturating_sub(y))?;
+            c.replacement = c.replacement.checked_add(y.saturating_sub(x))?;
+            c.release = c.release.checked_add(x)?;
+            c.reinvest = c.reinvest.checked_add(y)?;
         }
+        debug_assert_eq!(c.gross as i128 - c.replacement as i128, c.release as i128 - c.reinvest as i128);
         Some(c)
     }
 }
@@ -5157,6 +5163,8 @@ fn pe_u07_actual_plans_and_absent_cache() {
     assert_eq!(old, [Place::Host(19), Place::Resident]);
     assert_eq!(new, [Place::Resident, Place::Host(0)]);
     let t = pi.exchange(&old, &new).unwrap();
+    assert_eq!(t.gross, 120*M);
+    assert_eq!(t.replacement, 109*M - 680);
     assert_eq!(t.release, 139*M + 680);
     assert_eq!(t.reinvest, 128*M);
     assert!(!t.fits(60*M, 96*M, 10*M));
@@ -5168,6 +5176,11 @@ fn pe_u07_actual_plans_and_absent_cache() {
     assert!(mono.fits(120*M + 640, 96*M, 10*M));
     assert!(!mono.fits(120*M + 639, 96*M, 10*M));
     assert!(pi.exchange(&[], &new).is_none());
+    let mut tiny = PlanInputs::new(vec![6144, 6144], 128, 6144);
+    tiny.cache_off = false;
+    tiny.min_slots = 12;
+    let x = tiny.exchange(&tiny.plan(7344).0, &tiny.plan(7328).0).unwrap();
+    assert_eq!((x.gross, x.replacement), (6144, 4944)); // payload reinvestment 5568 minus 624 table bytes
 }
 
 #[test]
