@@ -103,10 +103,8 @@ pub(crate) async fn chat_put(State(st): State<Arc<AppState>>, AxPath(id): AxPath
             if files.len() > MAX_CHATS {
                 files.sort();
                 let drop_n = files.len() - MAX_CHATS;
-                for (_, p) in files.into_iter().take(drop_n) {
-                    if p != path {
-                        let _ = std::fs::remove_file(p);
-                    }
+                for (_, p) in files.into_iter().filter(|(_, p)| *p != path).take(drop_n) {
+                    std::fs::remove_file(p)?;
                 }
             }
         }
@@ -169,6 +167,30 @@ mod tests {
         .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert!(dir.join(".ocak-chats").join("wanted.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[tokio::test]
+    async fn eviction_keeps_the_limit_when_the_new_chat_has_the_oldest_time() {
+        let dir = std::env::temp_dir().join(format!("ocak-chats-evict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let chats = dir.join(".ocak-chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        // Saved before the system clock was set back: every old chat is newer than the next one.
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        for i in 0..MAX_CHATS {
+            let f = std::fs::File::create(chats.join(format!("old-{i:03}.json"))).unwrap();
+            f.set_modified(future + std::time::Duration::from_secs(i as u64)).unwrap();
+        }
+        let state = AppState::new(ServerConfig {
+            models_dirs: vec![dir.clone()],
+            ..Default::default()
+        });
+        let resp = chat_put(State(state), AxPath("new".into()), Bytes::from_static(br#"{"id":"new"}"#)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(std::fs::read_dir(&chats).unwrap().count(), MAX_CHATS);
+        assert!(chats.join("new.json").exists());
+        assert!(!chats.join("old-000.json").exists());
+        assert!(chats.join("old-001.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
