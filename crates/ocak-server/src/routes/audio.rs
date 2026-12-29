@@ -234,12 +234,8 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, header
                                 // Dead device: drop the ASR engine so the next request reloads it.
                                 tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
                                 *guard = None;
-                                st_c.governor.blocking_lock().set_state(
-                                    &model_id,
-                                    0,
-                                    ocak_sysfs::ModelResidencyState::ColdCatalog,
-                                    Instant::now(),
-                                );
+                                let mut governor = st_c.governor.blocking_lock();
+                                crate::state::release_charge(&mut governor, &model_id, ocak_sysfs::ModelResidencyState::ColdCatalog);
                             }
                             Err(msg)
                         }

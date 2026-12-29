@@ -38,8 +38,12 @@ fn admit_load() -> Result<(), String> {
     Ok(())
 }
 
-fn release_charge(g: &mut VramGovernor, id: &str, state: ModelResidencyState) {
-    if ocak_engine::vulkan_admission_blocked() {
+pub(crate) fn release_charge(g: &mut VramGovernor, id: &str, state: ModelResidencyState) {
+    settle_charge(g, id, state, ocak_engine::vulkan_admission_blocked());
+}
+
+fn settle_charge(g: &mut VramGovernor, id: &str, state: ModelResidencyState, unsettled: bool) {
+    if unsettled || g.state_of(id) == ModelResidencyState::Quarantined {
         // Keep the previous estimate. This is a conservative reservation,
         // never a claim that the model still owns precisely these bytes.
         g.quarantine(id);
@@ -865,12 +869,13 @@ impl AppState {
         }
         let old_asr = self.asr.lock().await.take();
         if let Some((old_id, old)) = old_asr {
-            // Drop off the async worker and release the old model's governor charge.
-            let _ = tokio::task::spawn_blocking(move || drop(old)).await;
-            self.governor
-                .lock()
-                .await
-                .set_state(&old_id, 0, ModelResidencyState::WarmSleep, Instant::now());
+            let dropped = tokio::task::spawn_blocking(move || drop(old)).await;
+            let mut g = self.governor.lock().await;
+            if let Err(e) = dropped {
+                g.quarantine(&old_id);
+                return Err(format!("ASR teardown failed: {e}"));
+            }
+            release_charge(&mut g, &old_id, ModelResidencyState::WarmSleep);
         }
         admit_load()?;
         self.governor
@@ -1536,4 +1541,17 @@ mod transition_tests {
         committed.await.unwrap();
         let _permit = lock.lock().await;
     }
+}
+
+#[test]
+fn pe_asr_settlement_keeps_uncertain_charge() {
+    let mut g = VramGovernor::new(VramBudgetConfig::default());
+    g.set_state("a", 19, ModelResidencyState::ActiveGpu, Instant::now());
+    g.set_state("b", 23, ModelResidencyState::ActiveGpu, Instant::now());
+    settle_charge(&mut g, "a", ModelResidencyState::WarmSleep, true);
+    settle_charge(&mut g, "a", ModelResidencyState::ColdCatalog, false);
+    settle_charge(&mut g, "b", ModelResidencyState::WarmSleep, false);
+    assert_eq!(g.resident_bytes(), 19);
+    assert_eq!(g.state_of("a"), ModelResidencyState::Quarantined);
+    assert_eq!(g.state_of("b"), ModelResidencyState::WarmSleep);
 }
