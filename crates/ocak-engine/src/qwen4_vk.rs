@@ -723,6 +723,14 @@ enum Place {
     Cpu,
 }
 
+fn materialized(exp: Option<&GExp>) -> Place {
+    match exp {
+        None => Place::Cpu,
+        Some(e) if e.in_gtt => Place::Host(e.cache.as_ref().map_or(0, |c| c.slots as usize)),
+        Some(_) => Place::Resident,
+    }
+}
+
 fn transfer_sizes(e: &GExp, st: &[Buffer; 3], count: u64) -> Result<[u64; 3], EngineError> {
     crate::placement_cost::stage_triplet(
         [e.g_slice, e.u_slice, e.d_slice], count,
@@ -747,7 +755,7 @@ fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_
         down.m as u64 * down.row_bytes,
     );
     let cache = match pl {
-        Place::Host(slots) if slots > 0 => crate::expert_cache::ExpertCache::new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots),
+        Place::Host(slots) if slots > 0 => crate::expert_cache::ExpertCache::try_new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots).map_err(be)?,
         _ => None,
     };
     Ok(Some(GExp {
@@ -1111,7 +1119,7 @@ impl Qwen4VkExec {
             eprintln!("PE-A02 cap={cap} pages={n_pages} vram_experts={vram_budget} gtt_experts={gtt_budget} reserve={reserve} min_slots={}", pi.min_slots);
         }
         let n_host = pi.host_set.iter().filter(|&&x| x).count();
-        let (place, cached_plan) = pi.plan(vram_budget);
+        let (mut place, cached_plan) = pi.plan(vram_budget);
         if let Some(a) = admission.as_mut() {
             let fail = || EngineError::Admission("expert placement exceeds device or host budget".into());
             a.expert_limit = vram_budget;
@@ -1212,6 +1220,7 @@ impl Qwen4VkExec {
             };
             let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
             let exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], place[il], n_exp_total)?;
+            place[il] = materialized(exp.as_ref());
             match &exp {
                 None => n_cpu += 1,
                 Some(e) if e.in_gtt => {
@@ -1445,12 +1454,12 @@ impl Qwen4VkExec {
         let plan_budget = self.plan_budget(new_cap);
         self.gs.room2 = (self.gs.stage2_room)(new_cap);
         let mut budget = plan_budget;
-        let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
+        let held = self.held_payload();
         for _ in 0..30 {
             let Some(free) = dgpu_free(&self.ctx) else {
                 break;
             };
-            let live = (held + free).saturating_sub(512 << 20);
+            let live = held.saturating_add(free).saturating_sub(512 << 20);
             budget = plan_budget.min(live);
             if live >= plan_budget {
                 break;
@@ -1547,8 +1556,8 @@ impl Qwen4VkExec {
         let t_wait = t0.elapsed().as_secs_f64() * 1e3;
         // Never past what is free now (other programs may have taken VRAM meanwhile).
         let plan_budget = self.plan_budget(self.cap);
-        let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
-        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min((held + free).saturating_sub(512 << 20)));
+        let held = self.held_payload();
+        let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min(held.saturating_add(free).saturating_sub(512 << 20)));
         self.replan(budget)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
@@ -1596,6 +1605,26 @@ impl Qwen4VkExec {
         self.b = nb;
         self.pb = p;
         Ok(())
+    }
+
+    // Upper limit for the *logical* expert plan only. Never count absent
+    // caches, the table, padding, a host copy, or an unrelated heap as room.
+    fn held_payload(&self) -> u64 {
+        let Some((heap, ..)) = self.ctx.local_heap_budget() else { return 0 };
+        let mut held = 0u64;
+        for exp in self.layers.iter().filter_map(|l| l.exp.as_ref()) {
+            let resident = [&exp.gate.buf, &exp.up.buf, &exp.down.buf];
+            let payload: Vec<&Buffer> = if exp.in_gtt {
+                exp.cache.iter().flat_map(|c| c.bufs.iter()).collect()
+            } else { resident.to_vec() };
+            for b in payload {
+                if b.allocation_on(&self.ctx).is_some_and(|(h, n)| h == heap && n >= b.size()) {
+                    let Some(sum) = held.checked_add(b.size()) else { return 0 };
+                    held = sum;
+                }
+            }
+        }
+        held
     }
 
     fn held_vram(&self, p: Place, il: usize) -> u64 {
@@ -2080,13 +2109,13 @@ impl Qwen4VkExec {
             if matches!((cur, eff), (Place::Host(_), Place::Host(_))) {
                 if let (Some(e), Place::Host(b)) = (self.layers[il].exp.as_mut(), eff) {
                     if b > 0 {
-                        e.cache = crate::expert_cache::ExpertCache::new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b);
+                        e.cache = crate::expert_cache::ExpertCache::try_new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b).map_err(be)?;
                     }
                 }
             } else if eff != Place::Cpu {
                 self.layers[il].exp = build_exp(&ctx, &g, [&f.gate_exps, &f.up_exps, &f.down_exps], eff, n_exp_total)?;
             }
-            self.gs.place[il] = eff;
+            self.gs.place[il] = materialized(self.layers[il].exp.as_ref());
         }
         // The staging buffers hold one host layer; a resident layer that moved to host memory may be larger.
         let mut need = [0u64; 3];

@@ -51,3 +51,16 @@ impl From<vk::Result> for VkError {
         VkError::Vk(r)
     }
 }
+
+impl VkError {
+    pub fn optional_allocation_failure(&self) -> bool {
+        matches!(self, Self::Vk(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+    }
+}
+
+#[test]
+fn optional_storage_does_not_hide_loss_or_retirement() {
+    assert!(VkError::Vk(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY).optional_allocation_failure());
+    assert!(!VkError::Vk(vk::Result::ERROR_DEVICE_LOST).optional_allocation_failure());
+    assert!(!VkError::Retired(vk::Result::ERROR_UNKNOWN, None).optional_allocation_failure());
+}

@@ -177,23 +177,36 @@ impl ExpertCache {
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). At most `MAX_SLOTS` of `slots` are used.
     /// None when VRAM runs out.
     pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
+        Self::try_new(ctx, slice_bytes, n_expert, slots).ok().flatten()
+    }
+
+    /// Missing optional storage is allowed. A failed transfer or a broken
+    /// context must reach the executor, even when the cache is optional.
+    pub(crate) fn try_new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize)
+        -> Result<Option<Self>, ocak_vk::VkError>
+    {
+        ctx.check_health()?;
         let slots = slots.min(MAX_SLOTS);
         if slots == 0 || slots > 128 || n_expert == 0 || n_expert > u32::MAX as usize - 260 ||
             slice_bytes.is_empty() || slice_bytes.iter().any(|&b| b == 0 || b % 16 != 0 || b > (usize::MAX / slots) as u64) {
-            return None;
+            return Ok(None);
         }
-        let bufs = slice_bytes
-            .iter()
-            .map(|&b| ctx.create_device_buffer(b * slots as u64).ok())
-            .collect::<Option<Vec<_>>>()?;
         let words = 1 + n_expert + 2 * slots + 3;
-        let state = ctx.create_device_buffer((words * 4) as u64).ok()?;
-        ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
-        Some(Self {
-            bufs,
-            state,
-            slots: slots as u32,
-        })
+        let mut bufs = Vec::with_capacity(slice_bytes.len());
+        for &b in slice_bytes {
+            match ctx.create_device_buffer(b * slots as u64) {
+                Ok(buf) => bufs.push(buf),
+                Err(e) if e.optional_allocation_failure() => return Ok(None),
+                Err(e) => return Err(e),
+            }
+        }
+        let state = match ctx.create_device_buffer((words * 4) as u64) {
+            Ok(buf) => buf,
+            Err(e) if e.optional_allocation_failure() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        ctx.upload(&state, 0, &vec![0u8; words * 4])?;
+        Ok(Some(Self { bufs, state, slots: slots as u32 }))
     }
 
     /// Running (hits, misses) of this layer's lookups (diagnostics; reads the GPU state).
