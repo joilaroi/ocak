@@ -647,7 +647,7 @@ fn dgpu_free(ctx: &VkContext) -> Option<u64> {
 /// Whether `bytes` more fit in VRAM with 256 MiB left free (true without a figure: there only a failed allocation
 /// tells).
 pub(crate) fn vram_fits(ctx: &VkContext, bytes: u64) -> bool {
-    dgpu_free(ctx).is_none_or(|free| free >= bytes + (256 << 20))
+    dgpu_free(ctx).is_none_or(|free| free.checked_sub(bytes).is_some_and(|r| r >= 256 << 20))
 }
 
 /// Missing or malformed values use the default grace. Zero explicitly disables idle shrink.
@@ -772,6 +772,7 @@ fn build_exp(ctx: &Arc<VkContext>, g: &GgufFile, w: [&Mat; 3], pl: Place, n_exp_
 
 /// State `grow` needs: the VRAM expert budget for a capacity, what the placement depends on, and the placement now.
 struct GrowState {
+    reserve: u64,
     budget: Box<dyn Fn(usize) -> u64 + Send + Sync>,
     /// Whether the budget for a capacity leaves room for the second staging set (prefill copy overlap).
     stage2_room: Box<dyn Fn(usize) -> bool + Send + Sync>,
@@ -961,6 +962,14 @@ impl Qwen4VkExec {
         let vk_free = dgpu_free(&ctx);
         let ceiling = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")?;
         let reserve = env_mb("POLARIS_VRAM_RESERVE_MIB")?.unwrap_or(0);
+        // Fixed-capacity Polaris also pays actual requirements on every reported
+        // heap. The logical Admission below remains a separate, stricter test.
+        let load_owner = Arc::clone(&ctx);
+        let _load_window = if cfg!(feature = "polaris-fp32") && ctx.local_heap_budget().is_some() {
+            let floor = reserve.checked_add(512 << 20)
+                .ok_or_else(|| EngineError::Admission("reserve overflow".into()))?;
+            Some(load_owner.allocation_window(floor, vk_free).map_err(be)?)
+        } else { None };
         let mut admission = None;
         let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match ceiling {
             _ if cfg!(feature = "polaris-fp32") => {
@@ -1354,6 +1363,7 @@ impl Qwen4VkExec {
             shrink_on: !grow_off && !std::env::var("OCAK_QWEN4_SHRINK").is_ok_and(|v| v == "0"),
             gguf: Arc::clone(&g),
             gs: GrowState {
+                reserve,
                 budget: budget_for,
                 stage2_room,
                 room2,
@@ -1403,7 +1413,7 @@ impl Qwen4VkExec {
     fn tier_for(&self, need: usize) -> usize {
         let mut c = self.tier_base().max(256);
         while c < need {
-            c *= 2;
+            c = c.saturating_mul(2);
         }
         c.min(self.max_ctx)
     }
@@ -1445,9 +1455,20 @@ impl Qwen4VkExec {
     fn shrink(&mut self, new_cap: usize) -> Result<(), EngineError> {
         let t0 = std::time::Instant::now();
         let old_cap = self.cap;
-        // Reset first: if anything below fails, the next `ensure_cap` rebuilds every buffer for the tier it needs.
-        self.cap = 256;
-        self.resize_buffers(new_cap)?;
+        let ctx = Arc::clone(&self.ctx);
+        ctx.check_health().map_err(be)?;
+        let Some((_, total, limit, used)) = ctx.local_heap_budget() else { return Ok(()) };
+        let free = dgpu_free(&ctx).unwrap_or(u64::MAX).min(total.min(limit).saturating_sub(used));
+        if !self.resize_charge(new_cap, self.seq_gtt, 0)
+            .is_some_and(|n| Transition::default().fits(free, self.gs.reserve.saturating_add(96 << 20), n)) {
+            return Ok(()); // optional shrink cannot pay its transient
+        }
+        let window = ctx.allocation_window(self.gs.reserve.saturating_add(96 << 20), Some(free)).map_err(be)?;
+        if let Err(e) = self.resize_buffers(new_cap, 0) {
+            self.invalid = true;
+            return Err(e.partial());
+        }
+        drop(window);
         self.cap = new_cap;
         // Other programs may have taken VRAM since load: never plan past what is free now. The driver releases freed
         // buffers lazily, so wait (up to 3 s) for the telemetry to show the memory just given back.
@@ -1466,7 +1487,7 @@ impl Qwen4VkExec {
             }
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        self.replan(budget)?;
+        self.restore_if_safe(budget)?;
         self.log_capacity(old_cap, t0);
         Ok(())
     }
@@ -1501,6 +1522,7 @@ impl Qwen4VkExec {
             return Ok(false); // nothing streams over PCIe: a bigger chunk gains little
         }
         let extra = self.scratch_bytes(big).saturating_sub(self.scratch_bytes(self.pb));
+        if extra == 0 { return Ok(false); }
         let budget = self.plan_budget(self.cap).saturating_sub(extra);
         let (target, slots) = self.gs.pi.plan(budget);
         let only_caches = slots.is_some()
@@ -1511,15 +1533,23 @@ impl Qwen4VkExec {
         if !only_caches {
             return Ok(false);
         }
+        let ctx = Arc::clone(&self.ctx);
+        ctx.check_health().map_err(be)?;
+        let Some((_, total, limit, used)) = ctx.local_heap_budget() else { return Ok(false) };
+        let free = dgpu_free(&ctx).unwrap_or(u64::MAX).min(total.min(limit).saturating_sub(used));
+        let Some(cost) = self.transition(budget, self.gs.room2) else { return Ok(false) };
+        // Include both the temporary minimal set and the replacement set.
+        let small = self.scratch_bytes(1);
+        let full = self.scratch_bytes(big);
+        if small == 0 || full == 0 || !small.checked_add(full).is_some_and(|b| cost.fits(free, self.gs.reserve.saturating_add(512 << 20), b)) {
+            return Ok(false);
+        }
+        let _window = ctx.allocation_window(self.gs.reserve.saturating_add(512 << 20), Some(free)).map_err(be)?;
         let t0 = std::time::Instant::now();
         self.lent = extra;
         if let Err(e) = self.replan(budget).and_then(|()| self.rebuild_chunk_bufs(big)) {
-            eprintln!(
-                "ocak: qwen4exp could not lend {} MiB of expert cache to {big}-token prefill chunks: {e}",
-                extra >> 20
-            );
-            self.unlend()?;
-            return Ok(false);
+            self.invalid = true;
+            return Err(e.partial());
         }
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
@@ -1541,14 +1571,20 @@ impl Qwen4VkExec {
         let t0 = std::time::Instant::now();
         let free0 = dgpu_free(&self.ctx);
         let freed = self.scratch_bytes(self.pb).saturating_sub(self.scratch_bytes(self.pb_base));
-        self.rebuild_chunk_bufs(self.pb_base)?;
+        let ctx = Arc::clone(&self.ctx);
+        let window = ctx.allocation_window(self.gs.reserve.saturating_add(96 << 20), dgpu_free(&ctx)).map_err(be)?;
+        if let Err(e) = self.rebuild_chunk_bufs(self.pb_base) {
+            self.invalid = true;
+            return Err(e.partial());
+        }
+        drop(window);
         self.lent = 0;
         // The driver may release freed buffers lazily, and on amdgpu caches allocated before the scratch's memory shows
         // as free would push other buffers out of VRAM rather than fail. Wait (up to 1 s) until the free figure has grown
         // by most of what was freed; on RADV it already has (0 polls measured).
         let mut waited = 0;
         if let Some(f0) = free0 {
-            while waited < 40 && dgpu_free(&self.ctx).is_some_and(|f| f < f0 + freed * 3 / 4) {
+            while waited < 40 && dgpu_free(&self.ctx).is_some_and(|f| f < f0.saturating_add(freed.saturating_mul(3) / 4)) {
                 std::thread::sleep(std::time::Duration::from_millis(25));
                 waited += 1;
             }
@@ -1558,7 +1594,7 @@ impl Qwen4VkExec {
         let plan_budget = self.plan_budget(self.cap);
         let held = self.held_payload();
         let budget = dgpu_free(&self.ctx).map_or(plan_budget, |free| plan_budget.min(held.saturating_add(free).saturating_sub(512 << 20)));
-        self.replan(budget)?;
+        self.restore_if_safe(budget)?;
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
                 "ocak: qwen4exp expert caches restored in {:.0} ms (scratch + wait {t_wait:.0} ms, {waited} polls; budget {} of {} MiB)",
@@ -1570,8 +1606,24 @@ impl Qwen4VkExec {
         Ok(())
     }
 
+    // Restoration is optional. Old placement is still usable until replan starts.
+    fn restore_if_safe(&mut self, budget: u64) -> Result<(), EngineError> {
+        let ctx = Arc::clone(&self.ctx);
+        ctx.check_health().map_err(be)?;
+        let Some((_, total, limit, used)) = ctx.local_heap_budget() else { return Ok(()) };
+        let free = dgpu_free(&ctx).unwrap_or(u64::MAX).min(total.min(limit).saturating_sub(used));
+        let Some(cost) = self.transition(budget, self.gs.room2) else { return Ok(()) };
+        if !cost.fits(free, self.gs.reserve.saturating_add(512 << 20), 0) { return Ok(()); }
+        let _window = ctx.allocation_window(self.gs.reserve.saturating_add(512 << 20), Some(free)).map_err(be)?;
+        if let Err(e) = self.replan(budget) {
+            self.invalid = true;
+            return Err(e.partial());
+        }
+        Ok(())
+    }
+
     /// Rebuilds the chunk-sized scratch for chunks of `p` tokens, keeping the sequence buffers in it. The old scratch is
-    /// freed before the new one is made, so the two never coexist; if the new one does not fit, the old size is rebuilt.
+    /// freed before the new one is made, so the two never coexist; a partial replacement retires the executor.
     fn rebuild_chunk_bufs(&mut self, p: usize) -> Result<(), EngineError> {
         if p == self.pb {
             return Ok(());
@@ -1592,15 +1644,7 @@ impl Qwen4VkExec {
             } = old;
             (ple_hist, ple_tmp, pos3_all, idx_score, logits, pt, factors)
         };
-        let (nb, p) = match make_bufs(&ctx, &self.bd, p, 0, 0, zeros(&ctx, 4)?) {
-            Ok(b) => (b, p),
-            Err(e) if p != self.pb => {
-                eprintln!("ocak: qwen4exp {p}-token prefill scratch did not fit ({e}); keeping {}", self.pb);
-                (make_bufs(&ctx, &self.bd, self.pb, 0, 0, zeros(&ctx, 4)?)?, self.pb)
-            }
-            Err(e) => return Err(e),
-        };
-        let mut nb = nb;
+        let mut nb = make_bufs(&ctx, &self.bd, p, 0, 0, zeros(&ctx, 4)?)?;
         (nb.ple_hist, nb.ple_tmp, nb.pos3_all, nb.idx_score, nb.logits, nb.pt, nb.factors) = keep;
         self.b = nb;
         self.pb = p;
@@ -1614,9 +1658,8 @@ impl Qwen4VkExec {
         let mut held = 0u64;
         for exp in self.layers.iter().filter_map(|l| l.exp.as_ref()) {
             let resident = [&exp.gate.buf, &exp.up.buf, &exp.down.buf];
-            let payload: Vec<&Buffer> = if exp.in_gtt {
-                exp.cache.iter().flat_map(|c| c.bufs.iter()).collect()
-            } else { resident.to_vec() };
+            let payload = resident.into_iter().filter(|_| !exp.in_gtt)
+                .chain(exp.cache.iter().flat_map(|c| c.bufs.iter()));
             for b in payload {
                 if b.allocation_on(&self.ctx).is_some_and(|(h, n)| h == heap && n >= b.size()) {
                     let Some(sum) = held.checked_add(b.size()) else { return 0 };
@@ -1627,105 +1670,114 @@ impl Qwen4VkExec {
         held
     }
 
-    fn held_vram(&self, p: Place, il: usize) -> u64 {
-        let n_exp = self.cpu.n_expert_used().0.max(1) as u64;
-        match p {
-            Place::Resident => self.gs.pi.lbytes[il],
-            Place::Host(s) => s as u64 * self.gs.pi.lbytes[il] / n_exp,
-            Place::Cpu => 0,
+    // Estimate new logical allocations in execution order. No speculative
+    // release, including a KV buffer about to be replaced or an old bank.
+    fn resize_charge(&self, cap: usize, gtt: bool, parked: usize) -> Option<u64> {
+        let (_, _, _, n_kv, hd, _) = self.cpu.dims();
+        let (_, dim, _, pool) = self.cpu.idx_params();
+        let pool = pool.max(1);
+        let padded = cap.checked_add(self.pb_pad)?;
+        let pages = pe_pages(cap);
+        let kv_size = pages.checked_mul(ocak_vk::kv_page_words(n_kv, hd) as u64)?.checked_mul(4)?;
+        let raw = padded.checked_mul(dim)?.checked_mul(4)? as u64;
+        let pooled = (cap / pool).checked_add(8)?.checked_mul(dim)?.checked_mul(4)? as u64;
+        let mut charge = 0u64;
+        let mut replace = |b: &Buffer, size: u64, host: bool| -> Option<()> {
+            if b.size() != size && !host { charge = charge.checked_add(size.max(16))?; }
+            Some(())
+        };
+        for l in &self.layers {
+            if let GMixer::Full { kv, idx, .. } = &l.mixer {
+                replace(kv, kv_size, gtt)?;
+                if let Some(ix) = idx {
+                    replace(&ix.raw, raw, gtt || crate::qwen4_exec::qwen4_raw_in_gtt())?;
+                    replace(&ix.pooled, pooled, gtt)?;
+                }
+            }
         }
+        replace(&self.b.pos3_all, padded.checked_mul(12)? as u64, gtt)?;
+        let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(cap.max(parked), usize::max);
+        if scratch != self.scratch_cap {
+            let score = (ocak_vk::idx_score_slice() as usize).min(self.pb)
+                .checked_mul((scratch / pool).checked_add(8)?)?.checked_mul(4)?;
+            charge = charge.checked_add((score as u64).max(16))?
+                .checked_add(pe_pages(scratch).checked_mul(4)?.max(16))?;
+        }
+        Some(charge)
     }
 
-    /// Replan before growth. The caller must retire on an error after mutation.
-    fn grow(&mut self, new_cap: usize) -> Result<(), EngineError> {
+    fn transition(&self, budget: u64, room2: bool) -> Option<Transition> {
+        let target = self.gs.pi.plan(budget).0;
+        let mut cost = self.gs.pi.exchange(&self.gs.place, &target)?;
+        let (lw, _, _) = self.cpu.weights();
+        let mut need = [0; 3];
+        for (l, p) in lw.iter().zip(&target) {
+            if !self.direct_host && matches!(p, Place::Host(_)) {
+                let f = &l.ffn;
+                for (n,m) in need.iter_mut().zip([&f.gate_exps, &f.up_exps, &f.down_exps]) {
+                    *n = (*n).max(m.info.n_bytes);
+                }
+            }
+        }
+        let sizes = |bank: &Option<[Buffer; 3]>| bank.as_ref().map(|b| [b[0].size(), b[1].size(), b[2].size()]);
+        cost.banks(need, sizes(&self.stage), sizes(&self.stage2), room2 && !target.contains(&Place::Cpu))?;
+        Some(cost)
+    }
+
+    fn grow(&mut self, cap: usize) -> Result<(), EngineError> {
+        self.grow_with_parked(cap, None)
+    }
+
+    fn grow_with_parked(&mut self, cap: usize, parked: Option<usize>) -> Result<(), EngineError> {
         let t0 = std::time::Instant::now();
-        let old_cap = self.cap;
-        if self.slot_mode() {
-            // Other sequences' caches hold VRAM the expert plan does not know about: never re-plan the experts here
-            // (a smaller capacity's plan would move experts into VRAM), only resize this sequence's own caches, in
-            // GTT when VRAM is full. amdgpu often grants a VRAM allocation past what is free by evicting other buffers
-            // (the experts), so check the telemetry first rather than waiting for an allocation to fail.
-            if !self.seq_gtt && !vram_fits(&self.ctx, self.seq_vram_bytes(new_cap).saturating_sub(self.seq_vram_bytes(old_cap))) {
-                eprintln!("ocak: qwen4exp request caches move to GTT at {new_cap} tokens (VRAM full): attention will be slower");
-                self.seq_gtt = true;
-            }
-            if let Err(e) = self.resize_buffers(new_cap) {
-                if self.seq_gtt {
-                    return Err(e);
-                }
-                self.seq_gtt = true;
-                self.resize_buffers(new_cap)?;
-            }
-            self.cap = new_cap;
-            if new_cap > slot_cap0() * 4 {
-                self.log_capacity(old_cap, t0);
-            }
-            return Ok(());
+        let old = self.cap;
+        let ctx = Arc::clone(&self.ctx);
+        ctx.check_health().map_err(be)?;
+        let slots = parked.is_some() || self.slot_mode();
+        let budget = self.plan_budget(cap);
+        let room2 = (self.gs.stage2_room)(cap);
+        let floor = self.gs.reserve.saturating_add(if slots { 256 << 20 } else { 96 << 20 });
+        let fail = || EngineError::Admission(format!("cannot bound {cap}-token memory transition"));
+        let physical = crate::gpu_mem::amd_telemetry(&ctx)
+            .map(|t| t.vram_total_bytes.saturating_sub(t.vram_used_bytes));
+        let (_, total, limit, used) = ctx.local_heap_budget().ok_or_else(fail)?;
+        let free = total.min(limit).saturating_sub(used).min(physical.unwrap_or(u64::MAX));
+        let cost = if slots { Transition::default() } else { self.transition(budget, room2).ok_or_else(fail)? };
+        let other = parked.unwrap_or(0);
+        let mut gtt = self.seq_gtt;
+        let mut resize = self.resize_charge(cap, gtt, other).ok_or_else(fail)?;
+        if slots && !gtt && !cost.fits(free, floor, resize) {
+            gtt = true;
+            resize = self.resize_charge(cap, true, other).ok_or_else(fail)?;
         }
-        // Physical check (the plan's budget keeps a margin; this stops an over-large limit from losing the device).
-        let free_now = match crate::gpu_mem::amd_telemetry(&self.ctx) {
-            Some(t) => Some(t.vram_total_bytes.saturating_sub(t.vram_used_bytes)),
-            None => dgpu_free(&self.ctx),
-        };
-        if let (Some(p), Some(free_now)) = (crate::qwen4_exec::Qwen4Mem::for_vulkan(&self.gguf, self.pb), free_now) {
-            let delta_pages = pe_pages(new_cap) - pe_pages(old_cap);
-            let delta = delta_pages * p.page_bytes + (new_cap - old_cap) as u64 * 12;
-            let freed = self.replan_gain(self.plan_budget(new_cap));
-            let free = free_now + freed;
-            if free < delta + (96 << 20) {
-                return Err(EngineError::Admission(format!(
-                    "a {new_cap}-token context needs {} MiB more VRAM than is free ({} MiB, with every expert cache given up)",
-                    delta >> 20,
-                    free >> 20
-                )));
-            }
+        if !cost.fits(free, floor, resize) {
+            return Err(EngineError::Admission(format!("growth {old}->{cap}: free={free} floor={floor} new_seq={resize} {cost:?}")));
         }
-        // First try the planned budget (experts resident when it fits). If the physical
-        // allocations do not fit, retry with a partial-resident plan: cache_off forces
-        // first-fit placement (layers resident in order until the budget is spent, the
-        // rest host-streamed without cache), which frees VRAM a layer at a time while
-        // keeping almost every layer resident - instead of the cached plan's cliff to
-        // zero resident. Budget steps down 256MiB from just under the expert total.
-        // regrow() is idempotent at equal sizes, so retries after a partial resize converge.
-        let mut budget = self.plan_budget(new_cap);
-        self.gs.room2 = (self.gs.stage2_room)(new_cap);
-        let total_experts: u64 = self.gs.pi.lbytes.iter().sum();
-        let saved_cache_off = self.gs.pi.cache_off;
-        let mut attempt = 0;
-        let result = loop {
-            match self.replan(budget).and_then(|()| self.resize_buffers(new_cap)) {
-                Ok(()) => break Ok(()),
-                Err(e) => {
-                    if attempt >= 7 {
-                        break Err(e);
-                    }
-                    attempt += 1;
-                    if attempt == 1 {
-                        // Retry the same plan once: a failed resize may have freed partial
-                        // allocations that now coalesce into a usable block.
-                        eprintln!(
-                            "ocak: grow to {new_cap} tokens did not fit VRAM (attempt {attempt}); retrying same expert budget {} MiB",
-                            budget >> 20
-                        );
-                    } else if attempt == 2 && !saved_cache_off {
-                        self.gs.pi.cache_off = true;
-                        budget = budget.min(total_experts.saturating_sub(256 << 20));
-                        eprintln!("ocak: grow to {new_cap} tokens did not fit VRAM (attempt {attempt}); retrying partial-resident with expert budget {} MiB (cache_off={})", budget >> 20, self.gs.pi.cache_off);
-                    } else {
-                        budget = budget.saturating_sub(256 << 20);
-                        eprintln!("ocak: grow to {new_cap} tokens did not fit VRAM (attempt {attempt}); retrying with expert budget {} MiB (cache_off={})", budget >> 20, self.gs.pi.cache_off);
-                    }
-                }
+        let _window = ctx.allocation_window(floor, physical).map_err(|e| {
+            ctx.check_health().err().map(be).unwrap_or_else(|| EngineError::Admission(e.to_string()))
+        })?;
+        // Past this boundary admission is never a clean error. No generic
+        // retry over a partly replaced sequence or a failed copy.
+        self.seq_gtt = gtt;
+        let result = (|| {
+            if !slots {
+                self.gs.room2 = room2;
+                self.replan(budget)?;
             }
-        };
-        self.gs.pi.cache_off = saved_cache_off;
-        result?;
-        self.cap = new_cap;
-        self.log_capacity(old_cap, t0);
+            self.resize_buffers(cap, other)?;
+            ctx.check_health().map_err(be)
+        })();
+        if let Err(e) = result {
+            self.invalid = true;
+            return Err(e.partial());
+        }
+        self.cap = cap;
+        self.log_capacity(old, t0);
         Ok(())
     }
 
-    fn resize_buffers(&mut self, new_cap: usize) -> Result<(), EngineError> {
+
+    fn resize_buffers(&mut self, new_cap: usize, parked: usize) -> Result<(), EngineError> {
         let ctx = Arc::clone(&self.ctx);
         let (_, _, _, n_kv, hd, _) = self.cpu.dims();
         let (_, idx_dim, _, kpool) = self.cpu.idx_params();
@@ -1749,7 +1801,7 @@ impl Qwen4VkExec {
             regrow_mixer(&mut l.mixer)?;
         }
         regrow_in(&ctx, &mut self.b.pos3_all, ((new_cap + self.pb_pad) * 12) as u64, true, gtt)?;
-        let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(new_cap, usize::max);
+        let scratch = self.slots.iter().flatten().map(|s| s.cap).fold(new_cap.max(parked), usize::max);
         self.fit_scratch(scratch)
     }
 
@@ -1975,13 +2027,13 @@ impl Qwen4VkExec {
 
     /// Makes room for `need` tokens in slot `id`'s caches (grown in place through the working set).
     fn ensure_slot_cap(&mut self, id: usize, need: usize) -> Result<(), EngineError> {
+        let want = self.tier_for(need); // before removing the last slot
         let Some(mut set) = self.slots.get_mut(id).and_then(Option::take) else {
             return Err(EngineError::Backend(format!("qwen4exp slot {id} not allocated")));
         };
         let r = if need > set.cap && set.cap < self.max_ctx {
             self.swap_seq(&mut set);
-            let want = self.tier_for(need);
-            let r = self.grow(want);
+            let r = self.grow_with_parked(want, Some(set.cap));
             self.swap_seq(&mut set);
             r
         } else {
@@ -1991,7 +2043,12 @@ impl Qwen4VkExec {
         r?;
         let m = self.slots.iter().flatten().map(|s| s.cap).fold(self.cap, usize::max);
         if m > self.scratch_cap {
-            self.fit_scratch(m)?;
+            let ctx = Arc::clone(&self.ctx);
+            let _window = ctx.allocation_window(self.gs.reserve.saturating_add(256 << 20), dgpu_free(&ctx)).map_err(be)?;
+            if let Err(e) = self.fit_scratch(m) {
+                self.invalid = true;
+                return Err(e.partial());
+            }
         }
         Ok(())
     }
@@ -2065,13 +2122,6 @@ impl Qwen4VkExec {
             "ocak: qwen4exp context capacity {old_cap} -> {new_cap} tokens in {:.0} ms (experts: {nres} resident, {nhost} host, {ncpu} CPU)",
             t0.elapsed().as_secs_f64() * 1e3
         );
-    }
-
-    fn replan_gain(&self, budget: u64) -> u64 {
-        let target = self.gs.pi.plan(budget).0;
-        (0..target.len())
-            .map(|il| self.held_vram(self.gs.place[il], il).saturating_sub(self.held_vram(target[il], il)))
-            .sum()
     }
 
     /// Moves the expert placement exactly onto the plan for `budget` bytes of VRAM, the one a fresh load with that context
@@ -4263,7 +4313,7 @@ impl Executor for Qwen4VkExec {
             return Ok(None);
         }
         for s in steps {
-            self.ensure_slot_cap(s.rec_slot, s.pos + 8)?;
+            self.ensure_slot_cap(s.rec_slot, s.pos.checked_add(8).ok_or_else(|| EngineError::Admission("slot length overflow".into()))?)?;
         }
         self.ensure_row_scratch()?;
         let nv = self.n_vocab;
@@ -5052,4 +5102,84 @@ fn pe_snapshot() {
         bad[at..at+4].fill(255);
         assert!(decode_snapshot(&bad,2,3,1,4).is_none());
     }
+}
+
+#[derive(Default, Debug)]
+struct Transition {
+    release: u64,
+    reinvest: u64,
+    stage: u64,
+}
+
+impl Transition {
+    fn banks(&mut self, need: [u64; 3], first: Option<[u64; 3]>, second: Option<[u64; 3]>, both: bool) -> Option<()> {
+        if need == [0; 3] { return Some(()); }
+        for bank in [first, second].into_iter().take(if both { 2 } else { 1 }) {
+            if !bank.is_some_and(|b| b.into_iter().zip(need).all(|(n,r)| n >= r.max(16))) {
+                self.stage = self.stage.checked_add(crate::placement_cost::stage_bytes(need)?)?;
+            }
+        }
+        Some(())
+    }
+
+    fn fits(&self, free: u64, floor: u64, resize: u64) -> bool {
+        // Even a positive net is not reusable before completion and a new observation.
+        [self.reinvest, self.stage, resize, floor].into_iter().try_fold(free, u64::checked_sub).is_some()
+    }
+}
+
+impl PlanInputs {
+    fn exchange(&self, actual: &[Place], target: &[Place]) -> Option<Transition> {
+        if actual.len() != self.lbytes.len() || target.len() != actual.len() { return None; }
+        let mut c = Transition::default();
+        for ((&a, &b), &size) in actual.iter().zip(target).zip(&self.lbytes) {
+            if a == b { continue; }
+            let bytes = |p| match p {
+                Place::Cpu | Place::Host(0) => Some(0),
+                Place::Resident => Some(size),
+                Place::Host(n) => crate::placement_cost::cache_bytes(self.experts, n, size.checked_div(self.experts as u64)?),
+            };
+            c.release = c.release.checked_add(bytes(a)?)?;
+            c.reinvest = c.reinvest.checked_add(bytes(b)?)?;
+        }
+        Some(c)
+    }
+}
+
+#[test]
+fn pe_u07_actual_plans_and_absent_cache() {
+    const M: u64 = 1 << 20;
+    let mut pi = PlanInputs::new(vec![128*M, 120*M], 128, 128*M);
+    pi.cache_off = false;
+    pi.min_slots = 12;
+    let old = pi.plan(140*M).0;
+    let new = pi.plan(130*M).0;
+    assert_eq!(old, [Place::Host(19), Place::Resident]);
+    assert_eq!(new, [Place::Resident, Place::Host(0)]);
+    let t = pi.exchange(&old, &new).unwrap();
+    assert_eq!(t.release, 139*M + 680);
+    assert_eq!(t.reinvest, 128*M);
+    assert!(!t.fits(60*M, 96*M, 10*M));
+    let absent = pi.exchange(&[Place::Host(0), Place::Resident], &new).unwrap();
+    assert_eq!(absent.release as i128 - absent.reinvest as i128, -8 * M as i128);
+    assert!(!absent.fits(106*M, 96*M, 10*M));
+    let mono = pi.exchange(&old, &pi.plan(135*M).0).unwrap();
+    assert_eq!(mono.release - mono.reinvest, 5*M + 40);
+    assert!(mono.fits(120*M + 640, 96*M, 10*M));
+    assert!(!mono.fits(120*M + 639, 96*M, 10*M));
+    assert!(pi.exchange(&[], &new).is_none());
+}
+
+#[test]
+fn pe_u07_banks_peak_and_limits() {
+    let mut c = Transition::default();
+    c.banks([64,32,32], Some([128,16,128]), None, true).unwrap();
+    assert_eq!(c.stage, 256);
+    assert!(!c.fits(256 + 96 + 10, 96, 128 + 10));
+    assert!(c.fits(256 + 96 + 138, 96, 138));
+    assert!(!c.fits(u64::MAX, 1, u64::MAX));
+    let mut one = Transition::default();
+    one.banks([64,32,32], Some([64,32,32]), None, true).unwrap();
+    assert_eq!(one.stage, 128);
+    assert!(one.banks([u64::MAX,32,32], None, None, false).is_none());
 }
