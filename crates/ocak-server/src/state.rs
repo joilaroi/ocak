@@ -111,7 +111,7 @@ pub struct AppState {
     /// Gemma 4 audio encoder of the model last asked for audio (Vulkan conformer on E2B / E4B, else CPU).
     pub(crate) audio: Mutex<Option<(String, Arc<ocak_engine::audio::gemma::AudioEncoder>)>>,
     /// Recent encoder outputs by image content, so a multi-turn chat does not re-encode the same picture.
-    pub(crate) vision_cache: std::sync::Mutex<Vec<(String, Arc<ocak_engine::vision::VisionEmbeds>)>>,
+    vision_cache: std::sync::Mutex<Vec<(String, MediaOwner, Arc<ocak_engine::vision::VisionEmbeds>)>>,
     /// Loaded native model: (id, template family, multi-slot, template opens `<think>` only on
     /// an explicit `enable_thinking: true`).
     pub(crate) active_meta: std::sync::RwLock<Option<(String, ocak_tok::TemplateFamily, bool, bool)>>,
@@ -157,6 +157,43 @@ pub(crate) fn resolve_for(
 ) -> (ocak_tok::TemplateFamily, Option<std::sync::Arc<ocak_tok::template::JinjaTemplate>>) {
     let text = |id: Option<u32>| id.and_then(|i| tok.token_text(i)).unwrap_or("").to_string();
     resolve_template(tok.chat_template(), &text(tok.bos()), &text(tok.eos()), tok.add_bos())
+}
+
+// A weak handle pins the identity, not the device. Equal model names
+// (or a reused address after unload) cannot resurrect an old embedding.
+#[derive(Clone)]
+enum MediaOwner {
+    Image(std::sync::Weak<ocak_engine::vision::VisionEncoder>),
+    Audio(std::sync::Weak<ocak_engine::audio::gemma::AudioEncoder>),
+}
+
+impl MediaOwner {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Image(a), Self::Image(b)) => a.ptr_eq(b),
+            (Self::Audio(a), Self::Audio(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+fn current_owner<T>(owner: &Option<std::sync::Weak<T>>, slot: &Option<(String, Arc<T>)>) -> bool {
+    match owner {
+        None => true, // modality not requested
+        Some(w) => slot.as_ref().is_some_and(|(_, x)| w.ptr_eq(&Arc::downgrade(x))),
+    }
+}
+
+#[test]
+fn pe_generation_survives_same_name_and_late_loss() {
+    let old = Arc::new(1);
+    let worker = Some(Arc::downgrade(&old));
+    let mut slot = Some(("same".to_string(), old));
+    assert!(current_owner(&worker, &slot));
+    slot = Some(("same".into(), Arc::new(1)));
+    assert!(!current_owner(&worker, &slot));
+    assert!(!current_owner(&worker, &None));
+    assert!(current_owner(&None, &slot));
 }
 
 /// Cache key of one image for one model and size limit.
@@ -464,16 +501,22 @@ impl AppState {
         } else {
             None
         };
+        let image_owner = enc.as_ref().map(Arc::downgrade);
+        let audio_owner = audio_enc.as_ref().map(Arc::downgrade);
+        let owners: Vec<_> = sources.iter().map(|m| match m {
+            Media::Image(_) => MediaOwner::Image(image_owner.clone().expect("requested image")),
+            Media::Audio(_) => MediaOwner::Audio(audio_owner.clone().expect("requested audio")),
+        }).collect();
         let max_tokens = self.cfg.vision_max_tokens;
         let keys: Vec<String> = sources.iter().map(|m| image_key(&entry.id, max_tokens, m.bytes())).collect();
         let mut found: Vec<Option<Arc<ocak_engine::vision::VisionEmbeds>>> = {
             let c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
-            keys.iter()
-                .map(|k| c.iter().find(|(ck, _)| ck == k).map(|(_, v)| Arc::clone(v)))
+            keys.iter().zip(&owners)
+                .map(|(k, o)| c.iter().find(|(ck, co, _)| ck == k && co.same(o)).map(|(_, _, v)| Arc::clone(v)))
                 .collect()
         };
         let todo: Vec<(usize, Media)> = sources.into_iter().enumerate().filter(|(i, _)| found[*i].is_none()).collect();
-        if !todo.is_empty() {
+        let encoded = if !todo.is_empty() {
             let lost = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let lost_in = Arc::clone(&lost);
             let encoded: Result<Vec<(usize, Arc<ocak_engine::vision::VisionEmbeds>)>, (StatusCode, String)> =
@@ -510,16 +553,29 @@ impl AppState {
             if lost.load(Ordering::Relaxed) {
                 // The encoder's device is dead: drop it so the next image request loads a fresh one.
                 tracing::error!(model = %entry.id, "GPU device lost in the vision encoder; it reloads on the next image request");
-                if let Some(old) = self.vision.lock().await.take() {
+                let old = {
+                    let mut slot = self.vision.lock().await;
+                    if image_owner.is_some() && current_owner(&image_owner, &slot) { slot.take() } else { None }
+                };
+                if let Some(old) = old {
                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                 }
             }
-            let encoded = encoded?;
+            encoded?
+        } else { Vec::new() };
+        {
+            // Fixed lock order. No await after taking the synchronous cache lock.
+            let images = self.vision.lock().await;
+            let audio = self.audio.lock().await;
+            if !current_owner(&image_owner, &images) || !current_owner(&audio_owner, &audio) {
+                return Err((StatusCode::SERVICE_UNAVAILABLE, "media encoder replaced".into()));
+            }
             let mut c = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+            self.accepting().map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
             for (i, emb) in encoded {
                 found[i] = Some(Arc::clone(&emb));
-                c.retain(|(k, _)| *k != keys[i]);
-                c.push((keys[i].clone(), emb));
+                c.retain(|(k, o, _)| *k != keys[i] || !o.same(&owners[i]));
+                c.push((keys[i].clone(), owners[i].clone(), emb));
             }
             // A few recent pictures are enough for a conversation; embeddings of big images are tens of MB.
             while c.len() > 4 {
@@ -539,7 +595,11 @@ impl AppState {
     pub async fn shutdown(&self) {
         // An admitted HTTP load can outlive its client. Join the residency
         // critical section before draining, and refuse any queued successor.
-        self.closing.store(true, Ordering::Release);
+        {
+            let mut cache = self.vision_cache.lock().unwrap_or_else(|e| e.into_inner());
+            self.closing.store(true, Ordering::Release);
+            cache.clear();
+        }
         let _permit = self.load_lock.lock().await;
         let handles: Vec<_> = self.bridges.lock().await.drain().map(|(_, h)| h).collect();
         let _ = tokio::task::spawn_blocking(move || {
