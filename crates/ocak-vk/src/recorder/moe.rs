@@ -31,9 +31,12 @@ impl<'a> Recorder<'a> {
         expert_scale: Option<&Buffer>,
         batch: u32,
     ) {
-        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        assert!(n_used > 0 && n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        if cfg!(feature = "polaris-fp32") && expert_scale.is_none() {
+            self.route_rows = self.route_rows.checked_add(batch).expect("route count overflow");
+        }
         let pc = [n_exp, n_used, scale.to_bits(), expert_scale.is_some() as u32, 0u32, 0u32, 0u32];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, expert_scale.unwrap_or(logits).buf],
             bytemuck::cast_slice(&pc),
@@ -61,7 +64,7 @@ impl<'a> Recorder<'a> {
         k_active: u32,
         batch: u32,
     ) {
-        assert!(n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
+        assert!(n_used > 0 && n_exp <= 256 && n_used <= n_exp, "moe_topk supports up to 256 experts");
         let pc = [
             n_exp,
             n_used,
@@ -71,7 +74,7 @@ impl<'a> Recorder<'a> {
             miss_skip.to_bits(),
             k_active,
         ];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk_softmax,
             &[logits.buf, ids.buf, weights.buf, cache_state.buf],
             bytemuck::cast_slice(&pc),
@@ -113,9 +116,9 @@ impl<'a> Recorder<'a> {
         scale: f32,
         batch: u32,
     ) {
-        assert!(n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
+        assert!(n_used > 0 && n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
         let pc = [n_exp, n_used, bias_mode, norm_w as u32, scale.to_bits()];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk,
             &[logits.buf, bias.buf, ids.buf, weights.buf],
             bytemuck::cast_slice(&pc),
@@ -140,7 +143,7 @@ impl<'a> Recorder<'a> {
         scale: f32,
         batch: u32,
     ) {
-        assert!(n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
+        assert!(n_used > 0 && n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
         assert!((1..=64).contains(&groups.0) && n_exp.is_multiple_of(groups.0), "groups of experts");
         let pc = [n_exp, n_used, 1, 1, scale.to_bits(), groups.0, groups.1];
         self.dispatch_raw(

@@ -454,11 +454,7 @@ fn measure_bandwidth() -> Result<()> {
     if ctx.has_copy_queue() {
         let on_copyq = |groups: Option<u32>| -> Result<(), VkError> {
             let c = [(&host, &a, bytes)];
-            let v = match groups {
-                Some(g) => ctx.copy_async_groups(&c, 0, g)?,
-                None => ctx.copy_async(&c, 0)?,
-            };
-            ctx.wait_copy(v)
+            ctx.copy_and_wait(&c, groups)
         };
         println!("  host -> VRAM, copy queue      : {:6.1} GB/s", best(&|| on_copyq(Some(0)))?);
         println!("  host reads by a shader (wide) : {:6.1} GB/s", best(&|| on_copyq(Some(64)))?);

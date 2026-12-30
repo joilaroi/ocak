@@ -338,3 +338,5 @@ pub(crate) fn qwen4_vk_batch() -> usize {
             .unwrap_or(0)
     }))
 }
+
+pub mod placement_cost;

@@ -192,7 +192,7 @@ impl VkExec {
             let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
             let io = io.as_mut().expect("CPU FFN buffers");
             io.seq = io.seq.wrapping_add(1).max(1);
-            rec.copy_and_signal(&self.xn, &io.xn.buf, nb, nb, io.seq);
+            rec.copy_and_signal(&self.xn, io.xn.buffer(), nb, nb, io.seq);
             io.seq
         };
         self.record_ffn(rec, [&l.gate, &l.up, &l.down], &self.o, 1, false);
@@ -206,7 +206,7 @@ impl VkExec {
         let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
         let io = io.as_mut().expect("CPU FFN buffers");
         io.due = Some((li, seq));
-        rec.add(&self.o, 0, &io.o.buf, 0, self.cfg.n_embd as u32);
+        rec.add(&self.o, 0, io.o.buffer(), 0, self.cfg.n_embd as u32);
         rec.barrier();
         Ok(())
     }
@@ -503,7 +503,7 @@ impl VkExec {
         }
         let reads = self.step_reads(out, gpu_argmax);
         // Steps that follow one another: the GPU runs one while the next is recorded, all but the token's embedding.
-        let ahead_ok = step_ahead_on()
+        let ahead_ok = !cfg!(feature = "polaris-fp32") && !self.layers.iter().any(|l| l.moe.is_some()) && step_ahead_on()
             && token.is_some()
             && out.logits
             && image.is_none()
