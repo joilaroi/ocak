@@ -1074,6 +1074,40 @@ enum Place {
 
 /// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
 /// optional VRAM cache otherwise, or L1 VRAM cache alone when `DiskCached`.
+/// The FP32 profile keeps a device failure as it is; elsewhere any failure still means "no cache".
+fn expert_cache(
+    ctx: &Arc<VkContext>,
+    slices: &[u64],
+    n_exp_total: usize,
+    slots: usize,
+) -> Result<Option<crate::expert_cache::ExpertCache>, EngineError> {
+    if cfg!(feature = "polaris-fp32") {
+        crate::expert_cache::ExpertCache::try_new(ctx, slices, n_exp_total, slots).map_err(be)
+    } else {
+        Ok(crate::expert_cache::ExpertCache::new(ctx, slices, n_exp_total, slots))
+    }
+}
+
+/// `POLARIS_PLACEMENT`: unset or `uniform` keeps one slot count for all cached layers; `layered` sizes each layer by
+/// its own experts. Anything else is refused.
+fn layered_placement(value: Option<&std::ffi::OsStr>) -> Result<bool, EngineError> {
+    match value.map(|v| v.to_str()) {
+        None | Some(Some("uniform")) => Ok(false),
+        Some(Some("layered")) => Ok(true),
+        _ => Err(EngineError::Unsupported("POLARIS_PLACEMENT must be uniform or layered".into())),
+    }
+}
+
+fn residency(p: Place) -> crate::placement_cost::Residency {
+    use crate::placement_cost::Residency as R;
+    match p {
+        Place::Resident => R::Device,
+        Place::Host(s) => R::Host(s),
+        Place::DiskCached(s) => R::Disk(s),
+        Place::Cpu => R::Cpu,
+    }
+}
+
 fn build_exp(
     ctx: &Arc<VkContext>,
     g: &GgufFile,
@@ -1095,7 +1129,7 @@ fn build_exp(
             down.m as u64 * down.row_bytes,
         );
         let cache = if slots > 0 {
-            crate::expert_cache::ExpertCache::new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)
+            expert_cache(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)?
         } else {
             None
         };
@@ -1123,7 +1157,7 @@ fn build_exp(
         down_m.m as u64 * down_m.row_bytes,
     );
     let cache = match pl {
-        Place::Host(slots) if slots > 0 => crate::expert_cache::ExpertCache::new(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots),
+        Place::Host(slots) if slots > 0 => expert_cache(ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)?,
         _ => None,
     };
     Ok(Some(GExp {
@@ -1182,6 +1216,8 @@ struct PlanInputs {
     cache_off: bool,
     min_slots: usize,
     disk_mode: DiskCacheMode,
+    /// FP32 profile only: size each cached layer by its own experts (see `layered_placement`).
+    layered: bool,
 }
 
 impl PlanInputs {
@@ -1221,6 +1257,7 @@ impl PlanInputs {
             cache_off: std::env::var("OCAK_EXPERT_CACHE").is_ok_and(|v| v == "0"),
             min_slots,
             disk_mode: if is_apu { DiskCacheMode::Off } else { disk_mode },
+            layered: false,
         }
     }
 
@@ -1230,6 +1267,21 @@ impl PlanInputs {
     /// rest stay fully resident; the VRAM budget is split between the two. When VRAM + GTT cannot fit all layers without
     /// falling back to `Place::Cpu` (or when `OCAK_EXPERT_DISK_CACHE=1`), all non-resident layers use `Place::DiskCached`
     /// (L1 VRAM LRU cache + L2 bounded RAM + L3 NVMe, 0 MiB GTT).
+    /// Slots of each layer of `cached` out of `room` bytes: `uniform` for all, or more where the experts are smaller.
+    fn slots_for(&self, room: u64, cached: &[usize], uniform: usize) -> Vec<usize> {
+        let mut out = vec![uniform; self.lbytes.len()];
+        if self.layered {
+            let n = self.expert_count.max(1) as u64;
+            let payloads: Vec<u64> = cached.iter().map(|&il| self.lbytes[il] / n).collect();
+            if let Some(slots) = crate::placement_cost::layered_slots(room, self.expert_count, &payloads) {
+                for (&il, s) in cached.iter().zip(slots) {
+                    out[il] = s.max(uniform);
+                }
+            }
+        }
+        out
+    }
+
     fn plan(&self, vram_budget: u64) -> (Vec<Place>, Option<usize>) {
         let n_l = self.lbytes.len();
         let total_bytes: u64 = self.lbytes.iter().sum();
@@ -1253,8 +1305,10 @@ impl PlanInputs {
         };
         let mut place = vec![Place::Cpu; n_l];
         if let Some(slots) = cached_plan {
+            let cached: Vec<usize> = (0..n_l).filter(|&il| self.host_set[il]).collect();
+            let per = self.slots_for(vram_budget.saturating_sub(resident_bytes), &cached, slots);
             for il in 0..n_l {
-                place[il] = if self.host_set[il] { Place::Host(slots) } else { Place::Resident };
+                place[il] = if self.host_set[il] { Place::Host(per[il]) } else { Place::Resident };
             }
             return (place, Some(slots));
         }
@@ -1278,8 +1332,9 @@ impl PlanInputs {
                 let mut left = vram_budget.saturating_sub(n_l as u64 * slots as u64 * self.max_all_expert_bytes);
                 let mut by_small: Vec<usize> = (0..n_l).collect();
                 by_small.sort_by_key(|&i| self.lbytes[i]);
+                let per = self.slots_for(vram_budget, &(0..n_l).collect::<Vec<_>>(), slots);
                 for il in 0..n_l {
-                    place[il] = Place::DiskCached(slots);
+                    place[il] = Place::DiskCached(per[il]);
                 }
                 if slots == 128 && !cfg!(feature = "polaris-fp32") {
                     let slot_cost = 128u64 * self.max_all_expert_bytes;
@@ -1591,6 +1646,9 @@ impl Qwen4VkExec {
             is_apu,
         );
         pi.min_slots = pi.min_slots.max(fanout);
+        if polaris {
+            pi.layered = layered_placement(std::env::var_os("POLARIS_PLACEMENT").as_deref())?;
+        }
         // When DiskCached is chosen (0 GTT host layers), fold the 384 MiB extra margin for the 120 Vulkan
         // ExpertCache allocations + WDDM page-table overhead into `budget_for` itself so both initial load
         // AND `grow()` / `replan()` at 32K+ stay cleanly inside 8 GB VRAM without ever spilling to GTT/CPU.
@@ -1612,6 +1670,23 @@ impl Qwen4VkExec {
             }
             vram_budget = budget_for(cap);
             (place, cached_plan) = pi.plan(vram_budget);
+        }
+        if polaris {
+            // The finished placement, before its first allocation, against the budgets it was planned from.
+            let need = crate::placement_cost::heap_bytes(n_exp_total, pi.lbytes.iter().zip(&place).map(|(&b, &p)| (b, residency(p))))
+                .ok_or_else(refusal)?;
+            if need.device > vram_budget || need.host > gtt_budget {
+                return Err(EngineError::Backend(format!(
+                    "Polaris: expert placement needs {need:?}, budgets are device {vram_budget} host {gtt_budget}"
+                )));
+            }
+            let slots = |p: &Place| match *p { Place::Host(s) | Place::DiskCached(s) if s > 0 => Some(s), _ => None };
+            eprintln!(
+                "polaris placement={} device={} host={} slots={:?}..{:?}",
+                if pi.layered { "layered" } else { "uniform" },
+                need.device, need.host,
+                place.iter().filter_map(slots).min(), place.iter().filter_map(slots).max()
+            );
         }
         let n_host = pi.host_set.iter().filter(|&&x| x).count();
         eprintln!(
@@ -3152,7 +3227,7 @@ impl Qwen4VkExec {
                 };
                 if let Some(e) = self.layers[il].exp.as_mut() {
                     if b > 0 {
-                        e.cache = crate::expert_cache::ExpertCache::new(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b);
+                        e.cache = expert_cache(&ctx, &[e.g_slice, e.u_slice, e.d_slice], n_exp_total, b)?;
                     }
                 }
             } else if eff != Place::Cpu {
@@ -6919,6 +6994,40 @@ mod tests {
             }
         }
         assert!(lends > 100, "only {lends} loans tried");
+    }
+
+    #[test]
+    fn plan_picks_disk_cached_layered_keeps_the_uniform_floor() {
+        // Five size classes, VRAM for caches only on the host layers.
+        let lbytes: Vec<u64> = [843_776u64, 876_544, 942_080, 974_848, 1_007_616]
+            .iter().flat_map(|&p| std::iter::repeat_n(p * 256, 8)).collect();
+        let total: u64 = lbytes.iter().sum();
+        for (vram, gtt, mode) in [
+            (2304u64 << 20, total, DiskCacheMode::Off),
+            (6000 << 20, 6000 << 20, DiskCacheMode::Off),
+            (3600 << 20, 2000 << 20, DiskCacheMode::Auto),
+        ] {
+            let mut pi = PlanInputs::new_with_mode(lbytes.clone(), 256, gtt, mode, false);
+            let (uniform, u_slots) = pi.plan(vram);
+            pi.layered = true;
+            let (layered, l_slots) = pi.plan(vram);
+            assert_eq!(u_slots, l_slots);
+            for (u, l) in uniform.iter().zip(&layered) {
+                match (*u, *l) {
+                    (Place::Host(a), Place::Host(b)) | (Place::DiskCached(a), Place::DiskCached(b)) => assert!(b >= a),
+                    (a, b) => assert!(a == b),
+                }
+            }
+            if cfg!(feature = "polaris-fp32") {
+                for place in [&uniform, &layered] {
+                    let need = crate::placement_cost::heap_bytes(256, lbytes.iter().zip(place).map(|(&b, &p)| (b, residency(p)))).unwrap();
+                    assert!(need.device <= vram && need.host <= gtt, "{need:?}");
+                }
+            }
+        }
+        assert!(!layered_placement(None).unwrap());
+        assert!(layered_placement(Some("layered".as_ref())).unwrap());
+        assert!(layered_placement(Some("1".as_ref())).is_err());
     }
 
     #[test]
