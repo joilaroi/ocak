@@ -135,6 +135,95 @@ pub fn uniform_slots(room: u64, layers: usize, experts: usize, largest: u64) -> 
     (left / stride).min(experts.min(128) as u64) as usize
 }
 
+/// Slots per cached layer when each layer is charged its own expert size. The uniform plan (sized by the largest
+/// expert) is the floor, so no layer ever gets fewer slots than it; only the bytes that plan leaves unused are handed
+/// out, one slot per layer per round, cheapest layers first. No trace or benefit curve is assumed.
+/// `payloads`: bytes of one expert (all tensors) of each cached layer. None: invalid geometry or overflow.
+pub fn layered_slots(room: u64, experts: usize, payloads: &[u64]) -> Option<Vec<usize>> {
+    let largest = *payloads.iter().max()?;
+    if experts == 0 || payloads.contains(&0) {
+        return None;
+    }
+    let base = uniform_slots(room, payloads.len(), experts, largest);
+    let mut slots = vec![base; payloads.len()];
+    if base == 0 {
+        return Some(slots);
+    }
+    let used = payloads.iter().try_fold(0u64, |sum, &p| sum.checked_add(cache_bytes(experts, base, p)?))?;
+    let mut left = room.checked_sub(used)?;
+    let mut order: Vec<usize> = (0..payloads.len()).collect();
+    order.sort_by_key(|&i| (payloads[i], i));
+    let limit = experts.min(128);
+    loop {
+        let mut grew = false;
+        for &i in &order {
+            // A slot costs its payload and two words of the resolve state.
+            let cost = payloads[i].checked_add(8)?;
+            if slots[i] < limit && cost <= left {
+                left -= cost;
+                slots[i] += 1;
+                grew = true;
+            }
+        }
+        if !grew {
+            return Some(slots);
+        }
+    }
+}
+
+/// Where one layer's routed experts live, for byte accounting.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Residency {
+    Device,
+    /// Experts in host-visible memory with a device cache of this many slots (0: none).
+    Host(usize),
+    /// Device cache only; the backing store is not a GPU heap and is accounted by its owner.
+    Disk(usize),
+    Cpu,
+}
+
+/// Logical bytes a finished expert placement asks of each budget.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct HeapBytes {
+    pub device: u64,
+    pub host: u64,
+}
+
+/// `layers`: (bytes of all experts of the layer, placement). Staging, scratch and KV are charged by `Admission`;
+/// driver allocation granularity is not modelled. None: invalid geometry or overflow.
+pub fn heap_bytes(experts: usize, layers: impl IntoIterator<Item = (u64, Residency)>) -> Option<HeapBytes> {
+    let n = u64::try_from(experts).ok().filter(|&n| n > 0)?;
+    layers.into_iter().try_fold(HeapBytes::default(), |mut sum, (bytes, at)| {
+        let (device, host) = match at {
+            Residency::Device => (bytes, 0),
+            Residency::Host(s) => (cache_bytes(experts, s, bytes / n)?, bytes),
+            Residency::Disk(s) => (cache_bytes(experts, s, bytes / n)?, 0),
+            Residency::Cpu => (0, 0),
+        };
+        sum.device = sum.device.checked_add(device)?;
+        sum.host = sum.host.checked_add(host)?;
+        Some(sum)
+    })
+}
+
+/// Allocates `n` parts of one optional resource. An error that `optional` accepts means "do without it"; any other is
+/// returned as it is. Either way the parts already made are dropped and nothing further is attempted.
+pub fn all_or_none<T, E>(
+    n: usize,
+    mut alloc: impl FnMut(usize) -> Result<T, E>,
+    optional: impl Fn(&E) -> bool,
+) -> Result<Option<Vec<T>>, E> {
+    let mut parts = Vec::with_capacity(n);
+    for i in 0..n {
+        match alloc(i) {
+            Ok(part) => parts.push(part),
+            Err(e) if optional(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Some(parts))
+}
+
 /// Validate a complete gate/up/down transfer before recording its first tensor.
 pub fn stage_triplet(strides: [u64; 3], count: u64, src: [u64; 3], dst: [u64; 3]) -> Option<[u64; 3]> {
     let mut bytes = [0; 3];
@@ -165,4 +254,76 @@ fn pe_slot_stride_never_wraps() {
     assert_eq!(uniform_slots(7344, 1, 128, 48), 121);
     assert_eq!(uniform_slots(1200, 1, 128, 48), 12);
     assert_eq!(uniform_slots(1199, 1, 128, 48), 11);
+}
+
+#[test]
+fn layered_never_below_uniform_and_stays_within_room() {
+    // Per-expert sizes of the five layer classes in the Ora 2.6bpw headers (PHM-R2 I02), 10/10/5/5/10 layers.
+    let payloads: Vec<u64> = [(843_776u64, 10), (876_544, 10), (942_080, 5), (974_848, 5), (1_007_616, 10)]
+        .into_iter().flat_map(|(p, n)| std::iter::repeat_n(p, n)).collect();
+    for mib in [1u64, 64, 512, 1024, 2304, 4096, 8192, 65536] {
+        let room = mib << 20;
+        let u = uniform_slots(room, 40, 256, 1_007_616);
+        let l = layered_slots(room, 256, &payloads).unwrap();
+        assert!(l.iter().all(|&s| s >= u && s <= 128));
+        let used: u64 = l.iter().zip(&payloads).map(|(&s, &p)| cache_bytes(256, s, p).unwrap()).sum();
+        assert!(used <= room || u == 0, "{used} > {room}");
+        if u > 0 && l.iter().any(|&s| s < 128) {
+            // Nothing that still fits is left unused.
+            let left = room - used;
+            assert!(l.iter().zip(&payloads).all(|(&s, &p)| s == 128 || p + 8 > left));
+        }
+        println!("{mib} MiB: uniform {} slots, layered {} ({}..{})", u * 40, l.iter().sum::<usize>(),
+            l.iter().min().unwrap(), l.iter().max().unwrap());
+    }
+}
+
+#[test]
+fn layered_edges() {
+    // Exact capacity: two layers of one slot each, and one byte less than a second slot for the small one.
+    let fixed = (16 + 4) * 4;
+    let room = 2 * (fixed + 100 + 8);
+    assert_eq!(layered_slots(room, 16, &[100, 100]), Some(vec![1, 1]));
+    assert_eq!(layered_slots(room - 1, 16, &[100, 100]), Some(vec![0, 0]));
+    // Sized by the 100 byte expert: the 10 byte layer takes what is left over.
+    assert_eq!(layered_slots(room, 16, &[10, 100]), Some(vec![6, 1]));
+    assert_eq!(layered_slots(u64::MAX, 16, &[u64::MAX, 1]), Some(vec![0, 0]));
+    assert_eq!(layered_slots(1000, 16, &[]), None);
+    assert_eq!(layered_slots(1000, 16, &[1, 0]), None);
+    assert_eq!(layered_slots(1000, 0, &[1]), None);
+}
+
+#[test]
+fn heap_bytes_keeps_the_budgets_apart() {
+    use Residency::*;
+    let got = heap_bytes(16, [(1600, Device), (1600, Host(2)), (1600, Disk(2)), (1600, Host(0)), (1600, Cpu)]).unwrap();
+    let cache = cache_bytes(16, 2, 100).unwrap();
+    assert_eq!(got, HeapBytes { device: 1600 + 2 * cache, host: 3200 });
+    assert_eq!(heap_bytes(16, [(u64::MAX, Device), (1, Device)]), None);
+    assert_eq!(heap_bytes(16, [(u64::MAX, Host(0)), (1, Host(0))]), None);
+    assert_eq!(heap_bytes(16, [(1600, Host(17))]), None);
+    assert_eq!(heap_bytes(0, [(1600, Device)]), None);
+}
+
+#[test]
+fn optional_parts_keep_the_first_fatal_cause() {
+    use std::cell::Cell;
+    struct Part<'a>(&'a Cell<u32>);
+    impl Drop for Part<'_> {
+        fn drop(&mut self) { self.0.set(self.0.get() + 1) }
+    }
+    for (error, fatal) in [("out of memory", false), ("device lost", true)] {
+        let (calls, drops) = (Cell::new(0u32), Cell::new(0u32));
+        let got = all_or_none(4, |i| {
+            calls.set(calls.get() + 1);
+            if i == 2 { Err(error) } else { Ok(Part(&drops)) }
+        }, |e| *e == "out of memory");
+        match got {
+            Ok(None) => assert!(!fatal),
+            Err(e) => assert!(fatal && e == error),
+            Ok(Some(_)) => panic!("partial set returned"),
+        }
+        assert_eq!((calls.get(), drops.get()), (3, 2));
+    }
+    assert_eq!(all_or_none(3, Ok::<usize, ()>, |_| false), Ok(Some(vec![0, 1, 2])));
 }
