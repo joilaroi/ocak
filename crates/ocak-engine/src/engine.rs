@@ -853,7 +853,7 @@ impl NativeEngine {
             park_clock: 0,
             verify_stop_rollbacks: 0,
             verify_cap,
-            prompt_lookup: std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true),
+            prompt_lookup: prompt_lookup_on,
             lookup: Lookup::default(),
             lookup_gates: Default::default(),
             self_gate: Default::default(),
@@ -884,7 +884,7 @@ impl NativeEngine {
 
     /// Enables or disables prompt-lookup speculative decoding (on by default).
     pub fn set_prompt_lookup(&mut self, on: bool) {
-        self.prompt_lookup = on;
+        self.prompt_lookup = on && !cfg!(feature = "polaris-fp32");
     }
     /// Shortest prompt (tokens) that gets recurrent-state snapshots on hybrid models.
     pub fn set_rec_snap_min(&mut self, tokens: usize) {

@@ -660,3 +660,9 @@ mod tests {
         assert_eq!(or_on_cpu("audio", Ok(2), || panic!("a good result went to the CPU")).unwrap(), 2);
     }
 }
+
+#[test]
+fn polaris_i1_retired_requires_reload() {
+    assert!(EngineError::Backend("vulkan context retired: invalid numerical decision".into()).is_device_lost());
+    assert!(!EngineError::Backend("ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
+}
