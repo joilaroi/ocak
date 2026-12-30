@@ -434,7 +434,7 @@ impl NativeEngine {
         let tokenizer = Tokenizer::from_gguf(&g).map_err(|e| EngineError::Gguf(e.to_string()))?;
         // Draft model for speculative decoding: loaded first so it gets its VRAM before the target
         // sizes its own placement (a target that has to spill anyway loses at most a layer).
-        let wants_draft = match &draft_choice {
+        let wants_draft = !cfg!(feature = "polaris-fp32") && match &draft_choice {
             DraftChoice::FromEnv => std::env::var_os("OCAK_DRAFT_MODEL").is_some_and(|v| !v.is_empty()),
             DraftChoice::Off => false,
             DraftChoice::Model { .. } => true,
@@ -450,7 +450,7 @@ impl NativeEngine {
         // Also selects this model's card again when the draft model picked one of `--gpus` for itself.
         #[cfg(feature = "vulkan")]
         let split = crate::split::plan(&g, &cfg, opts.backend, opts.max_ctx, opts.kv_pages, is_draft)?;
-        let prompt_lookup_on = std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
+        let prompt_lookup_on = !cfg!(feature = "polaris-fp32") && std::env::var("OCAK_PROMPT_LOOKUP").map(|v| v != "0").unwrap_or(true);
         let draft_cap = if draft.is_some() {
             match &draft_choice {
                 DraftChoice::Model { tokens: Some(t), .. } => (*t).clamp(1, 12),
@@ -465,7 +465,7 @@ impl NativeEngine {
         #[cfg(feature = "vulkan")]
         let draft_gpu = crate::draft_gpu(split.as_ref().map(|s| s.last_card())).map_err(EngineError::Backend)?;
         #[cfg(feature = "vulkan")]
-        let can_dflash = draft.is_none() && crate::drafter::supported(&cfg, opts.backend);
+        let can_dflash = !cfg!(feature = "polaris-fp32") && draft.is_none() && crate::drafter::supported(&cfg, opts.backend);
         #[cfg(feature = "vulkan")]
         let has_dflash = can_dflash && crate::dflash::has_dflash_for(&model_path);
         #[cfg(feature = "vulkan")]
@@ -682,7 +682,7 @@ impl NativeEngine {
             (p, leases)
         });
         let mtp_off = std::env::var_os("OCAK_DISABLE_MTP").is_some();
-        let mut mtp = if matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        let mut mtp = if !cfg!(feature = "polaris-fp32") && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             match crate::mtp::MtpDrafter::try_load(Arc::clone(&g), cfg.clone(), max_ctx) {
                 // A mixture-of-experts head runs on Vulkan only, and a DFlash drafter drafts more tokens.
                 Ok(m) => m.filter(|m| !m.is_moe() || (matches!(opts.backend, BackendKind::Vulkan) && !has_dflash && !mtp_off)),
@@ -696,7 +696,7 @@ impl NativeEngine {
         };
         // Experimental: borrow the NextN MTP head from another GGUF of the same base model when
         // this file has none (e.g. a quant whose converter dropped blk.{n_layer}).
-        if mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
+        if !cfg!(feature = "polaris-fp32") && mtp.is_none() && matches!(opts.backend, BackendKind::Vulkan | BackendKind::Hip) {
             if let Ok(path) = std::env::var("OCAK_MTP_FROM") {
                 match load_foreign_mtp(&path, &cfg, max_ctx) {
                     Ok(m) => {
@@ -767,7 +767,7 @@ impl NativeEngine {
                 mtp = None;
             }
         }
-        if mtp.is_none() && !exec.native_mtp() {
+        if !cfg!(feature = "polaris-fp32") && mtp.is_none() && !exec.native_mtp() {
             #[cfg(feature = "hip")]
             let room = {
                 // amdgpu evicts to GTT instead of failing an allocation, so check free VRAM first.
@@ -778,7 +778,7 @@ impl NativeEngine {
             let room = true;
             verify_cap = if room { exec.reserve_verify_state(draft_cap) } else { 0 };
         }
-        let mut native_mtp = mtp.is_none() && exec.native_mtp();
+        let mut native_mtp = !cfg!(feature = "polaris-fp32") && mtp.is_none() && exec.native_mtp();
         if native_mtp {
             let want = mtp_drafts(exec.max_verify_drafts());
             let copies = prompt_lookup_on && exec.copies_beside_self_drafts();
