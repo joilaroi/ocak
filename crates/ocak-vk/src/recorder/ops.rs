@@ -14,10 +14,41 @@ pub(super) fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
     }
 }
 
-/// Panics when `token` has no row in the embedding table (the engine refuses such prompts before this).
-fn check_token(ty: WType, table: &Buffer, token: u32, k: u32) {
-    let rows = table.size / ty.row_bytes(k).max(1) as u64;
-    assert!((token as u64) < rows, "token {token} is outside the {rows}-row embedding table");
+// Exact allowlist of the readers in this revision of embed.comp, including
+// SOFT. A matmul reader is not evidence that an embedding reader exists.
+fn embed_shape(ty: WType, table: u64, out: u64, off: u64, k: u32, rows: u64) -> Option<u64> {
+    use WType::*;
+    if !matches!(ty, F32 | F16 | BF16 | Q4_0 | Q5_0 | Q5_1 | Q8_0 | Q2K | Q4K |
+        Q5K | Q6K | IQ4NL | IQ3S | IQ4XS | MXFP4 | Q2_0 | PTQ1_0) {
+        return None;
+    }
+    if rows == 0 || rows > 65535 || k == 0 || k.div_ceil(256) > 65535 || table > u32::MAX as u64 {
+        return None;
+    }
+    let stride = ty.ggml().row_bytes(k as usize)? as u64;
+    let end = off.checked_add(rows.checked_mul(k as u64)?)?;
+    if stride == 0 || table < stride || end > (1u64 << 32) || end.checked_mul(4)? > out {
+        return None;
+    }
+    Some(table / stride)
+}
+
+#[test]
+fn pe_embedding_requires_an_actual_reader() {
+    use WType::*;
+    for ty in [Q3K, IQ1M, IQ1S, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, NVFP4] {
+        assert!(embed_shape(ty, 4096, 1024, 0, 256, 1).is_none());
+    }
+    for ty in [F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q2K, Q4K, Q5K, Q6K,
+        IQ4NL, IQ3S, IQ4XS, MXFP4, Q2_0, PTQ1_0] {
+        let row = ty.row_bytes(256) as u64;
+        assert_eq!(embed_shape(ty, row*2, 2048, 256, 256, 1), Some(2));
+        assert_eq!(embed_shape(ty, row-1, 2048, 0, 256, 1), None);
+        assert_eq!(embed_shape(ty, row*2, 2047, 0, 256, 2), None);
+        assert_eq!(embed_shape(ty, row, 2048, u64::MAX, 256, 1), None);
+    }
+    assert!(embed_shape(Q4K, 4096, 2048, 0, 255, 1).is_none());
+    assert!(embed_shape(F32, 4096, u64::MAX, u32::MAX as u64, 2, 1).is_none());
 }
 
 impl<'a> Recorder<'a> {
@@ -425,9 +456,13 @@ impl<'a> Recorder<'a> {
     /// Transfer-queue copy of `bytes` from src[src_off..] to dst[dst_off..] (byte offsets), with
     /// compute <-> transfer barriers around it.
     /// Copies `bytes` of `src` to the start of `dst`, which the CPU reads, then writes `seq` to the word at `flag_off`:
-    /// once the CPU sees it (`SharedBuffer::word`), the copy is there, while the GPU goes on with what follows.
+    /// check the word only after a successful host wait.
     pub fn copy_and_signal(&mut self, src: &Buffer, dst: &Buffer, bytes: u64, flag_off: u64, seq: u32) {
+        let valid = bytes > 0 && bytes <= flag_off && flag_off.is_multiple_of(4)
+            && flag_off.checked_add(4).is_some_and(|end| end <= dst.size) && seq != 0 && src.buf != dst.buf;
+        if !self.transfer_guard(valid, "invalid completion flag") { return; }
         self.copy_buf_region(src, 0, dst, 0, bytes);
+        if self.failed.is_some() { return; }
         unsafe {
             let dev = &self.ctx.device;
             let bar = [vk::MemoryBarrier::default()
@@ -484,14 +519,18 @@ impl<'a> Recorder<'a> {
         if !copies.iter().any(|c| c.4 > 0) {
             return;
         }
+        let valid = std::ptr::eq(src.ctx.as_ref(), self.ctx) && std::ptr::eq(dst.ctx.as_ref(), self.ctx)
+            && copy_extent(src.size, src_off, dst.size, dst_off, bytes, src.buf == dst.buf);
+        if !self.transfer_guard(valid, "invalid or overlapping copy") { return; }
         self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)];
             self.ctx.device.cmd_pipeline_barrier(
                 self.exec.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,
@@ -521,14 +560,16 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn zero_buf(&mut self, dst: &Buffer) {
+        if !self.transfer_guard(std::ptr::eq(dst.ctx.as_ref(), self.ctx), "foreign fill") { return; }
         self.q8_cache.clear();
         unsafe {
             let pre = [vk::MemoryBarrier::default()
-                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)
+                .src_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ | vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)];
             self.ctx.device.cmd_pipeline_barrier(
                 self.exec.cmd_buf,
-                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &pre,
@@ -877,7 +918,9 @@ impl<'a> Recorder<'a> {
     }
 
     pub fn embed(&mut self, ty: WType, table: &Buffer, token: u32, out: &Buffer, out_off: u64, k: u32) {
-        check_token(ty, table, token, k);
+        let valid = embed_shape(ty, table.size, out.size, out_off, k, 1)
+            .is_some_and(|n| (token as u64) < n);
+        if !self.transfer_guard(valid, "invalid embedding reader, index or extent") { return; }
         let pc = [ty.ggml().id(), token, off_u32(out_off), k, ty.row_bytes(k), 0];
         self.dispatch_raw(
             &self.ctx.pipelines.embed,
@@ -899,9 +942,9 @@ impl<'a> Recorder<'a> {
             self.embed(ty, table, tokens[0], out, out_off, k);
             return;
         }
-        for &t in tokens {
-            check_token(ty, table, t, k);
-        }
+        let valid = embed_shape(ty, table.size, out.size, out_off, k, tokens.len() as u64)
+            .is_some_and(|n| tokens.iter().all(|&t| (t as u64) < n));
+        if !self.transfer_guard(valid, "invalid embedding batch") { return; }
         let bytes = (tokens.len() as u64 * 4).next_multiple_of(256);
         if bytes > self.ctx.attn_scratch_bytes {
             for (b, &tok) in tokens.iter().enumerate() {
@@ -1733,7 +1776,9 @@ impl<'a> Recorder<'a> {
         batch: u32,
     ) {
         assert!(
-            n_heads * dim <= 1024 && n_heads <= 8,
+            (1..=8).contains(&n_heads) && dim > 0 && dim <= 1024 / n_heads
+                && kpool > 0 && top > 0 && pos0.checked_add(batch).is_some()
+                && wscale.is_finite() && wscale > 0.0,
             "idx_topk keeps q in 1024 floats of shared memory and at most 8 heads"
         );
         // Scores first, spread over (tokens, 64-block tiles) so concurrent workgroups share
@@ -1753,7 +1798,7 @@ impl<'a> Recorder<'a> {
                 } else {
                     &self.ctx.pipelines.idx_score
                 };
-                self.dispatch_raw(
+                self.dispatch_checked(
                     score_pipe,
                     &[q.buf, pooled.buf, score.buf, ids.buf, cnt.buf],
                     bytemuck::cast_slice(&pc),
@@ -2089,6 +2134,9 @@ impl<'a> Recorder<'a> {
 
     /// `embed` of the token that `ids[idx]` holds (a valid one), written by an earlier dispatch.
     pub fn embed_id(&mut self, ty: WType, table: &Buffer, ids: &Buffer, idx: u32, out: &Buffer, out_off: u64, k: u32) {
+        let valid = embed_shape(ty, table.size, out.size, out_off, k, 1).is_some()
+            && (idx as u64 + 1) * 4 <= ids.size;
+        if !self.transfer_guard(valid, "invalid device embedding input") { return; }
         let pc = [ty.ggml().id(), idx, off_u32(out_off), k, ty.row_bytes(k), 1];
         self.dispatch_raw(
             &self.ctx.pipelines.embed,
@@ -2120,6 +2168,11 @@ impl<'a> Recorder<'a> {
     /// `row0..row0 + rows` of `out`.
     #[allow(clippy::too_many_arguments)]
     pub fn embed_soft(&mut self, ty: WType, [table, list, res, out]: [&Buffer; 4], k: u32, scale: f32, row0: u32, rows: u32) {
+        let end = row0 as u64 + rows as u64;
+        let valid = embed_shape(ty, table.size, out.size, row0 as u64 * k as u64, k, rows as u64).is_some()
+            && end <= (1u64 << 30) && res.size >= 16 * end
+            && list.size >= rows as u64 * 8 * CANVAS_LIST as u64 && scale.is_finite();
+        if !self.transfer_guard(valid, "invalid soft embedding input") { return; }
         let pc = [ty.ggml().id(), row0, k, ty.row_bytes(k), scale.to_bits()];
         self.dispatch_raw(
             &self.ctx.pipelines.embed_soft,
@@ -2821,4 +2874,20 @@ impl<'a> Recorder<'a> {
             1,
         );
     }
+}
+
+fn copy_extent(src: u64, from: u64, dst: u64, to: u64, n: u64, alias: bool) -> bool {
+    from.checked_add(n).is_some_and(|end| end <= src)
+        && to.checked_add(n).is_some_and(|end| end <= dst)
+        && (!alias || from.abs_diff(to) >= n)
+}
+
+#[test]
+fn transfer_extents_do_not_wrap_or_overlap() {
+    assert!(copy_extent(8, 0, 8, 4, 4, true));
+    assert!(copy_extent(8, 0, 8, 0, 8, false));
+    assert!(!copy_extent(8, 0, 8, 3, 4, true));
+    assert!(!copy_extent(8, 3, 8, 0, 4, true));
+    assert!(!copy_extent(u64::MAX, u64::MAX-1, 8, 0, 4, false));
+    assert!(!copy_extent(8, 0, u64::MAX, u64::MAX, 1, false));
 }

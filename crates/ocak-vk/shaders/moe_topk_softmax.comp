@@ -1,4 +1,7 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
+layout(set=0,binding=4) buffer NumericFault { uint faults[]; };
+#include "pe_numeric.glsl"
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_KHR_shader_subgroup_ballot : require
@@ -39,7 +42,7 @@ void main() {
     float orig_v = -3.402823466e38;
     float v = -3.402823466e38;
     if (alive) {
-        float lv = logits[lg_off + e];
+        float lv = pe_checked(logits[lg_off + e], 1u);
         orig_v = isnan(lv) ? -3.402823466e38 : lv;
         v = orig_v;
         if (cecar && pc.cache_bias > 0.0 && floatBitsToUint(escale[1u + e]) != 0u) {
@@ -106,6 +109,14 @@ void main() {
         if (cecar && pc.k_active > 0u) kept_sum = wsum; // the dropped experts keep their share (arXiv:2609.04575)
         uint id = sel_id[e];
         float es = (pc.use_escale == 1u && id < pc.n_exp) ? escale[id] : 1.0;
-        weights[out_off + e] = sel_w[e] * (pc.scale / (kept_sum + 1e-20)) * es;
+        float weight = pe_checked(sel_w[e] * (pc.scale / (kept_sum + 1e-20)) * es, 4u);
+#ifdef POLARIS_FP32
+        if (pc.use_escale == 0u) {
+            if (e == 0u) atomicAdd(faults[1], 1u);
+            if (id >= pc.n_exp || weight < 0.0) atomicOr(faults[0], 2u);
+            for (uint j = 0u; j < e; ++j) if (sel_id[j] == id) atomicOr(faults[0], 8u);
+        }
+#endif
+        weights[out_off + e] = weight;
     }
 }

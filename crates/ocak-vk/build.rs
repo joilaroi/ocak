@@ -899,12 +899,13 @@ fn main() {
     // Compile the actual KV variants with FP32 registers, never mixed dot.
     if cfg!(feature = "polaris-fp32") {
         for (_, src, defs) in &mut jobs {
-            if src == "shaders/attn_sparse.comp" {
+            if src == "shaders/attn_sparse.comp" || src == "shaders/moe_topk_softmax.comp" {
                 defs.retain(|d| d != "-DFDOT2");
                 defs.push("-DPOLARIS_FP32".into());
             }
         }
     }
+    println!("cargo:rerun-if-changed=shaders/pe_numeric.glsl");
     let mut inventory: Vec<_> = jobs.iter().map(|(name,_,_)| name.as_str()).collect();
     inventory.sort_unstable();
     assert!(inventory.windows(2).all(|p| p[0] != p[1]));
