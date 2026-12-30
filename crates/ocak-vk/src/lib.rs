@@ -44,3 +44,6 @@ impl From<vk::Result> for VkError {
         VkError::Vk(r)
     }
 }
+
+#[cfg(test)]
+mod pe_pipelines;

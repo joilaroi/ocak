@@ -137,11 +137,7 @@ impl VkExec {
         // verify, a few slots) read just the selected experts per token. Host-resident experts must first be copied
         // to VRAM wholesale, which only amortizes over a large batch.
         let grouped = batch >= self.moe_grouped_min()
-            && ocak_vk::has_tiled_qmm(vg.ty)
-            && ocak_vk::has_tiled_qmm(vu.ty)
-            && ocak_vk::has_tiled_qmm(vd.ty)
-            && vg.k.is_multiple_of(32)
-            && vd.k.is_multiple_of(32);
+            && self.ctx.grouped_ready([(vg.ty, vg.k), (vu.ty, vu.k), (vd.ty, vd.k)]);
         // Host-resident experts: one DMA copy per tensor into VRAM so the grouped matmuls read each expert once.
         let stage_min = if n_exp >= 256 { STAGE_MIN_ROWS_256 } else { STAGE_MIN_ROWS };
         if grouped {
@@ -270,7 +266,7 @@ impl VkExec {
             return Ok(());
         }
         if grouped {
-            rec.qmm_grouped(
+            assert!(rec.qmm_grouped(
                 vg.ty,
                 wg,
                 0,
@@ -287,8 +283,8 @@ impl VkExec {
                 n_exp,
                 Some(&self.moe_list),
                 batch,
-            );
-            rec.qmm_grouped(
+            ), "grouped dispatch failed after preflight");
+            assert!(rec.qmm_grouped(
                 vu.ty,
                 wu,
                 0,
@@ -305,7 +301,7 @@ impl VkExec {
                 n_exp,
                 Some(&self.moe_list),
                 batch,
-            );
+            ), "grouped dispatch failed after preflight");
         } else {
             if let Some(cache) = cached {
                 let slices = [moe.g_slice, moe.u_slice, moe.d_slice];
@@ -374,7 +370,7 @@ impl VkExec {
         }
         rec.barrier();
         if grouped {
-            rec.qmm_grouped(
+            assert!(rec.qmm_grouped(
                 vd.ty,
                 wd,
                 0,
@@ -391,7 +387,7 @@ impl VkExec {
                 n_exp,
                 Some(&self.moe_list),
                 batch,
-            );
+            ), "grouped dispatch failed after preflight");
         } else {
             let wd_ids: (&Buffer, &Buffer) = match cached {
                 Some(c) => (&c.bufs[2], &self.cache_slot_ids),
@@ -580,10 +576,7 @@ impl VkExec {
         rec.barrier();
         let (vgu, vd) = (&g4.exp_gu, &g4.exp_down);
         let grouped = batch >= self.moe_grouped_min()
-            && ocak_vk::has_tiled_qmm(vgu.ty)
-            && ocak_vk::has_tiled_qmm(vd.ty)
-            && vgu.k.is_multiple_of(32)
-            && vd.k.is_multiple_of(32);
+            && self.ctx.grouped_ready([(vgu.ty, vgu.k), (vgu.ty, vgu.k), (vd.ty, vd.k)]);
         if grouped {
             rec.moe_group(&self.top_ids, &self.moe_list, batch * n_used, n_exp, batch);
             rec.barrier();
@@ -670,7 +663,7 @@ impl VkExec {
                 self.record_cached(rec, li, moe, cache, 0, batch * n_used, &[&vgu.buf, &vd.buf], &slices)?;
             }
             if grouped {
-                rec.qmm_grouped(
+                assert!(rec.qmm_grouped(
                     vgu.ty,
                     wgu,
                     0,
@@ -687,7 +680,7 @@ impl VkExec {
                     n_exp,
                     Some(&self.moe_list),
                     batch,
-                );
+                ), "grouped dispatch failed after preflight");
             } else {
                 for t in 0..batch {
                     rec.qmv_id_batch(
@@ -711,7 +704,7 @@ impl VkExec {
             rec.geglu_split(&self.gate, &self.act, batch * n_used, n_ffe);
             rec.barrier();
             if grouped {
-                rec.qmm_grouped(
+                assert!(rec.qmm_grouped(
                     vd.ty,
                     wd,
                     0,
@@ -728,7 +721,7 @@ impl VkExec {
                     n_exp,
                     Some(&self.moe_list),
                     batch,
-                );
+                ), "grouped dispatch failed after preflight");
             } else {
                 for t in 0..batch {
                     rec.qmv_id_batch(

@@ -12,6 +12,9 @@ path = "src/bin/ocakd.rs"
 name = "ocak"
 path = "src/bin/ocak.rs"
 
+[features]
+polaris-fp32 = ["ocak-engine/polaris-fp32", "ocak-vk/polaris-fp32"]
+
 [dependencies]
 anyhow.workspace = true
 axum.workspace = true

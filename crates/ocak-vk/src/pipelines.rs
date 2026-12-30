@@ -937,7 +937,9 @@ impl Pipelines {
             idx_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_topk.spv")), "idx_topk", 5, 32)?,
             idx_score: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score.spv")), "idx_score", 5, 32)?,
             idx_score4: bp(include_bytes!(concat!(env!("OUT_DIR"), "/idx_score4.spv")), "idx_score4", 5, 32)?,
-            attn_sparse: if !has_fp16 {
+            attn_sparse: if cfg!(feature = "polaris-fp32") {
+                Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?)
+            } else if !has_fp16 {
                 None
             } else if has_mixed_dot {
                 Some(bp(kv_spv!("attn_sparse_f2"), "attn_sparse", 7, 40)?)
@@ -1325,7 +1327,33 @@ impl Pipelines {
                     bp(pack16_spv!("qmmg_q2_0"), "qmmg_q2_0", 5, 52)?,
                 ]
             } else {
-                Vec::new()
+                vec![
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q4_k_f32s.spv")), "qmmg_q4_k", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q5_k_f32s.spv")), "qmmg_q5_k", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q6_k_f32s.spv")), "qmmg_q6_k", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q2_k_f32s.spv")), "qmmg_q2_k", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q3_k_f32s.spv")), "qmmg_q3_k", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q8_0_f32s.spv")), "qmmg_q8_0", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q4_0_f32s.spv")), "qmmg_q4_0", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f16_f32s.spv")), "qmmg_f16", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_f32_f32s.spv")), "qmmg_f32", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq3_s_f32s.spv")), "qmmg_iq3_s", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq3_xxs_f32s.spv")), "qmmg_iq3_xxs", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq2_xs_f32s.spv")), "qmmg_iq2_xs", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq2_s_f32s.spv")), "qmmg_iq2_s", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq2_xxs_f32s.spv")), "qmmg_iq2_xxs", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq1_s_f32s.spv")), "qmmg_iq1_s", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq1_m_f32s.spv")), "qmmg_iq1_m", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq4_xs_f32s.spv")), "qmmg_iq4_xs", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_iq4_nl_f32s.spv")), "qmmg_iq4_nl", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_bf16_f32s.spv")), "qmmg_bf16", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_nvfp4_f32s.spv")), "qmmg_nvfp4", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_ptq1_0_f32s.spv")), "qmmg_ptq1_0", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q5_0_f32s.spv")), "qmmg_q5_0", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q5_1_f32s.spv")), "qmmg_q5_1", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_mxfp4_f32s.spv")), "qmmg_mxfp4", 5, 52)?,
+                    bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmmg_q2_0_f32s.spv")), "qmmg_q2_0", 5, 52)?,
+                ]
             },
             qmvi: vec![
                 bp(include_bytes!(concat!(env!("OUT_DIR"), "/qmvi_q4_k.spv")), "qmvi_q4_k", 5, 32)?,

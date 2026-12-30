@@ -1221,10 +1221,10 @@ impl Qwen4VkExec {
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
         let _ = (idx_heads, idx_top_k);
-        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head and requires shaderFloat16.
-        if idx_dim > 0 && !ctx.has_fp16() {
+        // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head with a dedicated FP32 build on Polaris.
+        if idx_dim > 0 && !ctx.sparse_ready() {
             return Err(EngineError::Unsupported(
-                "qwen4exp sparse attention requires Vulkan shaderFloat16".into(),
+                "qwen4exp sparse attention pipeline unavailable".into(),
             ));
         }
         if idx_dim > 0 && (hd != 256 || n_head != 8 * n_kv) {
@@ -3985,11 +3985,7 @@ impl Qwen4VkExec {
             32
         } else {
             8
-        } && ocak_vk::has_tiled_qmm(e.gate.ty)
-            && ocak_vk::has_tiled_qmm(e.up.ty)
-            && ocak_vk::has_tiled_qmm(e.down.ty)
-            && e.gate.k.is_multiple_of(32)
-            && e.down.k.is_multiple_of(32)
+        } && self.ctx.grouped_ready([(e.gate.ty, e.gate.k), (e.up.ty, e.up.k), (e.down.ty, e.down.k)])
     }
 
     /// Routed experts on the GPU: router top-k, gate/up/down, weighted sum into `moe_up`. Prefill-sized batches use
@@ -4068,12 +4064,12 @@ impl Qwen4VkExec {
             if let (Some(st), true, None) = (stage, in_gtt, pre) {
                 rec.copy_buf_bytes(ed_buf, &st[2], e.d_slice * n_exp as u64);
             }
-            rec.qmm_grouped(
+            assert!(rec.qmm_grouped(
                 e.gate.ty, wg, 0, e.g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, e.gate.k, e.gate.m, n_exp, list, bt,
-            );
-            rec.qmm_grouped(
+            ), "grouped dispatch failed after preflight");
+            assert!(rec.qmm_grouped(
                 e.up.ty, wu, 0, e.u_slice, &b.mixed, 0, ne, n_used, bt, &b.e_up, 0, e.up.k, e.up.m, n_exp, list, bt,
-            );
+            ), "grouped dispatch failed after preflight");
             rec.barrier();
             if rec
                 .quantize_swiglu_q8(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, n_ffe, bt * n_used, e.down.ty, false)
@@ -4082,7 +4078,7 @@ impl Qwen4VkExec {
                 rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
                 rec.barrier();
             }
-            rec.qmm_grouped(
+            assert!(rec.qmm_grouped(
                 e.down.ty,
                 wd,
                 0,
@@ -4099,7 +4095,7 @@ impl Qwen4VkExec {
                 n_exp,
                 list,
                 bt,
-            );
+            ), "grouped dispatch failed after preflight");
         } else {
             // Host-resident layers with a cache serve short batches from VRAM slots (up to 32 routed ids, or up to
             // `MAX_IDS_LIMIT` for the batched multi-slot decode where one pass covers several rows).
@@ -4270,11 +4266,7 @@ impl Qwen4VkExec {
         let stream_prefill = !multi
             && bt >= 64
             && self.stage.is_some()
-            && ocak_vk::has_tiled_qmm(gate.ty)
-            && ocak_vk::has_tiled_qmm(up.ty)
-            && ocak_vk::has_tiled_qmm(down.ty)
-            && gate.k.is_multiple_of(32)
-            && down.k.is_multiple_of(32);
+            && self.ctx.grouped_ready([(gate.ty, gate.k), (up.ty, up.k), (down.ty, down.k)]);
 
         if fused {
             let l = &self.layers[il];
@@ -4352,12 +4344,12 @@ impl Qwen4VkExec {
             let b = &self.b;
             let st = self.stage.as_ref().expect("prefill stage");
             let list = Some(&b.moe_list);
-            rec.qmm_grouped(
+            assert!(rec.qmm_grouped(
                 gate.ty, &st[0], 0, g_slice, &b.mixed, 0, ne, n_used, bt, &b.e_gate, 0, gate.k, gate.m, n_exp, list, bt,
-            );
-            rec.qmm_grouped(
+            ), "grouped dispatch failed after preflight");
+            assert!(rec.qmm_grouped(
                 up.ty, &st[1], 0, u_slice, &b.mixed, 0, ne, n_used, bt, &b.e_up, 0, up.k, up.m, n_exp, list, bt,
-            );
+            ), "grouped dispatch failed after preflight");
             rec.barrier();
             if rec
                 .quantize_swiglu_q8(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, n_ffe, bt * n_used, down.ty, false)
@@ -4366,7 +4358,7 @@ impl Qwen4VkExec {
                 rec.swiglu(&b.e_gate, 0, &b.e_up, 0, &b.e_act, 0, bt * n_used * n_ffe);
                 rec.barrier();
             }
-            rec.qmm_grouped(
+            assert!(rec.qmm_grouped(
                 down.ty,
                 &st[2],
                 0,
@@ -4383,7 +4375,7 @@ impl Qwen4VkExec {
                 n_exp,
                 list,
                 bt,
-            );
+            ), "grouped dispatch failed after preflight");
             rec.barrier();
             rec.add_scaled_id_tokens(&b.moe_up, 0, &b.e_tmp, 0, &b.top_w, ne, 0, n_used, true, bt);
             rec.barrier();
@@ -4788,11 +4780,7 @@ impl Qwen4VkExec {
                     }
                     self.layers[il].exp.as_ref().is_some_and(|e| {
                         e.is_disk()
-                            && ocak_vk::has_tiled_qmm(e.gate.ty)
-                            && ocak_vk::has_tiled_qmm(e.up.ty)
-                            && ocak_vk::has_tiled_qmm(e.down.ty)
-                            && e.gate.k.is_multiple_of(32)
-                            && e.down.k.is_multiple_of(32)
+                            && self.ctx.grouped_ready([(e.gate.ty, e.gate.k), (e.up.ty, e.up.k), (e.down.ty, e.down.k)])
                     })
                 })
                 .collect();

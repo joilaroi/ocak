@@ -1,14 +1,21 @@
 #version 460
 #extension GL_KHR_shader_subgroup_clustered : require
 #extension GL_KHR_shader_subgroup_ballot : require
+#ifdef POLARIS_FP32
+#define PE_f16vec2 vec2
+#define PE_f16vec4 vec4
+#else
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define PE_f16vec2 f16vec2
+#define PE_f16vec4 f16vec4
+#endif
 #ifdef FDOT2
 #extension GL_EXT_spirv_intrinsics : require
 // fp16 x fp16 dot with fp32 accumulate (VK_VALVE_shader_mixed_float_dot_product).
 spirv_instruction(extensions = ["SPV_VALVE_mixed_float_dot_product"], capabilities = [6912], id = 6916)
-float fdot2mix(f16vec2 a, f16vec2 b, float c);
+float fdot2mix(PE_f16vec2 a, PE_f16vec2 b, float c);
 #else
-float fdot2mix(f16vec2 a, f16vec2 b, float c) { return fma(float(a.y), float(b.y), fma(float(a.x), float(b.x), c)); }
+float fdot2mix(PE_f16vec2 a, PE_f16vec2 b, float c) { return fma(float(a.y), float(b.y), fma(float(a.x), float(b.x), c)); }
 #endif
 // Qwen4 sparse attention over the Q8 paged KV cache (head_dim 256, 8 query heads per KV head). One workgroup per
 // (KV head, token): 8 waves walk the token's positions (the blocks listed in ids[t][..], `cnt[t]` of them, `kpool`
@@ -100,7 +107,7 @@ void main() {
     uint rowk = pc.n_kv * hwk;
     uint rowv = pc.n_kv * hwv;
 
-    f16vec2 qreg[G][4];
+    PE_f16vec2 qreg[G][4];
     vec4 acc[G][2];
     float m[G];
     float l[G];
@@ -109,7 +116,7 @@ void main() {
         for (uint j = 0u; j < 2u; j++) {
             uint w = lane + j * 32u;
             uint qb = (t * pc.n_heads + h) * hd + 4u * w;
-            f16vec4 q4 = f16vec4(vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * pc.scale);
+            PE_f16vec4 q4 = PE_f16vec4(vec4(q[qb], q[qb + 1u], q[qb + 2u], q[qb + 3u]) * pc.scale);
             qreg[g][2u * j] = q4.xy;
             qreg[g][2u * j + 1u] = q4.zw;
             acc[g][j] = vec4(0.0);
@@ -122,8 +129,8 @@ void main() {
     uint hi = min(ntok, lo + per);
     for (uint i0 = lo + wave; i0 < hi; i0 += NG * BT) {
         float sc[BT][G];
-        f16vec4 v0[BT / 2u][2];  // value pairs of two keys: (first.x, second.x, first.y, second.y) ...
-        f16vec4 v1[BT / 2u][2];  // ... and the same for .z and .w
+        PE_f16vec4 v0[BT / 2u][2];  // value pairs of two keys: (first.x, second.x, first.y, second.y) ...
+        PE_f16vec4 v1[BT / 2u][2];  // ... and the same for .z and .w
         for (uint kk = 0u; kk < BT; kk++) {
             uint i = i0 + kk * NG;
             bool ok = i < hi;
@@ -140,12 +147,12 @@ void main() {
             for (uint g = 0u; g < G; g++) part[g] = 0.0;
             for (uint j = 0u; j < 2u; j++) {
                 uint w = lane + j * 32u;
-                f16vec4 k4 = f16vec4(DEC_K(kb, w));
+                PE_f16vec4 k4 = PE_f16vec4(DEC_K(kb, w));
                 for (uint g = 0u; g < G; g++) {
                     part[g] = fdot2mix(qreg[g][2u * j], k4.xy, part[g]);
                     part[g] = fdot2mix(qreg[g][2u * j + 1u], k4.zw, part[g]);
                 }
-                f16vec4 v4 = f16vec4(DEC_V(vb, w));
+                PE_f16vec4 v4 = PE_f16vec4(DEC_V(vb, w));
                 if ((kk & 1u) == 0u) {
                     v0[kk >> 1u][j].xz = v4.xy;
                     v1[kk >> 1u][j].xz = v4.zw;
@@ -167,7 +174,7 @@ void main() {
                 float p0 = exp(sc[2u * kp][g] - m_new);
                 float p1 = exp(sc[2u * kp + 1u][g] - m_new);
                 l[g] += p0 + p1;
-                f16vec2 pe = f16vec2(p0, p1);
+                PE_f16vec2 pe = PE_f16vec2(p0, p1);
                 for (uint j = 0u; j < 2u; j++) {
                     acc[g][j].x = fdot2mix(pe, v0[kp][j].xy, acc[g][j].x);
                     acc[g][j].y = fdot2mix(pe, v0[kp][j].zw, acc[g][j].y);
