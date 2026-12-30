@@ -839,3 +839,31 @@ pub(crate) fn qmv_id_int8(ty: WType, k: u32, m: u32, count: u32, x_stride: u32, 
     let ok = qmv_int8_enabled() && count <= 32 && k_ok && (x_stride == 0 || x_stride == k) && slice_bytes.is_multiple_of(4);
     qi.filter(|_| ok)
 }
+
+impl VkContext {
+
+    /// Plan the entire triplet before any producer writes to its output.
+    pub fn grouped_ready(&self, shapes: [(WType, u32); 3]) -> bool {
+        group_available(shapes, self.pipelines.qmmg.len())
+    }
+
+    pub fn id_ready(&self, ty: WType) -> bool {
+        qmmt_index(ty) < self.pipelines.qmvi.len()
+    }
+}
+
+fn group_available(shapes: [(WType, u32); 3], count: usize) -> bool {
+    shapes.into_iter().all(|(ty,k)| k != 0 && k.is_multiple_of(32) && qmmt_index(ty) < count)
+}
+
+#[test]
+fn pe_group() {
+    let a = [(WType::Q4K,256), (WType::Q8_0,64), (WType::F32,32)];
+    assert!(group_available(a,9));
+    assert!(!group_available(a,8));
+    for i in 0..3 {
+        let mut b = a;
+        b[i].1 = 31;
+        assert!(!group_available(b,25));
+    }
+}
