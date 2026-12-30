@@ -730,7 +730,7 @@ impl VkContext {
                 )
             };
             let rdna3_plus = crate::select::is_rdna3_plus(vendor_id, mixed_sign_dot);
-            let use_tn16 = crate::select::use_qmm_tn16(rdna3_plus);
+            let use_tn16 = !cfg!(feature = "polaris-fp32") && crate::select::use_qmm_tn16(rdna3_plus);
             let use_mmq_prefill = crate::select::use_mmq_prefill(vendor_id, !chosen.info.discrete, int8_dot);
             let row_tiles = crate::select::row_tiles(radv, int8_dot);
             let qmmt_min = crate::select::qmmt_min_batch(vendor_id, !chosen.info.discrete);
@@ -771,7 +771,7 @@ impl VkContext {
                 let mut avail12 = vk::PhysicalDeviceVulkan12Features::default();
                 let mut avail2 = vk::PhysicalDeviceFeatures2::default().push_next(&mut avail12);
                 instance.get_physical_device_features2(phys, &mut avail2);
-                avail12.shader_float16 != 0
+                !cfg!(feature = "polaris-fp32") && avail12.shader_float16 != 0
             };
             let coopmat_k = has_fp16
                 .then(|| crate::coopmat::pick(&entry, &instance, phys, &exts, radv, &device_name))
@@ -1180,6 +1180,10 @@ impl VkContext {
     }
 
     /// Whether the device supports `shaderFloat16` compute arithmetic.
+    pub fn sparse_ready(&self) -> bool {
+        self.pipelines.attn_sparse.is_some()
+    }
+
     pub fn has_fp16(&self) -> bool {
         self.has_fp16
     }

@@ -907,7 +907,7 @@ fn main() {
             src.to_string(),
             vec![format!("-D{def}"), gdef.to_string()],
         ));
-        if kind == 0 {
+        if kind <= 1 {
             // Separate FP32 shared-memory build for GPUs without shaderFloat16 (keeps FP16/PACK16 builds untouched).
             jobs.push((
                 format!("{prefix}_{name}_f32s"),
@@ -924,6 +924,19 @@ fn main() {
         }
     }
 
+    // Compile the actual KV variants with FP32 registers, never mixed dot.
+    if cfg!(feature = "polaris-fp32") {
+        for (_, src, defs) in &mut jobs {
+            if src == "shaders/attn_sparse.comp" {
+                defs.retain(|d| d != "-DFDOT2");
+                defs.push("-DPOLARIS_FP32".into());
+            }
+        }
+    }
+    let mut inventory: Vec<_> = jobs.iter().map(|(name,_,_)| name.as_str()).collect();
+    inventory.sort_unstable();
+    assert!(inventory.windows(2).all(|p| p[0] != p[1]));
+    std::fs::write(out_dir.join("polaris-modules.txt"),inventory.join("\n")).unwrap();
     let compiler = if has_glslc {
         Compiler::Glslc("glslc")
     } else if has_usr_glslc {
