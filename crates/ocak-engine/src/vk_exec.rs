@@ -128,6 +128,7 @@ struct AheadKey {
 }
 
 pub(crate) fn max_verify() -> usize {
+    if cfg!(feature = "polaris-fp32") { return 1; }
     crate::exec::max_verify_override()
         .unwrap_or(DEFAULT_MAX_VERIFY)
         .max(DEFAULT_MAX_VERIFY)
@@ -142,6 +143,7 @@ fn env_usize(name: &str) -> Option<usize> {
 
 /// Most tokens a masked-diffusion model drafts for itself per step, 0 for other models.
 pub(crate) fn mask_drafts(cfg: &ModelConfig) -> usize {
+    if cfg!(feature = "polaris-fp32") { return 0; }
     let on = std::env::var("OCAK_SELF_DRAFT").map_or(true, |v| v != "0");
     // More are rarely right, and from 16 tokens on a verification would use the prompt's attention kernel, whose rounding
     // is not that of plain decoding.
@@ -960,6 +962,7 @@ impl Executor for VkExec {
     }
 
     fn max_verify_drafts(&self) -> usize {
+    if cfg!(feature = "polaris-fp32") { return 0; }
         // Prompt lookup on ShortConv models drafts one token at a time; only a DFlash drafter asks for more.
         if crate::exec::max_verify_override().is_none()
             && self

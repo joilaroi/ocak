@@ -166,7 +166,7 @@ impl NativeEngine {
 
     /// Whether the single-request path drafts with the model's MTP head.
     fn solo_mtp_ok(&self) -> bool {
-        self.has_mtp()
+        !cfg!(feature = "polaris-fp32") && self.has_mtp()
             // Sampled decoding is lossless too: the next token is sampled from the target model's
             // own logits and the draft is accepted only if it equals that sample.
             && std::env::var("OCAK_DISABLE_MTP").is_err()
@@ -760,11 +760,11 @@ impl NativeEngine {
         // followed the most recent earlier occurrence of the current n-gram, verified by the same
         // batched pass as MTP drafts (lossless). Backs off while proposals keep being rejected.
         let use_draft = self.draft.is_some();
-        let mut use_lookup = self.mtp.is_none()
+        let mut use_lookup = !cfg!(feature = "polaris-fp32") && self.mtp.is_none()
             && !self.native_mtp
             && (self.prompt_lookup || use_draft || use_dflash || self.exec.self_drafts() > 0)
             && self.verify_cap > 0;
-        let mut use_self = self.exec.self_drafts() > 0;
+        let mut use_self = !cfg!(feature = "polaris-fp32") && self.exec.self_drafts() > 0;
         // Drafts also where plain steps are faster (to compare the two).
         let self_always = ["OCAK_SELF_DRAFT", "OCAK_ZAYA_DRAFT"]
             .iter()

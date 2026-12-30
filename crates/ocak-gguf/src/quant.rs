@@ -195,7 +195,7 @@ impl GgmlType {
         if !n_elems.is_multiple_of(be) {
             return None;
         }
-        Some(n_elems / be * bb)
+        (n_elems / be).checked_mul(bb)
     }
 
     /// Types `dequantize_row` implements.

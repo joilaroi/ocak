@@ -18,6 +18,7 @@ use std::sync::Arc;
 /// `(OCAK_EXPERT_K_ACTIVE, OCAK_EXPERT_K_ACTIVE_MIN_LAYER)`: from that layer on, only the first so many of a token's
 /// experts run (0 = all).
 fn active_experts() -> (u32, usize) {
+    if cfg!(feature = "polaris-fp32") { return (0,0); }
     static V: std::sync::OnceLock<(u32, usize)> = std::sync::OnceLock::new();
     let read = |name| std::env::var(name).ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
     *V.get_or_init(|| (read("OCAK_EXPERT_K_ACTIVE"), read("OCAK_EXPERT_K_ACTIVE_MIN_LAYER") as usize))
@@ -25,6 +26,7 @@ fn active_experts() -> (u32, usize) {
 
 /// `(OCAK_CACHE_ROUTE_BIAS, OCAK_MISS_SKIP_THRESH)`, 0 = off: see `moe_topk_softmax_cecar_batch`.
 fn cache_routing() -> (f32, f32) {
+    if cfg!(feature = "polaris-fp32") { return (0.0,0.0); }
     static V: std::sync::OnceLock<(f32, f32)> = std::sync::OnceLock::new();
     let read = |name| {
         let v = std::env::var(name).ok().and_then(|v| v.parse::<f32>().ok());
@@ -55,6 +57,7 @@ fn mtp_routing() -> (u32, f32) {
 /// the recording asks for one, so independent work in one phase (the down experts' cache fill next to the gate/up
 /// matvecs, the shared expert next to the routed ones, q/k/v and the router) can overlap on the GPU.
 fn defer_barriers() -> bool {
+    if cfg!(feature = "polaris-fp32") { return false; }
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("OCAK_QWEN4_DEFER").map_or(true, |v| v != "0"))
 }
@@ -645,9 +648,21 @@ struct Inp {
     rope: [i32; 3],
 }
 
+fn validate_gpu_layout(m: &Mat, ty: &WType) -> Result<(), EngineError> {
+    let layout = m.info.checked_layout().ok_or_else(|| EngineError::Unsupported(format!("invalid weight {}", m.info.name)))?;
+    if layout.dims[0] > u32::MAX as u64 || layout.dims[1] > u32::MAX as u64
+        || layout.row > u32::MAX as u64 || ty.ggml() != layout.ty
+        || (cfg!(feature = "polaris-fp32") && !layout.fits_u32(0))
+    {
+        return Err(EngineError::Unsupported(format!("{}: GPU offset or stride incompatible", m.info.name)));
+    }
+    Ok(())
+}
+
 fn upload_mat(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
-    let raw = g.tensor_data(&m.info);
+    validate_gpu_layout(m, &ty)?;
+    let raw = g.checked_tensor_data(&m.info).ok_or_else(|| EngineError::Gguf(format!("unmapped tensor {}", m.info.name)))?;
     let buf = ctx.create_device_buffer(raw.len() as u64).map_err(be)?;
     ctx.upload(&buf, 0, raw).map_err(be)?;
     let k = m.info.ne[0] as u32;
@@ -682,7 +697,8 @@ fn experts_ahead(ctx: &Arc<VkContext>, g: &GgufFile, layers: &[[&Mat; 3]], place
 /// Uploads a stacked expert tensor to VRAM (`gtt == false`) or into host-visible GTT memory, allocated by `ahead` if given.
 fn upload_experts(ctx: &Arc<VkContext>, g: &GgufFile, m: &Mat, gtt: bool, ahead: Option<&AllocAhead<Buffer>>) -> Result<GMat, EngineError> {
     let ty = WType::from_ggml(m.info.ty).map_err(be)?;
-    let raw = g.tensor_data(&m.info);
+    validate_gpu_layout(m, &ty)?;
+    let raw = g.checked_tensor_data(&m.info).ok_or_else(|| EngineError::Gguf(format!("unmapped tensor {}", m.info.name)))?;
     let ready = if gtt { ahead.and_then(|a| a.take(raw.len() as u64)) } else { None };
     let buf = if let Some(b) = ready {
         ctx.fill_gtt_weights(&b, raw).map_err(be)?;
@@ -868,6 +884,7 @@ const VRAM_ADAPT_GROW_MARGIN: u64 = 192 << 20;
 const VRAM_ADAPT_MIN_SHRINK: u64 = 64 << 20;
 
 fn vram_adapt_enabled() -> bool {
+    if cfg!(feature = "polaris-fp32") { return false; }
     std::env::var("OCAK_EXPERT_VRAM_ADAPT").as_deref() != Ok("0")
 }
 
@@ -1025,6 +1042,7 @@ struct GrowState {
 
 /// What the expert placement depends on besides the VRAM budget.
 struct PlanInputs {
+    expert_count: usize,
     lbytes: Vec<u64>,
     /// Layers that live in host memory (the largest ones that fit the host-visible budget).
     host_set: Vec<bool>,
@@ -1065,6 +1083,7 @@ impl PlanInputs {
             .unwrap_or(12);
         Self {
             lbytes,
+            expert_count: n_exp_total,
             host_set,
             max_expert_bytes,
             max_all_expert_bytes,
@@ -1088,7 +1107,9 @@ impl PlanInputs {
         let resident_bytes: u64 = (0..n_l).filter(|&i| !self.host_set[i]).map(|i| self.lbytes[i]).sum();
         let cached_plan = {
             let left = vram_budget.saturating_sub(resident_bytes);
-            let slots = if n_host > 0 {
+            let slots = if cfg!(feature = "polaris-fp32") {
+                crate::placement_cost::uniform_slots(left,n_host,self.expert_count,self.max_expert_bytes)
+            } else if n_host > 0 {
                 (left / (n_host as u64 * self.max_expert_bytes.max(1))) as usize
             } else {
                 0
@@ -1118,7 +1139,9 @@ impl PlanInputs {
             }
         };
         if want_disk {
-            let raw_slots = (vram_budget / (n_l as u64 * self.max_all_expert_bytes.max(1))) as usize;
+            let raw_slots = if cfg!(feature = "polaris-fp32") {
+                crate::placement_cost::uniform_slots(vram_budget, n_l, self.expert_count, self.max_all_expert_bytes)
+            } else { (vram_budget / (n_l as u64 * self.max_all_expert_bytes.max(1))) as usize };
             if raw_slots >= self.min_slots {
                 let slots = raw_slots.min(128);
                 // If VRAM exceeds 128 slots/layer across all layers, promote the smallest layers to full Resident.
@@ -1128,7 +1151,7 @@ impl PlanInputs {
                 for il in 0..n_l {
                     place[il] = Place::DiskCached(slots);
                 }
-                if slots == 128 {
+                if slots == 128 && !cfg!(feature = "polaris-fp32") {
                     let slot_cost = 128u64 * self.max_all_expert_bytes;
                     for &il in &by_small {
                         let extra = self.lbytes[il].saturating_sub(slot_cost);
@@ -1160,6 +1183,7 @@ impl PlanInputs {
 
 /// The file of the MTP head that goes with `g`, unless drafting is off.
 fn mtp_file(g: &Arc<GgufFile>) -> Option<Arc<GgufFile>> {
+    if cfg!(feature = "polaris-fp32") { return None; }
     if std::env::var_os("OCAK_DISABLE_MTP").is_some() || std::env::var("OCAK_QWEN4_MTP").is_ok_and(|v| v == "0") {
         return None;
     }
@@ -1208,7 +1232,10 @@ impl Qwen4VkExec {
         let (n, hc, n_head, n_kv, hd, _n_rot) = cpu.dims();
         let (kh, vh, sd, k_conv) = cpu.ssm_dims();
         let (idx_heads, idx_dim, idx_top_k, idx_kpool) = cpu.idx_params();
-        let _ = (idx_heads, idx_top_k);
+        if idx_dim > 0 && (idx_heads == 0 || idx_top_k == 0 || idx_kpool == 0 ||
+            idx_heads.checked_mul(idx_dim).is_none_or(|n| n > 1024)) {
+            return Err(EngineError::Unsupported("invalid QSA index geometry".into()));
+        }
         // attn_sparse.comp is written for head_dim 256 and 8 query heads per KV head with a dedicated FP32 build on Polaris.
         if idx_dim > 0 && !ctx.sparse_ready() {
             return Err(EngineError::Unsupported(
@@ -1230,7 +1257,7 @@ impl Qwen4VkExec {
         let pb = crate::qwen4_vk_batch_for(ctx.vram_bytes());
         // Sequence buffers padded by a prefill chunk (`cap + pb`) are padded for the biggest chunk used, the lent one
         // included, so a lend never has to resize them.
-        let pb_lend = qwen4_pb_lend(pb);
+        let pb_lend = if cfg!(feature = "polaris-fp32") { 0 } else { qwen4_pb_lend(pb) };
         let pb_pad = pb.max(pb_lend);
         let plan = crate::qwen4_exec::Qwen4Mem::of_layers(&g, pb, span.clone());
         let tel = crate::gpu_mem::amd_telemetry(&ctx);
@@ -1241,7 +1268,11 @@ impl Qwen4VkExec {
         } else {
             0
         };
-        let env_mb = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).map(|v| v << 20);
+        let env_mb = |k: &str| -> Result<Option<u64>, EngineError> {
+            std::env::var_os(k).map(|v| v.to_str().and_then(|v| v.trim().parse::<u64>().ok())
+                .and_then(|n| n.checked_mul(1 << 20))
+                .ok_or_else(|| EngineError::Unsupported(format!("invalid MiB setting {k}")))).transpose()
+        };
         // MTP head: a sibling `mtp-<model>.gguf` (or OCAK_MTP_FROM). Its experts take host-visible memory and its dense
         // weights, KV, expert cache and the verify snapshots VRAM, so both budgets shrink by that much.
         // On by default with one draft per step (OCAK_QWEN4_MTP=0 turns it off): every extra verified token needs its own
@@ -1250,7 +1281,7 @@ impl Qwen4VkExec {
         // Growth: the KV and indexer caches start at `cap` tokens (not `max_ctx`) and are reallocated when a request reaches
         // further (`grow`); see docs/DESIGN-kv-grow.md. OCAK_QWEN4_GROW=0 allocates `max_ctx` up front as before,
         // OCAK_QWEN4_CAP0 sets the first capacity (tests use a small one to force tier crossings).
-        let grow_off = std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0") || tel.as_ref().is_some_and(|t| t.is_apu());
+        let grow_off = cfg!(feature = "polaris-fp32") || std::env::var("OCAK_QWEN4_GROW").is_ok_and(|v| v == "0") || tel.as_ref().is_some_and(|t| t.is_apu());
         let cap = if grow_off {
             max_ctx
         } else {
@@ -1270,7 +1301,33 @@ impl Qwen4VkExec {
         // scratch, one staging layer, the KV/indexer caches for `cap`, the MTP head's fixed-window caches and a margin.
         let vk_vram = ctx.vram_bytes();
         let vk_free = dgpu_free(&ctx);
-        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB") {
+        let ceiling = env_mb("OCAK_QWEN4_VRAM_EXPERTS_MB")?;
+        let polaris = cfg!(feature = "polaris-fp32");
+        let reserve = env_mb("POLARIS_VRAM_RESERVE_MIB")?.unwrap_or(0);
+        let owner = Arc::clone(&ctx);
+        let heap = if polaris { owner.local_heap_budget() } else { None };
+        let margin = if heap.is_some() || vk_free.is_some() { 512u64 << 20 } else { 1024u64 << 20 };
+        let refusal = || EngineError::Backend("Polaris: insufficient or overflowing memory plan".into());
+        let _window = if polaris && heap.is_some() {
+            Some(owner.allocation_window(margin.checked_add(reserve).ok_or_else(refusal)?, vk_free).map_err(be)?)
+        } else { None };
+        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = match ceiling {
+            _ if polaris => {
+                let p = plan.as_ref().ok_or_else(refusal)?;
+                if ctx.is_integrated() { return Err(EngineError::Unsupported("dedicated GPU required".into())); }
+                let a = crate::placement_cost::Admission {
+                    uuid: ctx.physical_uuid(), heap: heap.map(|h|h.0), total: heap.map_or(vk_vram,|h|h.1),
+                    budget: heap.map(|h|h.2), usage: heap.map(|h|h.3), physical_free: vk_free,
+                    margin, reserve, weights:p.dense, scratch:p.scratch, staging:p.expert_layer,
+                    kv:(n_pages as u64).checked_mul(p.page_bytes).ok_or_else(refusal)?,
+                    other:vision.checked_add(mtp_vram).ok_or_else(refusal)?, transient:0, expert_limit:0,
+                    planned_experts:0, planned_host:0,
+                };
+                let room = a.room().ok_or_else(|| EngineError::Backend(format!("Polaris admission refused {a:?}")))?;
+                let limit = room.min(ceiling.unwrap_or(u64::MAX));
+                eprintln!("polaris heap={:?} cap={cap} pages={n_pages} floor={} room={room} limit={limit}",a.heap,margin+reserve);
+                Box::new(move |c| if c == cap { limit } else { 0 })
+            }
             Some(v) => Box::new(move |_| v),
             None => match (&plan, &tel) {
                 // On an APU, VRAM and GTT are the same physical RAM: skip a separate VRAM expert cache
@@ -1333,7 +1390,8 @@ impl Qwen4VkExec {
         let vram_budget = budget_for(cap);
         let disk_mode = DiskCacheMode::from_env();
         let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
-        let gtt_budget = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB").unwrap_or_else(|| match (&plan, &tel) {
+        let gtt_ceiling = env_mb("OCAK_QWEN4_GTT_EXPERTS_MB")?;
+        let automatic = match (&plan, &tel) {
             (Some(p), Some(t)) if t.is_apu() => {
                 let raw_extra = if crate::qwen4_exec::qwen4_raw_in_gtt() {
                     p.raw_page_bytes
@@ -1368,11 +1426,25 @@ impl Qwen4VkExec {
                 host_cap.saturating_sub(host_reserve + mtp_gtt)
             }
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
-        });
-        let n_exp_total = cpu.n_expert_used().0;
+        };
+        let gtt_budget = if polaris { automatic.min(gtt_ceiling.unwrap_or(u64::MAX)) } else { gtt_ceiling.unwrap_or(automatic) };
+        let (n_exp_total, fanout) = cpu.n_expert_used();
+        if fanout == 0 || fanout > n_exp_total || n_exp_total > 256 {
+            return Err(EngineError::Unsupported("invalid expert geometry".into()));
+        }
+        let mut total = 0u64;
+        for layer in layers_w {
+            for m in [&layer.ffn.gate_exps, &layer.ffn.up_exps, &layer.ffn.down_exps] {
+                validate_gpu_layout(m, &WType::from_ggml(m.info.ty).map_err(be)?)?;
+                if m.info.ne[2] != n_exp_total as u64 || m.info.ne[3] != 1 || g.checked_tensor_data(&m.info).is_none() {
+                    return Err(EngineError::Unsupported(format!("invalid expert layout {}",m.info.name)));
+                }
+                total = total.checked_add(m.info.n_bytes).ok_or_else(refusal)?;
+            }
+        }
         let n_l = layers_w.len();
         let is_apu = tel.as_ref().is_some_and(|t| t.is_apu()) || ctx.is_integrated();
-        let pi = PlanInputs::new_with_mode(
+        let mut pi = PlanInputs::new_with_mode(
             layers_w
                 .iter()
                 .map(|l| l.ffn.gate_exps.info.n_bytes + l.ffn.up_exps.info.n_bytes + l.ffn.down_exps.info.n_bytes)
@@ -1382,6 +1454,7 @@ impl Qwen4VkExec {
             disk_mode,
             is_apu,
         );
+        pi.min_slots = pi.min_slots.max(fanout);
         // When DiskCached is chosen (0 GTT host layers), fold the 384 MiB extra margin for the 120 Vulkan
         // ExpertCache allocations + WDDM page-table overhead into `budget_for` itself so both initial load
         // AND `grow()` / `replan()` at 32K+ stay cleanly inside 8 GB VRAM without ever spilling to GTT/CPU.
@@ -5091,10 +5164,11 @@ impl Executor for Qwen4VkExec {
     }
 
     fn supports_hybrid_slots(&self) -> bool {
-        true
+        !cfg!(feature = "polaris-fp32")
     }
 
     fn slot_state_alloc(&mut self, id: usize) -> Result<bool, EngineError> {
+        if cfg!(feature = "polaris-fp32") { return Ok(false); }
         if self.slots.len() <= id {
             self.slots.resize_with(id + 1, || None);
         }
@@ -5482,6 +5556,7 @@ impl Executor for Qwen4VkExec {
     }
 
     fn reserve_verify_state(&mut self, want_drafts: usize) -> usize {
+        if cfg!(feature = "polaris-fp32") { return 0; }
         // Allocated now, sized for the drafts the engine will use, so a shortage turns speculation off at load
         // instead of pushing buffers out of VRAM at the first verify.
         let cap_max = self.max_verify_drafts();
@@ -5692,6 +5767,7 @@ impl Part for Qwen4VkExec {
     }
 
     fn can_verify(&mut self, n: usize) -> bool {
+        if cfg!(feature = "polaris-fp32") { return false; }
         (2..=self.ver_cap + 1).contains(&n) && self.ensure_ver(self.ver_cap).is_ok()
     }
 
