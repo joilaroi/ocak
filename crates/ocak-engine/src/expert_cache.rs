@@ -185,22 +185,53 @@ impl ExpertCache {
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). At most `MAX_SLOTS` of `slots` are used.
     /// None when VRAM runs out.
     pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
+        Self::try_new(ctx, slice_bytes, n_expert, slots).ok().flatten()
+    }
+
+    /// `new`, but only an ordinary allocation refusal means "no cache": a lost or retired device and any other failure
+    /// are returned with their original cause.
+    pub fn try_new(
+        ctx: &Arc<VkContext>,
+        slice_bytes: &[u64],
+        n_expert: usize,
+        slots: usize,
+    ) -> Result<Option<Self>, ocak_vk::VkError> {
         let slots = slots.min(MAX_SLOTS);
         if slice_bytes.iter().any(|b| b % 16 != 0) {
-            return None;
+            return Ok(None);
         }
-        let bufs = slice_bytes
-            .iter()
-            .map(|&b| ctx.create_device_buffer(b * slots as u64).ok())
-            .collect::<Option<Vec<_>>>()?;
         let words = 1 + n_expert + 2 * slots + 2;
-        let state = ctx.create_device_buffer((words * 4) as u64).ok()?;
-        ctx.upload(&state, 0, &vec![0u8; words * 4]).ok()?;
-        Some(Self {
+        let sizes: Option<Vec<u64>> = slice_bytes
+            .iter()
+            .map(|&b| b.checked_mul(slots as u64))
+            .chain(Some((words as u64).checked_mul(4)))
+            .collect::<Vec<_>>()
+            .into_iter()
+            .collect();
+        let Some(sizes) = sizes else {
+            return Ok(None);
+        };
+        let Some(mut bufs) = crate::placement_cost::all_or_none(
+            sizes.len(),
+            |i| ctx.create_device_buffer(sizes[i]),
+            ocak_vk::VkError::optional_allocation_failure,
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(state) = bufs.pop() else {
+            return Ok(None);
+        };
+        match ctx.upload(&state, 0, &vec![0u8; words * 4]) {
+            Ok(()) => {}
+            Err(e) if e.optional_allocation_failure() => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        Ok(Some(Self {
             bufs,
             state,
             slots: slots as u32,
-        })
+        }))
     }
 
     /// Running (hits, misses) of this layer's lookups (diagnostics; reads the GPU state).
