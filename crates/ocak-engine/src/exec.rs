@@ -605,3 +605,9 @@ mod tests {
         assert!(!EngineError::KvExhausted.is_device_lost());
     }
 }
+
+#[test]
+fn polaris_i1_retired_requires_reload() {
+    assert!(EngineError::Backend("vulkan context retired: invalid numerical decision".into()).is_device_lost());
+    assert!(!EngineError::Backend("ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
+}
