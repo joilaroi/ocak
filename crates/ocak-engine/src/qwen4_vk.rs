@@ -874,6 +874,15 @@ const VRAM_ADAPT_SHRINK_EXTRA: u64 = 64 << 20;
 const VRAM_ADAPT_GROW_MARGIN: u64 = 192 << 20;
 const VRAM_ADAPT_MIN_SHRINK: u64 = 64 << 20;
 
+#[cfg(all(test, feature = "polaris-fp32"))]
+#[test]
+fn polaris_i1_exact_route_policy() {
+    assert_eq!(active_experts(), (0, 0));
+    assert_eq!(cache_routing(), (0.0, 0.0));
+    assert!(!defer_barriers());
+    assert!(!vram_adapt_enabled());
+}
+
 fn vram_adapt_enabled() -> bool {
     if cfg!(feature = "polaris-fp32") { return false; }
     std::env::var("OCAK_EXPERT_VRAM_ADAPT").as_deref() != Ok("0")
@@ -4820,7 +4829,7 @@ impl Qwen4VkExec {
                         (&self.b.router, 0, bytemuck::cast_slice_mut(&mut router)),
                     ])
                     .map_err(be)?;
-                    let moe = self.cpu.ffn_routed_batch(self.first + il, &ffn_in, &router, tokens.len());
+                    let moe = self.cpu.ffn_routed_batch(self.first + il, &ffn_in, &router, tokens.len())?;
                     ctx.upload(&self.b.moe_up, 0, bytemuck::cast_slice(&moe)).map_err(be)?;
                     rec = ctx.try_begin().map_err(be)?;
                     rec.set_defer_barriers(defer_barriers());

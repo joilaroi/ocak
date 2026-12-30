@@ -930,30 +930,21 @@ impl Qwen4Exec {
         Some(ts)
     }
 
-    fn ffn(&self, il: usize, x: &[f32]) -> Vec<f32> {
+    fn ffn(&self, il: usize, x: &[f32]) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
         let mut logits = vec![0f32; self.n_expert];
         self.mv(&f.router, x, &mut logits);
-        let mut out = self.routed_experts(il, x, &logits);
+        let mut out = self.routed_experts(il, x, &logits)?;
         let sh = self.shared_expert(il, x);
         for (o, s) in out.iter_mut().zip(&sh) {
             *o += s;
         }
-        out
+        Ok(out)
     }
 
-    fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Vec<f32> {
+    fn routed_experts(&self, il: usize, x: &[f32], logits: &[f32]) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
-        let mx = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        let mut probs: Vec<f32> = logits.iter().map(|l| (l - mx).exp()).collect();
-        let sum: f32 = probs.iter().sum();
-        for p in &mut probs {
-            *p /= sum;
-        }
-        let mut idx: Vec<usize> = (0..self.n_expert).collect();
-        idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-        idx.truncate(self.n_used);
-        let wsum: f32 = idx.iter().map(|&e| probs[e]).sum();
+        let route = crate::router::conventional(logits, self.n_used).map_err(unsupported)?;
         let n = self.n_embd;
         let mut out = vec![0f32; n];
         let (rows_gu, rows_d) = (f.gate_exps.rows(), f.down_exps.rows());
@@ -973,9 +964,9 @@ impl Qwen4Exec {
         } else {
             None
         };
-        let parts: Vec<Vec<f32>> = idx
+        let parts: Vec<Vec<f32>> = route
             .par_iter()
-            .map(|&e| {
+            .map(|&(e, w)| {
                 let mut gate = vec![0f32; rows_gu];
                 let mut up = vec![0f32; rows_gu];
                 let gw = &gate_all[e * rows_gu * rb_gu..(e + 1) * rows_gu * rb_gu];
@@ -998,7 +989,6 @@ impl Qwen4Exec {
                     k_d,
                     rows_d,
                 );
-                let w = probs[e] / wsum;
                 for v in &mut down {
                     *v *= w;
                 }
@@ -1010,32 +1000,23 @@ impl Qwen4Exec {
                 out[d] += part[d];
             }
         }
-        out
+        Ok(out)
     }
 
     /// Routed experts for `n` tokens at once: route every token, group the (token, slot) pairs by expert and run each
     /// expert's three matrices once over its tokens (`gemm`), so the weights are read once per chunk instead of once
     /// per token. `xs` holds `n` rows of `n_embd`, `logits` `n` rows of `n_expert`; each token's output is the same
     /// rank-ordered, weight-scaled sum `routed_experts` produces.
-    fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
+    fn routed_experts_batch(&self, il: usize, xs: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
         let f = &self.layers[il].ffn;
         let (ne, nu, e) = (self.n_expert, self.n_used, self.n_embd);
         let mut wts = vec![0f32; n * nu];
         let mut lists: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ne];
         for t in 0..n {
             let lg = &logits[t * ne..(t + 1) * ne];
-            let mx = lg.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-            let mut probs: Vec<f32> = lg.iter().map(|l| (l - mx).exp()).collect();
-            let sum: f32 = probs.iter().sum();
-            for p in &mut probs {
-                *p /= sum;
-            }
-            let mut idx: Vec<usize> = (0..ne).collect();
-            idx.sort_by(|&a, &b| probs[b].total_cmp(&probs[a]).then(a.cmp(&b)));
-            idx.truncate(nu);
-            let wsum: f32 = idx.iter().map(|&x| probs[x]).sum();
-            for (slot, &ex) in idx.iter().enumerate() {
-                wts[t * nu + slot] = probs[ex] / wsum;
+            let route = crate::router::conventional(lg, nu).map_err(unsupported)?;
+            for (slot, (ex, weight)) in route.into_iter().enumerate() {
+                wts[t * nu + slot] = weight;
                 lists[ex].push((t, slot));
             }
         }
@@ -1116,7 +1097,7 @@ impl Qwen4Exec {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     fn shared_expert(&self, il: usize, x: &[f32]) -> Vec<f32> {
@@ -1221,7 +1202,7 @@ impl Qwen4Exec {
                     let _ = writeln!(f, "{line}");
                 }
             }
-            let block = self.ffn(il, &cur);
+            let block = self.ffn(il, &cur)?;
             let t4 = std::time::Instant::now();
             self.prof[0] += (t1 - t0).as_secs_f64();
             self.prof[1] += (t2 - t1).as_secs_f64();
@@ -1536,7 +1517,7 @@ impl Qwen4Exec {
     }
 
     /// `ffn_routed` for a chunk of `n` tokens (rows of `x` / `logits`), batched by expert.
-    pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Vec<f32> {
+    pub(crate) fn ffn_routed_batch(&self, il: usize, x: &[f32], logits: &[f32], n: usize) -> Result<Vec<f32>, EngineError> {
         if n == 1 {
             return self.routed_experts(il, x, logits);
         }
