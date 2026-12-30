@@ -1736,10 +1736,15 @@ async function copyText(t, btn) {
 function statsText(m) {
   const t = m.timings;
   if (!t) return '';
+  // Absent or invalid values are left out; an observed zero is shown.
+  const count = v => Number.isInteger(v) && v >= 0;
+  // The engine reports rate 0 with 0 ms when it did not time the phase: that is not an observed speed.
+  const rate = (v, ms) => typeof v === 'number' && Number.isFinite(v) && v >= 0 && !(v === 0 && ms === 0);
   const parts = [];
-  if (t.prompt_n != null) parts.push(t.prompt_n + ' prompt tok' + (t.cache_n ? ' (' + t.cache_n + ' cached)' : '') + (t.prompt_per_second ? ' @ ' + t.prompt_per_second.toFixed(0) + '/s' : ''));
-  if (t.predicted_n != null) parts.push(t.predicted_n + ' tok @ ' + (t.predicted_per_second || 0).toFixed(1) + '/s');
-  if (t.mtp_drafted) parts.push('MTP ' + t.mtp_accepted + '/' + t.mtp_drafted);
+  if (count(t.prompt_n)) parts.push(t.prompt_n + ' prompt tok' + (count(t.cache_n) ? ' (' + t.cache_n + ' cached)' : '') + (rate(t.prompt_per_second, t.prompt_ms) ? ' @ ' + t.prompt_per_second.toFixed(0) + '/s' : ''));
+  if (count(t.predicted_n)) parts.push(t.predicted_n + ' tok' + (rate(t.predicted_per_second, t.predicted_ms) ? ' @ ' + t.predicted_per_second.toFixed(1) + '/s' : ''));
+  // mtp_drafted 0 is also the value when MTP is not in use, so it stays hidden.
+  if (count(t.mtp_drafted) && t.mtp_drafted > 0) parts.push('MTP ' + (count(t.mtp_accepted) ? t.mtp_accepted : 'n/a') + '/' + t.mtp_drafted);
   return parts.join(' · ');
 }
 function messageView(m, idx, isLast) {
