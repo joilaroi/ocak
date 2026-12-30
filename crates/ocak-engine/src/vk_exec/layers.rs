@@ -202,10 +202,19 @@ impl VkExec {
             rec.barrier();
         }
         self.cpu_ffn_finish(rec);
-        rec.split().map_err(|e| EngineError::Backend(e.to_string()))?;
+        let host_wait = cfg!(feature = "polaris-fp32");
+        if host_wait { rec.split_for_host() } else { rec.split() }
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
         let mut io = self.cpu_ffn_io.lock().unwrap_or_else(|e| e.into_inner());
         let io = io.as_mut().expect("CPU FFN buffers");
-        io.due = Some((li, seq));
+        if host_wait {
+            if io.xn.word(nb as usize) != seq {
+                return Err(EngineError::Backend("CPU FFN producer sequence mismatch".into()));
+            }
+            l.cpu_ffn.as_ref().expect("CPU FFN layer").run(&self.cfg, io);
+        } else {
+            io.due = Some((li, seq));
+        }
         rec.add(&self.o, 0, io.o.buffer(), 0, self.cfg.n_embd as u32);
         rec.barrier();
         Ok(())

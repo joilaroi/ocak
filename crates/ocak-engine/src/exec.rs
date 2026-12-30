@@ -30,7 +30,8 @@ impl EngineError {
     /// True when the GPU device (or the driver context) is gone: after a driver reset every further
     /// call on the same device fails, so the engine must be dropped and reloaded.
     pub fn is_device_lost(&self) -> bool {
-        const MARKERS: [&str; 8] = [
+        const MARKERS: [&str; 9] = [
+            "vulkan context retired:",
             "ERROR_DEVICE_LOST",
             "ERROR_INITIALIZATION_FAILED",
             "unspecified launch failure",
