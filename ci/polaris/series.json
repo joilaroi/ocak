@@ -1,0 +1,12 @@
+{
+  "base": "edcbe6df23d2cb6fbfb7463273f2244605a77909",
+  "base_tree": "8e7e81287c3a1b3933abaaba8a6ce813205a3110",
+  "patches": [
+    {"id":"I1-01","requires":[],"origin":"A07 6f2abf41 + Ocak sparse and grouped","tests":"pe_pipelines, pe_group, shader_limits, SPIR-V"},
+    {"id":"I1-02","requires":["I1-01"],"origin":"A07 copyq, context, stage, receipt and placement","tests":"pe_bank, transition_debits, pe_snapshot, pe_heap_contract, pe_readback, optional_storage"},
+    {"id":"I1-03","requires":["I1-02"],"origin":"A07 admission, GGUF, engine and current Qwen4 planner","tests":"pe_layout, pe_slot_stride, plan_picks_disk_cached"},
+    {"id":"I1-04","requires":[],"origin":"M07 metrics only fd97d9ca3c76cd61e98d3f88e83a25bedb5b9758df4ec43044493c6193e3c213","tests":"node --test ci/polaris/metrics.cjs"},
+    {"id":"I1-05","requires":["I1-03"],"origin":"A07 router, FFN host protocol + Ocak error mapping","tests":"router, polaris_i1_exact_route_policy, both builds"},
+    {"id":"I1-06","requires":[],"origin":"Polaris CI ae9ce45b + replay","tests":"replay base, conflict and blocked dependencies, both profiles"}
+  ]
+}

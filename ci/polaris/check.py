@@ -1,0 +1,41 @@
+"""Host-only checks. Never enumerate adapters or run a model."""
+import hashlib, json, os, pathlib, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+
+profile = sys.argv[1]
+assert profile in ('normal', 'polaris-fp32')
+fp = profile != 'normal'
+def run(*args, **kw):
+    print('+', *args, flush=True)
+    return subprocess.run(args, check=True, **kw)
+
+def features(crate):
+    return ['--features', crate+'/polaris-fp32'] if fp else []
+
+run('rustc','-V')
+run('glslc','--version')
+run('spirv-val','--version')
+run('cargo','check','--locked','--workspace','--all-targets',*features('ocak-cli'))
+build = run('cargo','build','--locked','-p','ocak-cli','--message-format=json-render-diagnostics',*features('ocak-cli'),stdout=subprocess.PIPE)
+dirs = {pathlib.Path(x['out_dir']) for x in map(json.loads,build.stdout.splitlines())
+        if x.get('reason')=='build-script-executed' and 'ocak-vk' in x['package_id']}
+assert len(dirs)==1, dirs
+out = dirs.pop()
+modules = (out/'polaris-modules.txt').read_text().splitlines()
+assert modules and len(modules)==len(set(modules))
+assert set(modules)=={p.stem for p in out.glob('*.spv')}, 'Use clean target directory'
+def validate(n):
+    p = out/(n+'.spv')
+    subprocess.run(['spirv-val','--target-env','vulkan1.3',str(p)],check=True)
+    return hashlib.sha256(p.read_bytes()).hexdigest()+'  '+p.name
+with ThreadPoolExecutor(4) as pool:
+    hashes=list(pool.map(validate, modules))
+print('SPIR-V validated:',len(hashes),flush=True)
+if os.environ.get('POLARIS_LOG'):
+    pathlib.Path(os.environ['POLARIS_LOG']).write_text('\n'.join(hashes)+'\n')
+run('cargo','test','--locked','-p','ocak-vk','--lib',*features('ocak-vk'),'--',
+    'optional_storage_does_not_hide_loss_or_retirement', '::pe_', 'pe_pipelines::', 'transition_debits_', 'shader_limits::','every_pipeline_field_is_destroyed')
+run('cargo','test','--locked','-p','ocak-engine','--lib',*features('ocak-engine'),'--',
+    'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','polaris_i1_')
+run('cargo','test','--locked','-p','ocak-cpu','-p','ocak-gguf','-p','ocak-kv','-p','ocak-tok','-p','ocak-sysfs','--lib')
+run('node','--test','ci/polaris/metrics.cjs')
