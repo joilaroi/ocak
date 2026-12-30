@@ -4394,6 +4394,7 @@ fn vk_rms_norm_quant_matches_plain() {
         let bo2 = c.create_device_buffer((x.len() * 4) as u64).unwrap();
         // Non-owning view of the ctx q8 scratch for downloads (ManuallyDrop: never freed).
         let q8wrap = std::mem::ManuallyDrop::new(crate::buffer::Buffer {
+            allocation: None,
             ctx: c.clone(),
             buf: c.q8_scratch,
             mem: ash::vk::DeviceMemory::null(),
@@ -4486,6 +4487,7 @@ fn vk_add_rms_norm_quant_matches_plain() {
         let bo2 = c.create_device_buffer((x.len() * 4) as u64).unwrap();
 
         let q8wrap = std::mem::ManuallyDrop::new(crate::buffer::Buffer {
+            allocation: None,
             ctx: c.clone(),
             buf: c.q8_scratch,
             mem: ash::vk::DeviceMemory::null(),

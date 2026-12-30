@@ -1,4 +1,5 @@
 #version 460
+#extension GL_GOOGLE_include_directive : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 // Qwen4 indexer selection, two dispatches over the same bindings:
@@ -34,6 +35,22 @@ shared float sq[1024];   // this token's q (n_heads * dim <= 1024, checked on th
 
 #ifdef SCORE
 #define SCORE_BLOCKS 64u
+layout(set = 0, binding = 5) buffer NumericFault { uint faults[]; };
+#include "pe_numeric.glsl"
+// Test before ReLU: max(NaN,0) can otherwise erase the fault.
+float pe_relu(float dot_sum) {
+    return max(pe_checked(dot_sum, 8u), 0.0);
+}
+float pe_score(float sum) {
+    float x = pe_checked(sum, 16u);
+    uint bits = floatBitsToUint(x);
+    if ((bits & 0x7fffffffu) == 0u) return uintBitsToFloat(0u);
+    if ((bits >> 31u) != 0u) {
+        atomicOr(faults[0], 16u);
+        return 0.0;
+    }
+    return x;
+}
 void main() {
     uint t = gl_WorkGroupID.x;
     uint tid = gl_LocalInvocationID.x;
@@ -60,7 +77,7 @@ void main() {
             float p1 = pooled[b * 128u + lane + 64u];
             for (uint h = 0u; h < 4u; h++) {
                 float part = qreg[h][0] * p0 + qreg[h][1] * p1;
-                s += max(subgroupAdd(part), 0.0) * pc.wscale;
+                s += pe_relu(subgroupAdd(part)) * pc.wscale;
             }
         } else {
             float p[4];
@@ -68,10 +85,10 @@ void main() {
             for (uint h = 0u; h < 4u; h++) {
                 float part = 0.0;
                 for (uint j = 0u; j < 4u; j++) part += qreg[h][j] * p[j];
-                s += max(subgroupAdd(part), 0.0) * pc.wscale;
+                s += pe_relu(subgroupAdd(part)) * pc.wscale;
             }
         }
-        if (lane == 0u) score[t * pc.stride + b] = s;
+        if (lane == 0u) score[t * pc.stride + b] = pe_score(s);
     }
 #else
     for (uint i = tid; i < pc.n_heads * pc.dim; i += 256u) sq[i] = q[qbase + i];
@@ -88,8 +105,8 @@ void main() {
         }
         float s = 0.0;
         for (uint h = 0u; h < 8u; h++)
-            if (h < pc.n_heads) s += max(subgroupAdd(part[h]), 0.0) * pc.wscale;
-        if (lane == 0u) score[t * pc.stride + b] = s;
+            if (h < pc.n_heads) s += pe_relu(subgroupAdd(part[h])) * pc.wscale;
+        if (lane == 0u) score[t * pc.stride + b] = pe_score(s);
     }
 #endif
 }

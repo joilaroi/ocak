@@ -1,6 +1,6 @@
 //! Second (async compute) queue for bulk copies that run alongside the main queue's work, ordered against it with
 //! two timeline semaphores: `copy` counts finished copy submissions, `main` counts the points main-queue submissions
-//! signal (`Recorder::set_submit_sync`).
+//! signal (`Recorder::consume_stage`).
 
 use crate::*;
 use ash::vk;
@@ -12,11 +12,10 @@ pub(crate) struct CopyQueue {
     pub(crate) family: u32,
     pool: vk::CommandPool,
     /// Command buffers with the fence of their last submission.
-    ring: Mutex<Vec<(vk::CommandBuffer, vk::Fence)>>,
+    ring: Mutex<Vec<(vk::CommandBuffer, vk::Fence, bool)>>,
     pub(crate) copy_sem: vk::Semaphore,
     pub(crate) main_sem: vk::Semaphore,
     copy_val: AtomicU64,
-    main_val: AtomicU64,
     /// Highest main point handed to a main-queue submission (what the queue itself will still signal).
     pub(crate) main_submitted: AtomicU64,
 }
@@ -68,14 +67,13 @@ impl CopyQueue {
             copy_sem,
             main_sem,
             copy_val: AtomicU64::new(0),
-            main_val: AtomicU64::new(0),
             main_submitted: AtomicU64::new(0),
         })
     }
 
     pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
         let ring = self.ring.lock().unwrap_or_else(|e| e.into_inner());
-        for &(_, f) in ring.iter() {
+        for &(_, f, _) in ring.iter() {
             device.destroy_fence(f, None);
         }
         device.destroy_command_pool(self.pool, None);
@@ -84,72 +82,122 @@ impl CopyQueue {
     }
 }
 
+const RETIRED: u8 = 1;
+pub(crate) const UNCERTAIN: u8 = 2;
+const LOST: u8 = 3;
+
 impl VkContext {
+    pub(crate) fn numerical_failure(&self, bits: u32) -> VkError {
+        // A compute fence alone does not close an independent copy queue.
+        // Settle both before health makes subsequent waits fail fast.
+        VkError::Numerical(bits, self.settle_locked())
+    }
+
+    pub fn check_health(&self) -> Result<(), VkError> {
+        match self.health.load(Ordering::Acquire) {
+            0 => Ok(()),
+            LOST => Err(VkError::Vk(vk::Result::ERROR_DEVICE_LOST)),
+            _ => Err(VkError::Retired(vk::Result::ERROR_UNKNOWN, None)),
+        }
+    }
+
+    pub(crate) fn submit_error(&self, e: vk::Result) -> VkError {
+        if e == vk::Result::ERROR_DEVICE_LOST { self.health.store(LOST, Ordering::Release); }
+        VkError::Vk(e)
+    }
+
+    // All submitters hold exec. Never take the ring mutex recursively.
+    pub(crate) fn retire_locked(&self, cause: vk::Result) -> VkError {
+        if cause == vk::Result::ERROR_DEVICE_LOST { return self.submit_error(cause); }
+        VkError::Retired(cause, self.settle_locked())
+    }
+
+    fn settle_locked(&self) -> Option<vk::Result> {
+        let idle = unsafe { self.device.device_wait_idle() }.err();
+        let state = match idle {
+            None => RETIRED,
+            Some(vk::Result::ERROR_DEVICE_LOST) => LOST,
+            Some(_) => UNCERTAIN,
+        };
+        if state == UNCERTAIN { self.hold_admission(); }
+        self.health.fetch_max(state, Ordering::AcqRel);
+        idle
+    }
+
+    pub fn drain_failed_work(&self) -> Result<(), VkError> {
+        let _exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_health()?;
+        unsafe { self.device.device_wait_idle() }.map_err(|e| self.retire_locked(e))
+    }
+
     /// Whether `copy_async` runs copies on a queue of their own (else there is none and it must not be used).
     pub fn has_copy_queue(&self) -> bool {
         self.copyq.is_some()
     }
 
-    /// Reserves `n` consecutive main-queue sync points; returns the value before the first (points are `base + 1 ..=
-    /// base + n`). Every reserved point must be signaled eventually (`set_submit_sync`, or `signal_main` on error).
-    pub fn reserve_main_points(&self, n: u64) -> u64 {
-        self.copyq.as_ref().expect("copy queue").main_val.fetch_add(n, Ordering::Relaxed)
+    /// Standalone clients cannot escape with a raw queue ticket.
+    pub fn copy_and_wait(&self, copies: &[(&Buffer, &Buffer, u64)], groups: Option<u32>) -> Result<(), VkError> {
+        let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+        self.drain_async(&mut exec)?;
+        let point = self.copy_async_groups(copies, 0, groups.unwrap_or_else(copyq_groups))?;
+        self.wait_copy(point)
     }
 
-    /// Ends an overlapped run: waits for every main point a submission will signal (so the timeline stays
-    /// monotonic), signals `value` from the host if the queue did not reach it (points reserved for submissions that
-    /// never happened, e.g. after an error or an early exit), then waits for every issued copy so no staging set is
-    /// still being written when the caller reuses or frees it.
-    pub fn release_main_points(&self, value: u64) {
-        if let Some(q) = &self.copyq {
-            let dev = &self.device;
-            unsafe {
-                let sub = q.main_submitted.load(Ordering::Acquire);
-                let sems = [q.main_sem];
-                let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&[sub]), u64::MAX);
-                let cur = dev.get_semaphore_counter_value(q.main_sem).unwrap_or(0);
-                if cur < value {
-                    let _ = dev.signal_semaphore(&vk::SemaphoreSignalInfo::default().semaphore(q.main_sem).value(value));
-                }
-                let csems = [q.copy_sem];
-                let cv = [q.copy_val.load(Ordering::Acquire)];
-                let _ = dev.wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&csems).values(&cv), u64::MAX);
-            }
-        }
-    }
-
-    /// Blocks until copy point `value` is reached.
-    pub fn wait_copy(&self, value: u64) -> Result<(), VkError> {
-        let q = self.copyq.as_ref().expect("copy queue");
+    pub(crate) fn wait_copy(&self, value: u64) -> Result<(), VkError> {
+        let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("queue unavailable"))?;
+        if value > q.copy_val.load(Ordering::Acquire) { return Err(VkError::InvalidCopy("unknown point")); }
+        self.check_health()?;
         let sems = [q.copy_sem];
         let vals = [value];
         unsafe {
             self.device
-                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), u64::MAX)?;
+                .wait_semaphores(&vk::SemaphoreWaitInfo::default().semaphores(&sems).values(&vals), u64::MAX).map_err(|e| self.retire_locked(e))?;
         }
         Ok(())
     }
 
     /// Submits `copies` (src, dst, bytes; offset 0) on the copy queue once main sync point `wait_main` is reached (0:
-    /// right away). Returns the copy point a main-queue submission waits for (`set_submit_sync`).
-    pub fn copy_async(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64) -> Result<u64, VkError> {
+    /// right away). Returns the copy point a main-queue submission waits for (`consume_stage`).
+    pub(crate) fn copy_async(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64) -> Result<u64, VkError> {
         self.copy_async_groups(copies, wait_main, copyq_groups())
     }
 
     /// `copy_async` with the shader copy's workgroup count given (0 = driver copy). `ocak hw --measure` uses it to
     /// time host-memory reads at full width, which is the rate kernels reading host-resident weights get.
-    pub fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
-        let q = self.copyq.as_ref().expect("copy queue");
+    fn copy_async_groups(&self, copies: &[(&Buffer, &Buffer, u64)], wait_main: u64, groups: u32) -> Result<u64, VkError> {
+        let q = self.copyq.as_ref().ok_or(VkError::InvalidCopy("no copy queue"))?;
+        self.check_health()?;
+        if wait_main > q.main_submitted.load(Ordering::Acquire) || copies.is_empty() {
+            return Err(VkError::InvalidCopy("empty batch or unsubmitted wait"));
+        }
+        for (i, &(s, d, n)) in copies.iter().enumerate() {
+            if !std::ptr::eq(self, s.ctx.as_ref()) || !std::ptr::eq(self, d.ctx.as_ref())
+                || n == 0 || n > s.size().min(d.size()) || n % 4 != 0 {
+                return Err(VkError::InvalidCopy("context or extent"));
+            }
+            if copies.iter().enumerate().any(|(j, &(source, dst, _))| {
+                source.buf == d.buf || (i != j && dst.buf == d.buf)
+            }) { return Err(VkError::InvalidCopy("aliased staging buffers")); }
+        }
         let dev = &self.device;
         unsafe {
             let mut ring = q.ring.lock().unwrap_or_else(|e| e.into_inner());
-            let free = ring.iter().position(|&(_, f)| dev.get_fence_status(f).unwrap_or(false));
-            let (cmd, fence) = match free {
+            let mut free = None;
+            for (i, &(_, f, busy)) in ring.iter().enumerate() {
+                if !busy || dev.get_fence_status(f).map_err(|e| self.retire_locked(e))? {
+                    free = Some(i);
+                    break;
+                }
+            }
+            let index = match free {
                 Some(i) => {
-                    let (c, f) = ring[i];
-                    dev.reset_fences(&[f])?;
+                    let (c, f, busy) = ring[i];
+                    if busy {
+                        dev.reset_fences(&[f]).map_err(|e| self.retire_locked(e))?;
+                        ring[i].2 = false;
+                    }
                     dev.reset_command_buffer(c, vk::CommandBufferResetFlags::empty())?;
-                    (c, f)
+                    i
                 }
                 None => {
                     let c = dev.allocate_command_buffers(
@@ -158,11 +206,18 @@ impl VkContext {
                             .level(vk::CommandBufferLevel::PRIMARY)
                             .command_buffer_count(1),
                     )?[0];
-                    let f = dev.create_fence(&vk::FenceCreateInfo::default(), None)?;
-                    ring.push((c, f));
-                    (c, f)
+                    let f = match dev.create_fence(&vk::FenceCreateInfo::default(), None) {
+                        Ok(f) => f,
+                        Err(err) => {
+                            dev.free_command_buffers(q.pool, &[c]);
+                            return Err(err.into());
+                        }
+                    };
+                    ring.push((c, f, false));
+                    ring.len() - 1
                 }
             };
+            let (cmd, fence, _) = ring[index];
             dev.begin_command_buffer(
                 cmd,
                 &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
@@ -176,12 +231,12 @@ impl VkContext {
                     continue;
                 }
                 match &self.push_desc {
-                    Some(pd) if groups > 0 && n % 16 == 0 && n / 16 <= u32::MAX as u64 => {
+                    Some(pd) if groups > 0 && groups <= self.copy_limits.0 && n % 16 == 0 && n <= self.copy_limits.1 => {
                         let pipe = &self.pipelines.copy_v4;
                         dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipe.pipeline);
                         let infos = [
-                            vk::DescriptorBufferInfo::default().buffer(s.buf).offset(0).range(vk::WHOLE_SIZE),
-                            vk::DescriptorBufferInfo::default().buffer(d.buf).offset(0).range(vk::WHOLE_SIZE),
+                            vk::DescriptorBufferInfo::default().buffer(s.buf).offset(0).range(n),
+                            vk::DescriptorBufferInfo::default().buffer(d.buf).offset(0).range(n),
                         ];
                         let writes = [
                             vk::WriteDescriptorSet::default()
@@ -202,7 +257,8 @@ impl VkContext {
                 }
             }
             dev.end_command_buffer(cmd)?;
-            let val = q.copy_val.fetch_add(1, Ordering::Relaxed) + 1;
+            let val = q.copy_val.load(Ordering::Relaxed).checked_add(1)
+                .ok_or(VkError::InvalidCopy("timeline exhausted"))?;
             let waits = [q.main_sem];
             let wait_vals = [wait_main];
             let wait_stages = [vk::PipelineStageFlags::ALL_COMMANDS];
@@ -219,11 +275,9 @@ impl VkContext {
                 .command_buffers(&bufs)
                 .signal_semaphores(&sigs)
                 .push_next(&mut ts);
-            if let Err(e) = dev.queue_submit(q.queue, &[si], fence) {
-                // Nothing will signal `val`: give it back (the ring lock serializes this with other copies).
-                q.copy_val.fetch_sub(1, Ordering::Relaxed);
-                return Err(e.into());
-            }
+            dev.queue_submit(q.queue, &[si], fence).map_err(|e| self.submit_error(e))?;
+            ring[index].2 = true;
+            q.copy_val.store(val, Ordering::Release);
             Ok(val)
         }
     }

@@ -2,8 +2,16 @@
 use crate::*;
 use ash::{vk, Device, Entry, Instance};
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicBool, Ordering};
+
 use std::sync::{Arc, Mutex};
+
+// Shared across light and full contexts. A failed final idle leaves this
+// charge in place for process lifetime. Never convert it to "free bytes".
+static UNSETTLED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub fn vulkan_admission_blocked() -> bool {
+    UNSETTLED.load(std::sync::atomic::Ordering::Acquire) != 0
+}
 
 pub(crate) struct ExecState {
     pub(crate) cmd_pool: vk::CommandPool,
@@ -89,11 +97,13 @@ pub struct VkContext {
     pub(crate) q8_scratch_bytes: u64,
     pub(crate) q8_scratch_mem: vk::DeviceMemory,
     pub(crate) exec: Mutex<ExecState>,
-    /// Set while `upload_async` copies may be in flight, so `Buffer::drop` knows to wait for
-    /// them (cleared by `drain_async`). Never set while a `Recorder` holds `exec`.
-    pub(crate) async_pending: AtomicBool,
     /// Buffers freed so far: a step recorded in advance is not used after one (`Recorder::ahead_valid`).
     pub(crate) frees: std::sync::atomic::AtomicU64,
+    transition: Mutex<AllocationState>,
+    pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
+    charged: std::sync::atomic::AtomicBool,
+    pub(crate) health: std::sync::atomic::AtomicU8,
+    pub(crate) copy_limits: (u32, u64),
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
     pub(crate) copyq: Option<crate::copyq::CopyQueue>,
@@ -522,7 +532,7 @@ unsafe fn device_local_free_unchecked(instance: &ash::Instance, pd: vk::Physical
         .enumerate()
         .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
         .max_by_key(|(_, h)| h.size)?;
-    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].saturating_sub(budget.heap_usage[i]))
+    (budget.heap_budget[i] > 0).then(|| budget.heap_budget[i].min(mp.memory_heaps[i].size).saturating_sub(budget.heap_usage[i]))
 }
 
 /// Free bytes of the largest device-local heap per `VK_EXT_memory_budget` (a physical-device query: the extension
@@ -575,6 +585,20 @@ unsafe fn enumerate_eligible_devices(instance: &ash::Instance) -> Result<(Vec<El
                 vk::api_version_patch(v)
             ));
             continue;
+        }
+        if cfg!(feature = "polaris-fp32") {
+            let ops = vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC
+                | vk::SubgroupFeatureFlags::BALLOT | vk::SubgroupFeatureFlags::CLUSTERED
+                | vk::SubgroupFeatureFlags::SHUFFLE;
+            if sg.subgroup_size != 64 || !sg.supported_operations.contains(ops)
+                || !sg.supported_stages.contains(vk::ShaderStageFlags::COMPUTE)
+                || props.limits.max_compute_shared_memory_size < 32768
+                || props.limits.max_compute_work_group_invocations < 512
+                || props.limits.max_compute_work_group_size[0] < 512
+            {
+                rejected.push(format!("{dev_name}: Polaris requires Wave64 compute, subgroup ops, 32 KiB LDS and 512 lanes"));
+                continue;
+            }
         }
         if sg.subgroup_size < 32 {
             rejected.push(format!("{dev_name}: subgroup size {} < 32", sg.subgroup_size));
@@ -673,7 +697,16 @@ impl VkContext {
         Self::create(true, None)
     }
 
+    pub(crate) fn hold_admission(&self) {
+        if !self.charged.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            UNSETTLED.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
     fn create(light: bool, device: Option<usize>) -> Result<Arc<Self>, VkError> {
+        if vulkan_admission_blocked() {
+            return Err(VkError::InvalidCopy("unsettled Vulkan teardown blocks new contexts"));
+        }
         unsafe {
             let entry = Entry::load().map_err(|e| VkError::Load(e.to_string()))?;
             let app_name = CString::new("ocak").unwrap();
@@ -784,7 +817,7 @@ impl VkContext {
             }
             // VK_VALVE_shader_mixed_float_dot_product: fp16 x fp16 dot with fp32 accumulate
             // (v_dot2_f32_f16 on RDNA), used by the prefill attention kernels when present.
-            let has_mixed_dot = has_fp16
+            let has_mixed_dot = allow_mixed_dot() && has_fp16
                 && exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == MIXED_DOT_EXT)
                 && std::env::var("OCAK_NO_FDOT2").is_err()
                 && {
@@ -830,6 +863,7 @@ impl VkContext {
                 full_subgroups && sg.supported_operations.contains(vk::SubgroupFeatureFlags::SHUFFLE)
             };
             let sg_policy = match (sg_min_below_32, sg32_allowed) {
+                _ if cfg!(feature = "polaris-fp32") => Sg32Policy::None,
                 (true, true) if crate::select::qmm_any_width(vendor_id, !chosen.info.discrete) => Sg32Policy::AllButMatmuls,
                 (true, true) => Sg32Policy::All,
                 (false, true) if crate::select::pin_dense_matmuls(vendor_id, rdna3_plus) => Sg32Policy::DenseMatmuls,
@@ -961,7 +995,7 @@ impl VkContext {
                 sg_policy,
                 use_tn16,
                 qmm_cus > 0,
-                vendor_id == 0x1002 && has_fp16,
+                allow_pack16(vendor_id) && has_fp16,
                 dn16,
                 dn16_pin,
                 attn16,
@@ -1038,18 +1072,24 @@ impl VkContext {
 
             // Host-cached staging when available: downloads (e.g. 1 MB of logits per sampled token)
             // read it back on the CPU, and uncached (write-combined) memory reads at ~200 MB/s.
-            let staging_usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST;
+            // A disjoint coherent word after both upload halves and every
+            // inline read. The descriptor range is eight bytes (faults and routed rows).
+            let align = instance.get_physical_device_properties(phys).limits.min_storage_buffer_offset_alignment.max(4);
+            if staging_size % align != 0 { return Err(VkError::InvalidCopy("fault word alignment")); }
+            let mapped_size = staging_size.checked_add(8).ok_or(VkError::InvalidCopy("staging extent"))?;
+            let staging_usage = vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST
+                | vk::BufferUsageFlags::STORAGE_BUFFER;
             let host_cc = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
             let (staging_buf, staging_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
-                staging_size,
+                mapped_size,
                 staging_usage,
                 host_cc | vk::MemoryPropertyFlags::HOST_CACHED,
                 &[],
             )
-            .or_else(|_| alloc_raw_buffer(&device, &mem_props, staging_size, staging_usage, host_cc, &[]))?;
-            let staging_ptr = device.map_memory(staging_mem, 0, staging_size, vk::MemoryMapFlags::empty())? as *mut u8;
+            .or_else(|_| alloc_raw_buffer(&device, &mem_props, mapped_size, staging_usage, host_cc, &[]))?;
+            let staging_ptr = device.map_memory(staging_mem, 0, mapped_size, vk::MemoryMapFlags::empty())? as *mut u8;
             let iq_data = ocak_gguf::iq_tables::packed_gpu_table();
             let iq_bytes = bytemuck::cast_slice::<u32, u8>(&iq_data);
             let (iq_buf, iq_mem) = alloc_raw_buffer(
@@ -1060,6 +1100,7 @@ impl VkContext {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 &[],
             )?;
+            if iq_bytes.len() as u64 > staging_size { return Err(VkError::InvalidCopy("IQ staging extent")); }
             std::ptr::copy_nonoverlapping(iq_bytes.as_ptr(), staging_ptr, iq_bytes.len());
             device.begin_command_buffer(
                 cmd_buf,
@@ -1067,11 +1108,12 @@ impl VkContext {
             )?;
             let reg = [vk::BufferCopy::default().src_offset(0).dst_offset(0).size(iq_bytes.len() as u64)];
             device.cmd_copy_buffer(cmd_buf, staging_buf, iq_buf, &reg);
+            device.cmd_pipeline_barrier(cmd_buf, vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COMPUTE_SHADER, vk::DependencyFlags::empty(),
+                &[vk::MemoryBarrier::default().src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)], &[], &[]);
             device.end_command_buffer(cmd_buf)?;
             let bufs = [cmd_buf];
-            device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&bufs)], fence)?;
-            device.wait_for_fences(&[fence], true, u64::MAX)?;
-            device.reset_fences(&[fence])?;
             let (attn_scratch, attn_scratch_mem) = alloc_raw_buffer(
                 &device,
                 &mem_props,
@@ -1089,7 +1131,8 @@ impl VkContext {
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
                 &[],
             )?;
-            let ts_period_ns = instance.get_physical_device_properties(phys).limits.timestamp_period as f64;
+            let limits = instance.get_physical_device_properties(phys).limits;
+            let ts_period_ns = limits.timestamp_period as f64;
             let qpool = if gpu_profile() {
                 device.create_query_pool(
                     &vk::QueryPoolCreateInfo::default()
@@ -1101,7 +1144,8 @@ impl VkContext {
                 vk::QueryPool::null()
             };
             let has_memory_budget = has_extension(&instance, phys, ash::ext::memory_budget::NAME);
-            Ok(Arc::new(Self {
+            let ctx = Arc::new(Self {
+                charged: std::sync::atomic::AtomicBool::new(false),
                 _entry: entry,
                 instance,
                 _phys: phys,
@@ -1134,8 +1178,11 @@ impl VkContext {
                 q8_scratch,
                 q8_scratch_bytes,
                 q8_scratch_mem,
-                async_pending: AtomicBool::new(false),
                 frees: std::sync::atomic::AtomicU64::new(0),
+                transition: Mutex::new(AllocationState::default()),
+                lifetimes: Mutex::new(Default::default()),
+                health: std::sync::atomic::AtomicU8::new(0),
+                copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
                 exec: Mutex::new(ExecState {
                     cmd_pool,
                     cmd_buf,
@@ -1162,7 +1209,13 @@ impl VkContext {
                 ts_period_ns,
                 copyq,
                 share_families,
-            }))
+            });
+            // No submission before ownership is complete. A failed bootstrap
+            // now follows the same teardown as an ordinary failed upload.
+            ctx.device.queue_submit(queue, &[vk::SubmitInfo::default().command_buffers(&bufs)], fence)
+                .map_err(|e| ctx.submit_error(e))?;
+            ctx.complete_fence(fence, true)?;
+            Ok(ctx)
         }
     }
 
@@ -1177,9 +1230,7 @@ impl VkContext {
     }
 
     /// Whether the device supports `shaderFloat16` compute arithmetic.
-    pub fn sparse_ready(&self) -> bool {
-        self.pipelines.attn_sparse.is_some()
-    }
+    pub fn sparse_ready(&self) -> bool { self.pipelines.attn_sparse.is_some() }
 
     pub fn has_fp16(&self) -> bool {
         self.has_fp16
@@ -1246,15 +1297,16 @@ impl VkContext {
     }
 
     pub fn create_device_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         Ok(Buffer {
@@ -1262,6 +1314,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         })
     }
 
@@ -1269,24 +1322,26 @@ impl VkContext {
     /// On AMD APUs, writes directly into `DEVICE_LOCAL | HOST_VISIBLE` memory when
     /// available (skipping the staging buffer + DMA copy); otherwise falls back to `upload_async`.
     pub fn create_device_buffer_from_slice(self: &Arc<Self>, data: &[u8]) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = (data.len() as u64).max(16);
         if self.is_amd_apu() {
             let direct = unsafe {
-                alloc_raw_buffer(
+                alloc_tracked(
                     &self.device,
                     &self.mem_props,
                     size,
                     vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                     vk::MemoryPropertyFlags::DEVICE_LOCAL | vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                    &self.share_families,
+                    &self.share_families, Some(self),
                 )
             };
-            if let Ok((buf, mem)) = direct {
+            if let Ok((buf, mem, allocation)) = direct {
                 let buffer = Buffer {
                     ctx: Arc::clone(self),
                     buf,
                     mem,
                     size,
+                    allocation,
                 };
                 unsafe {
                     if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
@@ -1304,15 +1359,16 @@ impl VkContext {
 
     /// Allocates an empty GPU-readable GTT (`HOST_VISIBLE | HOST_COHERENT`) storage buffer.
     pub fn create_gtt_buffer(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         Ok(Buffer {
@@ -1320,6 +1376,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         })
     }
 
@@ -1334,15 +1391,16 @@ impl VkContext {
     /// The allocation of `create_gtt_buffer_from_slice` alone, for `fill_gtt_weights`. May run on another thread than the
     /// rest of the load: Vulkan lets threads create, allocate, bind and map different objects at the same time.
     pub fn create_gtt_weights(self: &Arc<Self>, bytes: u64) -> Result<Buffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         Ok(Buffer {
@@ -1350,12 +1408,13 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         })
     }
 
     /// Copies `data` to the start of a new buffer from `create_gtt_weights`, which the GPU does not use yet.
     pub fn fill_gtt_weights(&self, buffer: &Buffer, data: &[u8]) -> Result<(), VkError> {
-        assert!(data.len() as u64 <= buffer.size, "vk upload out of bounds");
+        self.check_span(buffer, 0, data.len())?;
         unsafe {
             let ptr = self.device.map_memory(buffer.mem, 0, buffer.size, vk::MemoryMapFlags::empty())? as *mut u8;
             par_copy(data.as_ptr(), ptr, data.len());
@@ -1367,15 +1426,19 @@ impl VkContext {
     /// A host-memory buffer the CPU reads and writes at full speed (cached) while the GPU uses it too, mapped for its
     /// whole life.
     pub fn create_shared_buffer(self: &Arc<Self>, bytes: u64) -> Result<SharedBuffer, VkError> {
+        self.check_health()?;
         let size = bytes.max(16);
-        let (buf, mem) = unsafe {
-            alloc_raw_buffer(
+        if size > isize::MAX as u64 {
+            return Err(VkError::InvalidCopy("shared mapping exceeds Rust slice limit"));
+        }
+        let (buf, mem, allocation) = unsafe {
+            alloc_tracked(
                 &self.device,
                 &self.mem_props,
                 size,
                 vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_SRC | vk::BufferUsageFlags::TRANSFER_DST,
                 vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT | vk::MemoryPropertyFlags::HOST_CACHED,
-                &self.share_families,
+                &self.share_families, Some(self),
             )?
         };
         let buffer = Buffer {
@@ -1383,6 +1446,7 @@ impl VkContext {
             buf,
             mem,
             size,
+            allocation,
         };
         let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
         Ok(SharedBuffer {
@@ -1393,24 +1457,36 @@ impl VkContext {
     }
 
     /// Wait for pipelined uploads still in flight (they use the staging buffer).
-    pub(crate) fn drain_async(&self, exec: &mut ExecState) {
+    pub(crate) fn drain_async(&self, exec: &mut ExecState) -> Result<(), VkError> {
+        self.check_health()?;
         if exec.split_pending {
-            unsafe {
-                let _ = self.device.wait_for_fences(&[exec.alt_fence], true, u64::MAX);
-                let _ = self.device.reset_fences(&[exec.alt_fence]);
-            }
+            self.complete_fence(exec.alt_fence, true)?;
             exec.split_pending = false;
         }
         for i in 0..2 {
             if exec.up_pending[i] {
-                unsafe {
-                    let _ = self.device.wait_for_fences(&[exec.up_fences[i]], true, u64::MAX);
-                    let _ = self.device.reset_fences(&[exec.up_fences[i]]);
-                }
+                self.complete_fence(exec.up_fences[i], true)?;
                 exec.up_pending[i] = false;
+                self.update_lifetimes(|life| life.upload[i] = None);
             }
         }
-        self.async_pending.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    pub(crate) fn complete_fence(&self, fence: vk::Fence, reset: bool) -> Result<(), VkError> {
+        let result = unsafe {
+            self.device.wait_for_fences(&[fence], true, u64::MAX).and_then(|_| {
+                if reset { self.device.reset_fences(&[fence]) } else { Ok(()) }
+            })
+        };
+        result.map_err(|e| self.retire_locked(e))
+    }
+
+    pub(crate) fn check_span(&self, buf: &Buffer, off: u64, n: usize) -> Result<(), VkError> {
+        if !std::ptr::eq(self, buf.ctx.as_ref()) || off.checked_add(n as u64).is_none_or(|end| end > buf.size) {
+            return Err(VkError::InvalidCopy("foreign or out-of-range buffer"));
+        }
+        Ok(())
     }
 
     /// Like `upload`, but returns once the copy is submitted: the next call's CPU copy (into the
@@ -1420,8 +1496,9 @@ impl VkContext {
         if data.is_empty() {
             return Ok(());
         }
-        assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
+        self.check_span(dst, dst_off, data.len())?;
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_health()?;
         let half = (exec.staging_cap / 2) as usize;
         let mut off = 0usize;
         while off < data.len() {
@@ -1430,9 +1507,9 @@ impl VkContext {
             exec.up_next ^= 1;
             unsafe {
                 if exec.up_pending[slot] {
-                    self.device.wait_for_fences(&[exec.up_fences[slot]], true, u64::MAX)?;
-                    self.device.reset_fences(&[exec.up_fences[slot]])?;
+                    self.complete_fence(exec.up_fences[slot], true)?;
                     exec.up_pending[slot] = false;
+                    self.update_lifetimes(|life| life.upload[slot] = None);
                 }
                 par_copy(data.as_ptr().add(off), exec.staging_ptr.add(slot * half), chunk);
                 let cb = exec.up_cmds[slot];
@@ -1446,13 +1523,16 @@ impl VkContext {
                     .dst_offset(dst_off + off as u64)
                     .size(chunk as u64)];
                 self.device.cmd_copy_buffer(cb, exec.staging_buf, dst.buf, &region);
+                // A later upload may overlap this range even when it uses
+                // the other staging half. Queue order alone is not a WAW barrier.
                 let bar = [vk::MemoryBarrier::default()
                     .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE)];
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE
+                        | vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::TRANSFER_READ)];
                 self.device.cmd_pipeline_barrier(
                     cb,
                     vk::PipelineStageFlags::TRANSFER,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &bar,
                     &[],
@@ -1461,9 +1541,9 @@ impl VkContext {
                 self.device.end_command_buffer(cb)?;
                 let bufs = [cb];
                 let si = [vk::SubmitInfo::default().command_buffers(&bufs)];
-                self.device.queue_submit(self.queue, &si, exec.up_fences[slot])?;
+                self.device.queue_submit(self.queue, &si, exec.up_fences[slot]).map_err(|e| self.submit_error(e))?;
                 exec.up_pending[slot] = true;
-                self.async_pending.store(true, Ordering::Release);
+                self.update_lifetimes(|life| life.upload[slot] = Some(dst.buf));
             }
             off += chunk;
         }
@@ -1471,16 +1551,16 @@ impl VkContext {
     }
 
     /// Wait for all `upload_async` copies.
-    pub fn upload_flush(&self) {
+    pub fn upload_flush(&self) -> Result<(), VkError> {
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_async(&mut exec);
+        self.drain_async(&mut exec)
     }
 
     pub fn upload(&self, dst: &Buffer, dst_off: u64, data: &[u8]) -> Result<(), VkError> {
         if data.is_empty() {
             return Ok(());
         }
-        assert!(dst_off.saturating_add(data.len() as u64) <= dst.size, "vk upload out of bounds");
+        self.check_span(dst, dst_off, data.len())?;
         // Larger than half the staging buffer: double-buffer it, the CPU copy of one half overlapping the DMA of the
         // other, then wait for the last copies.
         let half_cap = {
@@ -1490,14 +1570,14 @@ impl VkContext {
         if data.len() as u64 > half_cap {
             {
                 let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-                self.drain_async(&mut exec);
+                self.drain_async(&mut exec)?;
             }
             self.upload_async(dst, dst_off, data)?;
-            self.upload_flush();
+            self.upload_flush()?;
             return Ok(());
         }
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_async(&mut exec);
+        self.drain_async(&mut exec)?;
         let mut off = 0usize;
         while off < data.len() {
             let chunk = (data.len() - off).min(exec.staging_cap as usize);
@@ -1538,9 +1618,15 @@ impl VkContext {
         if out.is_empty() {
             return Ok(());
         }
-        assert!(src_off.saturating_add(out.len() as u64) <= src.size, "vk download out of bounds");
+        self.check_span(src, src_off, out.len())?;
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_async(&mut exec);
+        self.drain_async(&mut exec)?;
+        self.download_locked(&exec, src, src_off, out)
+    }
+
+    /// The batch owner holds exec across every chunk and every output.
+    pub(crate) fn download_locked(&self, exec: &ExecState, src: &Buffer, src_off: u64, out: &mut [u8]) -> Result<(), VkError> {
+        self.check_span(src, src_off, out.len())?;
         let mut off = 0usize;
         while off < out.len() {
             let chunk = (out.len() - off).min(exec.staging_cap as usize);
@@ -1552,11 +1638,11 @@ impl VkContext {
                     &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
                 )?;
                 let pre_bar = [vk::MemoryBarrier::default()
-                    .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                    .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
                     .dst_access_mask(vk::AccessFlags::TRANSFER_READ)];
                 self.device.cmd_pipeline_barrier(
                     exec.cmd_buf,
-                    vk::PipelineStageFlags::COMPUTE_SHADER,
+                    vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                     vk::PipelineStageFlags::TRANSFER,
                     vk::DependencyFlags::empty(),
                     &pre_bar,
@@ -1581,7 +1667,7 @@ impl VkContext {
                     &[],
                 );
                 self.device.end_command_buffer(exec.cmd_buf)?;
-                self.submit_wait(&exec)?;
+                self.submit_wait(exec)?;
                 std::ptr::copy_nonoverlapping(exec.staging_ptr, out.as_mut_ptr().add(off), chunk);
             }
             off += chunk;
@@ -1593,14 +1679,15 @@ impl VkContext {
         self.device.reset_fences(&[exec.fence])?;
         let bufs = [exec.cmd_buf];
         let si = [vk::SubmitInfo::default().command_buffers(&bufs)];
-        self.device.queue_submit(self.queue, &si, exec.fence)?;
-        self.device.wait_for_fences(&[exec.fence], true, u64::MAX)?;
+        self.device.queue_submit(self.queue, &si, exec.fence).map_err(|e| self.submit_error(e))?;
+        self.complete_fence(exec.fence, false)?;
         Ok(())
     }
 
     pub fn zero_buffer(&self, dst: &Buffer) -> Result<(), VkError> {
+        self.check_span(dst, 0, 0)?;
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_async(&mut exec);
+        self.drain_async(&mut exec)?;
         unsafe {
             self.device
                 .reset_command_buffer(exec.cmd_buf, vk::CommandBufferResetFlags::empty())?;
@@ -1635,7 +1722,7 @@ impl VkContext {
 
     pub fn try_begin(&self) -> Result<Recorder<'_>, VkError> {
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
-        self.drain_async(&mut exec);
+        self.drain_async(&mut exec)?;
         unsafe {
             if self.push_desc.is_none() {
                 self.device
@@ -1653,7 +1740,11 @@ impl VkContext {
             unsafe { self.device.cmd_reset_query_pool(exec.cmd_buf, exec.qpool, 0, PROF_QUERIES) };
             exec.q_names.clear();
         }
+        self.update_lifetimes(|life| life.recording = true);
         Ok(Recorder {
+            failed: None,
+            numeric_guard: false,
+            route_rows: 0,
             ctx: self,
             exec,
             defer_barriers: false,
@@ -1671,10 +1762,10 @@ impl VkContext {
             attn_softcap: 0.0,
             attn_vis_end: 0,
             attn_sinks: None,
-            sync_wait: 0,
-            sync_signal: 0,
             in_flight: false,
             in_ahead: false,
+            stage: Default::default(),
+            banks: None,
         })
     }
 }
@@ -1682,7 +1773,20 @@ impl VkContext {
 impl Drop for VkContext {
     fn drop(&mut self) {
         unsafe {
-            let _ = self.device.device_wait_idle();
+            match self.device.device_wait_idle() {
+                Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {}
+                Err(_) => {
+                    // Unknown execution state. Keep the loader and all raw
+                    // objects alive until process exit, never free in flight.
+                    self.hold_admission();
+                    std::mem::forget(self._entry.clone());
+                    return;
+                }
+            }
+            for (buf, mem) in self.lifetimes.get_mut().unwrap_or_else(|e| e.into_inner()).deferred.drain(..) {
+                self.device.destroy_buffer(buf, None);
+                self.device.free_memory(mem, None);
+            }
             {
                 let exec = self.exec.get_mut().unwrap_or_else(|e| e.into_inner());
                 if exec.qpool != vk::QueryPool::null() {
@@ -1714,6 +1818,9 @@ impl Drop for VkContext {
             }
             self.device.destroy_device(None);
             self.instance.destroy_instance(None);
+            if *self.charged.get_mut() {
+                UNSETTLED.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+            }
         }
     }
 }
@@ -1800,4 +1907,183 @@ mod device_select_tests {
         assert!(select_device_index(&devs, Some("9")).is_err());
         assert!(select_device_index(&devs, Some("no-such-gpu")).is_err());
     }
+}
+
+fn allow_pack16(vendor: u32) -> bool {
+    !cfg!(feature = "polaris-fp32") && vendor == 0x1002
+}
+
+fn allow_mixed_dot() -> bool { !cfg!(feature = "polaris-fp32") }
+
+#[test]
+fn pe_precision_policy() {
+    let pe = cfg!(feature = "polaris-fp32");
+    assert_eq!(allow_pack16(0x1002), !pe, "PACK16");
+    assert!(!allow_pack16(0x10de));
+    assert_eq!(allow_mixed_dot(), !pe, "mixed dot");
+}
+
+impl VkContext {
+    /// Physical UUID (not the pipeline cache UUID). Always query the selected handle.
+    pub fn physical_uuid(&self) -> [u8; 16] {
+        let mut id = vk::PhysicalDeviceIDProperties::default();
+        let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut id);
+        unsafe { self.instance.get_physical_device_properties2(self._phys, &mut props); }
+        id.device_uuid
+    }
+
+    /// Heap index, physical capacity, driver budget, reported process usage.
+    pub fn local_heap_budget(&self) -> Option<(usize, u64, u64, u64)> {
+        unsafe { device_local_budget(&self.instance, self._phys) }
+    }
+
+    pub fn pci_address(&self) -> Option<String> {
+        unsafe {
+            let exts = self.instance.enumerate_device_extension_properties(self._phys).ok()?;
+            if !exts.iter().any(|e| CStr::from_ptr(e.extension_name.as_ptr()).to_bytes() == b"VK_EXT_pci_bus_info") {
+                return None;
+            }
+            let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
+            let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut pci);
+            self.instance.get_physical_device_properties2(self._phys, &mut props);
+            Some(format!("{:04x}:{:02x}:{:02x}.{}", pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function))
+        }
+    }
+}
+
+// Short synchronous resize window, owned by this exact logical device. Debits
+// are irreversible until scope exit, including failed attempts. Neither Drop
+// nor a change in reported usage can mint credit during a transition.
+#[derive(Debug)]
+struct Window {
+    heaps: Vec<(bool, u64)>,
+    physical: Option<u64>,
+}
+
+impl Window {
+    fn debit(&mut self, heap: usize, bytes: u64) -> Option<()> {
+        let (local, room) = self.heaps.get_mut(heap)?;
+        let after = room.checked_sub(bytes)?;
+        if *local {
+            if let Some(total) = &mut self.physical {
+                *total = total.checked_sub(bytes)?;
+            }
+        }
+        *room = after;
+        Some(())
+    }
+}
+
+#[derive(Default)]
+struct AllocationState {
+    window: Option<Window>,
+    active: usize,
+}
+
+impl AllocationState {
+    fn idle(&self) -> bool { self.active == 0 && self.window.is_none() }
+
+    fn start(&mut self, heap: usize, bytes: u64) -> Option<()> {
+        let active = self.active.checked_add(1)?;
+        if let Some(window) = self.window.as_mut() { window.debit(heap, bytes)?; }
+        self.active = active;
+        Some(())
+    }
+}
+
+pub(crate) struct PendingAllocation<'a>(&'a VkContext);
+
+impl Drop for PendingAllocation<'_> {
+    fn drop(&mut self) {
+        self.0.transition.lock().unwrap_or_else(|e| e.into_inner()).active -= 1;
+    }
+}
+
+#[must_use]
+pub struct AllocationWindow<'a>(&'a VkContext);
+
+impl Drop for AllocationWindow<'_> {
+    fn drop(&mut self) {
+        self.0.transition.lock().unwrap_or_else(|e| e.into_inner()).window = None;
+    }
+}
+
+impl VkContext {
+    /// Serialise cooperating transitions. All concurrent ordinary buffer
+    /// allocations on this context also pay the actual selected heap.
+    pub fn allocation_window(&self, floor: u64, physical: Option<u64>) -> Result<AllocationWindow<'_>, VkError> {
+        self.check_health()?;
+        let mut slot = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        if !slot.idle() {
+            return Err(VkError::InvalidCopy("memory transition busy"));
+        }
+        // Verify extension support before chaining the budget structure.
+        self.local_heap_budget().ok_or(VkError::InvalidCopy("no local heap budget"))?;
+        let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+        let mut props = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+        unsafe { self.instance.get_physical_device_memory_properties2(self._phys, &mut props); }
+        let mp = props.memory_properties;
+        let heaps = mp.memory_heaps[..mp.memory_heap_count as usize].iter().enumerate().map(|(i,h)| {
+            let local = h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL);
+            let room = budget.heap_budget[i].min(h.size).saturating_sub(budget.heap_usage[i]);
+            (local, if local { room.saturating_sub(floor) } else { room })
+        }).collect();
+        slot.window = Some(Window { heaps, physical: physical.map(|n| n.saturating_sub(floor)) });
+        Ok(AllocationWindow(self))
+    }
+
+    pub(crate) fn debit_transition(&self, heap: usize, bytes: u64) -> Result<PendingAllocation<'_>, VkError> {
+        let mut slot = self.transition.lock().unwrap_or_else(|e| e.into_inner());
+        slot.start(heap, bytes).ok_or(VkError::InvalidCopy("heap transition limit"))?;
+        Ok(PendingAllocation(self))
+    }
+}
+
+#[test]
+fn transition_debits_actual_heap_and_never_credits_drop() {
+    let mut w = Window { heaps: vec![(true, 20), (false, 200), (true, 30)], physical: Some(25) };
+    assert_eq!(w.debit(0, 21), None);
+    assert_eq!(w.debit(1, 200), Some(()));
+    assert_eq!(w.debit(0, 20), Some(()));
+    assert_eq!(w.debit(2, 6), None);
+    assert_eq!(w.heaps[2].1, 30);
+    assert_eq!(w.debit(2, 5), Some(()));
+    assert_eq!(w.debit(0, 1), None);
+    assert_eq!(w.debit(3, 0), None);
+    assert_eq!(w.debit(1, u64::MAX), None);
+}
+
+#[test]
+fn pe_snapshot_cannot_overtake_a_pending_allocation() {
+    let mut s = AllocationState::default();
+    assert!(s.idle());
+    s.start(0, 100).unwrap();
+    assert!(!s.idle());
+    s.active -= 1;
+    assert!(s.idle());
+    s.window = Some(Window { heaps: vec![(true, 4)], physical: None });
+    assert_eq!(s.start(0, 5), None);
+    assert_eq!(s.active, 0);
+    s.start(0, 4).unwrap();
+    s.window = None;
+    assert!(!s.idle());
+}
+unsafe fn device_local_budget(instance: &ash::Instance, pd: vk::PhysicalDevice) -> Option<(usize,u64,u64,u64)> {
+    let exts = instance.enumerate_device_extension_properties(pd).ok()?;
+    if !exts
+        .iter()
+        .any(|e| CStr::from_ptr(e.extension_name.as_ptr()) == ash::ext::memory_budget::NAME)
+    {
+        return None;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut mp2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    instance.get_physical_device_memory_properties2(pd, &mut mp2);
+    let mp = mp2.memory_properties;
+    let (i, _) = mp.memory_heaps[..mp.memory_heap_count as usize]
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .max_by_key(|(_, h)| h.size)?;
+    (budget.heap_budget[i] > 0).then(|| (i, mp.memory_heaps[i].size, budget.heap_budget[i], budget.heap_usage[i]))
 }
