@@ -2,6 +2,10 @@
 import hashlib, json, os, pathlib, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 
+if not __debug__:
+    sys.exit('Python assertions required')
+sys.dont_write_bytecode = True
+import abi
 profile = sys.argv[1]
 assert profile in ('normal', 'polaris-fp32')
 fp = profile != 'normal'
@@ -21,6 +25,7 @@ dirs = {pathlib.Path(x['out_dir']) for x in map(json.loads,build.stdout.splitlin
         if x.get('reason')=='build-script-executed' and 'ocak-vk' in x['package_id']}
 assert len(dirs)==1, dirs
 out = dirs.pop()
+abi.check(out)
 modules = (out/'polaris-modules.txt').read_text().splitlines()
 assert modules and len(modules)==len(set(modules))
 assert set(modules)=={p.stem for p in out.glob('*.spv')}, 'Use clean target directory'
@@ -34,8 +39,10 @@ print('SPIR-V validated:',len(hashes),flush=True)
 if os.environ.get('POLARIS_LOG'):
     pathlib.Path(os.environ['POLARIS_LOG']).write_text('\n'.join(hashes)+'\n')
 run('cargo','test','--locked','-p','ocak-vk','--lib',*features('ocak-vk'),'--',
-    'optional_storage_does_not_hide_loss_or_retirement', '::pe_', 'pe_pipelines::', 'transition_debits_', 'shader_limits::','every_pipeline_field_is_destroyed')
+    'optional_storage_does_not_hide_loss_or_retirement', 'transfer_extents_do_not_wrap_or_overlap','::pe_', 'pe_pipelines::', 'transition_debits_', 'shader_limits::','every_pipeline_field_is_destroyed')
 run('cargo','test','--locked','-p','ocak-engine','--lib',*features('ocak-engine'),'--',
-    'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','polaris_i1_')
+    'expert_cache::pe_', 'engine::seq_file::', 'engine::kv_file::tests::seq_file_', 'ring_file_',
+    'slot_parking_', 'slot_history_never', 'slot_mtp_', 'lookup::tests::', 'linear_snaps::',
+    'engine::image_tests::', 'linear_snaps_follow_', 'vk_exec::disk::tests::', 'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','polaris_i1_')
 run('cargo','test','--locked','-p','ocak-cpu','-p','ocak-gguf','-p','ocak-kv','-p','ocak-tok','-p','ocak-sysfs','--lib')
 run('node','--test','ci/polaris/metrics.cjs')
