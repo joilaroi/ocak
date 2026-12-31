@@ -11,18 +11,103 @@
 //! file cache. So there `copy` reads every large enough range from the file, also when it is cached, and only while a
 //! `KeepReaders` lives; otherwise it does nothing. The list of mapped files also serves `release_mapped`.
 
+/// What `copy` did, summed over the process since it started. Copies it never looks at (small, not from a model file,
+/// switched off) are not counted. Compare two snapshots to measure one load.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Copies `copy` did itself, and their bytes.
+    pub handled: u64,
+    pub handled_bytes: u64,
+    /// Linux only: copies left to the caller because nearly all of the range was in the page cache (warm).
+    pub resident: u64,
+    pub resident_bytes: u64,
+    /// Copies given back to the caller after a reader or a read failed; it copies the whole range from the mapping.
+    pub failed: u64,
+    pub failed_bytes: u64,
+    /// Bytes the OS returned for reads of the file, alignment included, also of copies that failed later. Not the bytes
+    /// the drive transferred: a buffered read may come from the file cache.
+    pub file_bytes: u64,
+    /// Linux only: bytes of warm parts inside a cold copy, taken from the mapping.
+    pub mapped_bytes: u64,
+    /// Elapsed time of the handled and failed copies, and the summed time of their threads. Their ratio is the overlap.
+    pub wall_ns: u64,
+    pub thread_ns: u64,
+}
+
+#[cfg(any(target_os = "linux", windows))]
+mod count {
+    use super::Stats;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub static HANDLED: AtomicU64 = AtomicU64::new(0);
+    pub static HANDLED_BYTES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    pub static RESIDENT: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    pub static RESIDENT_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static FAILED: AtomicU64 = AtomicU64::new(0);
+    pub static FAILED_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static FILE_BYTES: AtomicU64 = AtomicU64::new(0);
+    #[cfg(target_os = "linux")]
+    pub static MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
+    pub static WALL_NS: AtomicU64 = AtomicU64::new(0);
+    pub static THREAD_NS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn since(counter: &AtomicU64, t0: Instant) {
+        counter.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+    }
+
+    pub fn end(ok: bool, bytes: usize, t0: Instant) {
+        since(&WALL_NS, t0);
+        let (n, b) = if ok { (&HANDLED, &HANDLED_BYTES) } else { (&FAILED, &FAILED_BYTES) };
+        n.fetch_add(1, Relaxed);
+        b.fetch_add(bytes as u64, Relaxed);
+    }
+
+    pub fn snapshot() -> Stats {
+        let get = |c: &AtomicU64| c.load(Relaxed);
+        Stats {
+            handled: get(&HANDLED),
+            handled_bytes: get(&HANDLED_BYTES),
+            #[cfg(target_os = "linux")]
+            resident: get(&RESIDENT),
+            #[cfg(target_os = "linux")]
+            resident_bytes: get(&RESIDENT_BYTES),
+            failed: get(&FAILED),
+            failed_bytes: get(&FAILED_BYTES),
+            file_bytes: get(&FILE_BYTES),
+            #[cfg(target_os = "linux")]
+            mapped_bytes: get(&MAPPED_BYTES),
+            wall_ns: get(&WALL_NS),
+            thread_ns: get(&THREAD_NS),
+            ..Stats::default()
+        }
+    }
+}
+
+/// The counters of `copy` so far; all zero where it does nothing.
+#[allow(clippy::needless_update)]
+pub fn stats() -> Stats {
+    #[cfg(any(target_os = "linux", windows))]
+    return count::snapshot();
+    #[cfg(not(any(target_os = "linux", windows)))]
+    Stats::default()
+}
+
 /// Bytes per read.
 #[cfg(any(target_os = "linux", windows))]
 const CHUNK: usize = 2 << 20;
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::CHUNK;
+    use super::{count, CHUNK};
     use std::fs::{File, OpenOptions};
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::{FileExt, OpenOptionsExt};
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock, RwLock};
+    use std::time::Instant;
 
     const PAGE: usize = 4096;
     const THREADS: usize = 4;
@@ -132,7 +217,11 @@ mod imp {
     /// `dst` must be valid for `n` bytes.
     unsafe fn read_part(m: &Map, off: usize, dst: *mut u8, n: usize, bounce: &mut Option<Bounce>) -> bool {
         let Some(d) = m.direct() else {
-            return m.file.read_exact_at(std::slice::from_raw_parts_mut(dst, n), off as u64).is_ok();
+            let ok = m.file.read_exact_at(std::slice::from_raw_parts_mut(dst, n), off as u64).is_ok();
+            if ok {
+                count::FILE_BYTES.fetch_add(n as u64, Ordering::Relaxed);
+            }
+            return ok;
         };
         if bounce.is_none() {
             *bounce = Bounce::new();
@@ -145,7 +234,10 @@ mod imp {
         while got < want {
             match d.read_at(&mut buf[got..], (first + got) as u64) {
                 Ok(0) | Err(_) => return false,
-                Ok(r) => got += r,
+                Ok(r) => {
+                    got += r;
+                    count::FILE_BYTES.fetch_add(r as u64, Ordering::Relaxed);
+                }
             }
             // A short read that is not at the end of the file and not aligned cannot be continued.
             if got < want && got % PAGE != 0 {
@@ -175,38 +267,52 @@ mod imp {
             parts.push((e, (e + CHUNK).min(base + n)));
         }
         if parts.iter().all(|&(a, b)| m.resident(a, b - a)) {
+            count::RESIDENT.fetch_add(1, Ordering::Relaxed);
+            count::RESIDENT_BYTES.fetch_add(n as u64, Ordering::Relaxed);
             return false; // in memory: the caller's plain copy is faster
         }
+        let t0 = Instant::now();
         let (next, ok) = (AtomicUsize::new(0), AtomicBool::new(true));
         let dst = dst as usize;
         let work = || {
+            let w0 = Instant::now();
             let mut bounce = None;
-            while let Some(&(a, b)) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // After a failure the caller copies the whole range again, so the other threads stop too.
+            while ok.load(Ordering::Relaxed) {
+                let Some(&(a, b)) = parts.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
                 let to = (dst + a - base) as *mut u8;
                 // SAFETY: disjoint parts of the caller's buffers.
                 unsafe {
                     if m.resident(a, b - a) {
                         std::ptr::copy_nonoverlapping((m.start + a) as *const u8, to, b - a);
+                        count::MAPPED_BYTES.fetch_add((b - a) as u64, Ordering::Relaxed);
                     } else if !read_part(&m, a, to, b - a, &mut bounce) {
                         ok.store(false, Ordering::Relaxed);
-                        return;
                     }
                 }
             }
+            count::since(&count::THREAD_NS, w0);
         };
         std::thread::scope(|sc| {
             for _ in 1..THREADS.min(parts.len()) {
-                sc.spawn(work);
+                // Without another thread those that run take all the parts.
+                if std::thread::Builder::new().spawn_scoped(sc, work).is_err() {
+                    break;
+                }
             }
             work();
         });
-        ok.into_inner()
+        let ok = ok.into_inner();
+        count::end(ok, n, t0);
+        ok
     }
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::CHUNK;
+    use super::{count, CHUNK};
     use std::ffi::c_void;
     use std::fs::File;
     use std::os::windows::fs::FileExt;
@@ -351,7 +457,10 @@ mod imp {
             while got < want {
                 match self.file.seek_read(&mut buf[got..], (first + got) as u64) {
                     Ok(0) | Err(_) => return false,
-                    Ok(r) => got += r,
+                    Ok(r) => {
+                        got += r;
+                        count::FILE_BYTES.fetch_add(r as u64, Ordering::Relaxed);
+                    }
                 }
                 // A short read that is not at the end of the file and not aligned cannot be continued.
                 if got < want && got % self.align != 0 {
@@ -455,19 +564,28 @@ mod imp {
         }
         let (next, ok) = (AtomicUsize::new(0), AtomicBool::new(true));
         let dst = dst as usize;
+        let t0 = Instant::now();
         let work = || {
+            let w0 = Instant::now();
             let idle = m.idle().pop();
             let Some(mut r) = idle.or_else(|| Reader::new(&m)) else {
                 ok.store(false, Ordering::Relaxed);
                 return;
             };
-            while let Some(&(a, b)) = parts.get(next.fetch_add(1, Ordering::Relaxed)) {
+            // After a failure the caller copies the whole range again, so the other threads stop too.
+            while ok.load(Ordering::Relaxed) {
+                let Some(&(a, b)) = parts.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
                 // SAFETY: disjoint parts of the caller's buffers.
                 if !unsafe { r.read(a, (dst + a - base) as *mut u8, b - a) } {
                     ok.store(false, Ordering::Relaxed);
+                    // A reader whose read failed is not kept.
+                    count::since(&count::THREAD_NS, w0);
                     return;
                 }
             }
+            count::since(&count::THREAD_NS, w0);
             // Checked under the lock, so that the end of the last `KeepReaders` also frees this one.
             let mut idle = m.idle();
             if KEEP.load(Ordering::SeqCst) > 0 {
@@ -476,11 +594,16 @@ mod imp {
         };
         std::thread::scope(|sc| {
             for _ in 1..THREADS.min(parts.len()) {
-                sc.spawn(work);
+                // Without another thread those that run take all the parts.
+                if std::thread::Builder::new().spawn_scoped(sc, work).is_err() {
+                    break;
+                }
             }
             work();
         });
-        ok.into_inner()
+        let ok = ok.into_inner();
+        count::end(ok, n, t0);
+        ok
     }
 
     /// See `super::keep_readers`.
@@ -567,6 +690,9 @@ impl Drop for KeepReaders {
     fn drop(&mut self) {
         #[cfg(windows)]
         imp::keep_readers(false);
+        if std::env::var("OCAK_LOAD_STATS").is_ok_and(|v| v != "0") {
+            eprintln!("ocak: cold read (cumulative): {:?}", stats());
+        }
     }
 }
 
@@ -617,6 +743,48 @@ mod tests {
         drop(reg);
         assert!(!unsafe { copy(map.as_ptr(), out.as_mut_ptr(), out.len()) });
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// The registered file ends before the mapped range does: the parts past its end cannot be read, `copy` gives the
+    /// whole range back and counts it as failed.
+    #[test]
+    fn a_read_past_the_end_is_given_back_to_the_caller() {
+        let dir = std::env::temp_dir();
+        let (long, short) = (
+            dir.join(format!("ocak-coldread-long-{}", std::process::id())),
+            dir.join(format!("ocak-coldread-short-{}", std::process::id())),
+        );
+        let data = vec![3u8; 9 << 20];
+        std::fs::write(&long, &data).unwrap();
+        std::fs::write(&short, &data[..(3 << 20) + 100]).unwrap();
+        let file = std::fs::File::open(&long).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        // SAFETY: an open descriptor.
+        unsafe {
+            libc::fsync(file.as_raw_fd());
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+        let reg = Registration::new(&map, std::fs::File::open(&short).unwrap());
+        let before = stats();
+        let mut out = vec![0u8; data.len()];
+        // SAFETY: both ranges are valid for this length.
+        let done = unsafe { copy(map.as_ptr(), out.as_mut_ptr(), out.len()) };
+        let after = stats();
+        assert!(!done);
+        // Failed, unless the system kept the long file's pages (then nothing was read at all). Other tests may count
+        // copies of their own in between.
+        assert!(
+            after.failed > before.failed || after.resident > before.resident,
+            "{before:?} {after:?}"
+        );
+        eprintln!(
+            "short file: failed {} resident {}",
+            after.failed - before.failed,
+            after.resident - before.resident
+        );
+        drop(reg);
+        std::fs::remove_file(&long).unwrap();
+        std::fs::remove_file(&short).unwrap();
     }
 }
 
