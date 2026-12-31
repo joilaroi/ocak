@@ -1200,7 +1200,7 @@ impl Pipelines {
             moe_topk_groups: bp(
                 include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk_groups.spv")),
                 "moe_topk_groups",
-                4,
+                5,
                 28,
             )?,
             moe_topk: bp(include_bytes!(concat!(env!("OUT_DIR"), "/moe_topk.spv")), "moe_topk", 5, 20)?,
