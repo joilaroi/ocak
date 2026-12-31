@@ -1074,20 +1074,14 @@ enum Place {
     Cpu,
 }
 
-/// Uploads one layer's routed experts for `pl` (`None` for the CPU): VRAM when resident, host-visible memory with an
-/// optional VRAM cache otherwise, or L1 VRAM cache alone when `DiskCached`.
-/// The FP32 profile keeps a device failure as it is; elsewhere any failure still means "no cache".
+/// A cache miss is recoverable only for optional allocation failures, in either profile.
 fn expert_cache(
     ctx: &Arc<VkContext>,
     slices: &[u64],
     n_exp_total: usize,
     slots: usize,
 ) -> Result<Option<crate::expert_cache::ExpertCache>, EngineError> {
-    if cfg!(feature = "polaris-fp32") {
-        crate::expert_cache::ExpertCache::try_new(ctx, slices, n_exp_total, slots).map_err(be)
-    } else {
-        Ok(crate::expert_cache::ExpertCache::new(ctx, slices, n_exp_total, slots))
-    }
+    crate::expert_cache::ExpertCache::try_new(ctx, slices, n_exp_total, slots).map_err(be)
 }
 
 /// `POLARIS_PLACEMENT`: unset or `uniform` keeps one slot count for all cached layers; `layered` sizes each layer by
@@ -2651,7 +2645,7 @@ impl Qwen4VkExec {
             match self.replan(budget).and_then(|()| self.resize_buffers(new_cap)) {
                 Ok(()) => break Ok(()),
                 Err(e) => {
-                    if attempt >= 7 {
+                    if attempt >= 7 || !matches!(&e, EngineError::Backend(m) if matches!(m.as_str(), "vulkan error: ERROR_OUT_OF_DEVICE_MEMORY" | "vulkan error: ERROR_OUT_OF_HOST_MEMORY")) {
                         break Err(e);
                     }
                     attempt += 1;
@@ -3210,6 +3204,7 @@ impl Qwen4VkExec {
             if only_cache[il] {
                 if let Some(e) = self.layers[il].exp.as_mut() {
                     e.cache = None;
+                    self.gs.place[il] = Place::Host(0);
                 }
             } else {
                 self.layers[il].exp = None;
@@ -3240,7 +3235,11 @@ impl Qwen4VkExec {
             if self.layers[il].exp.as_ref().is_some_and(|e| e.is_disk() && e.cache.is_none()) {
                 self.layers[il].exp = None;
             }
-            self.gs.place[il] = if self.layers[il].exp.is_some() { eff } else { Place::Cpu };
+            self.gs.place[il] = match &self.layers[il].exp {
+                None => Place::Cpu,
+                Some(e) if matches!(eff, Place::Host(_)) && e.cache.is_none() => Place::Host(0),
+                _ => eff,
+            };
         }
         let left = (0..target.len())
             .filter(|&il| matches!(target[il], Place::DiskCached(_)) && self.layers[il].exp.is_none())
@@ -3372,7 +3371,7 @@ impl Qwen4VkExec {
             .and_then(|v| v.parse().ok())
             .unwrap_or(48usize);
         let cache = if slots >= 8 {
-            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots)
+            crate::expert_cache::ExpertCache::try_new(&ctx, &[g_slice, u_slice, d_slice], n_exp_total, slots).map_err(|e| EngineError::Backend(e.to_string()))?
         } else {
             None
         };
@@ -4915,7 +4914,8 @@ impl Qwen4VkExec {
         let (n_exp, n_used, ne) = (n_exp as u32, n_used as u32, n as u32);
         let (gate, up, down, g_slice, u_slice, d_slice, cache_slots) = {
             let e = self.layers[il].exp.as_ref().expect("disk layer exp");
-            let slots = e.cache.as_ref().expect("disk layer L1 cache").slots;
+            let slots = e.cache.as_ref().ok_or_else(|| EngineError::Backend("missing disk L1".into()))?.slots;
+            crate::expert_cache::disk_group(slots, n_used)?;
             (e.gate, e.up, e.down, e.g_slice, e.u_slice, e.d_slice, slots)
         };
         let n_ffe = gate.m;

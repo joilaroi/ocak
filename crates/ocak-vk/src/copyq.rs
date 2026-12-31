@@ -86,33 +86,98 @@ const RETIRED: u8 = 1;
 pub(crate) const UNCERTAIN: u8 = 2;
 const LOST: u8 = 3;
 
-impl VkContext {
-    pub(crate) fn numerical_failure(&self, bits: u32) -> VkError {
-        // A compute fence alone does not close an independent copy queue.
-        // Settle both before health makes subsequent waits fail fast.
-        VkError::Numerical(bits, self.settle_locked())
+// Failure identity is immutable. Resource disposition can still escalate.
+#[derive(Clone, Copy, Debug)]
+enum Failure {
+    Numeric(u32),
+    Queue(vk::Result),
+    Lost,
+    Cache,
+}
+
+#[derive(Default)]
+pub(crate) struct Health {
+    state: std::sync::atomic::AtomicU8,
+    first: std::sync::OnceLock<Failure>,
+    cleanup: std::sync::OnceLock<vk::Result>,
+}
+
+impl Health {
+    pub(crate) fn load(&self, order: Ordering) -> u8 { self.state.load(order) }
+
+    fn remember(&self, cause: Failure, state: u8, idle: Option<vk::Result>) -> VkError {
+        let _ = self.first.set(cause);
+        if let Some(e) = idle { let _ = self.cleanup.set(e); }
+        self.state.fetch_max(state, Ordering::AcqRel);
+        self.error()
     }
 
-    pub fn check_health(&self) -> Result<(), VkError> {
-        match self.health.load(Ordering::Acquire) {
-            0 => Ok(()),
-            LOST => Err(VkError::Vk(vk::Result::ERROR_DEVICE_LOST)),
-            _ => Err(VkError::Retired(vk::Result::ERROR_UNKNOWN, None)),
+    fn error(&self) -> VkError {
+        let idle = self.cleanup.get().copied();
+        match self.first.get().expect("cause precedes retirement") {
+            Failure::Numeric(bits) => VkError::Numerical(*bits, idle),
+            Failure::Queue(e) => VkError::Retired(*e, idle),
+            Failure::Lost => VkError::Vk(vk::Result::ERROR_DEVICE_LOST),
+            Failure::Cache => VkError::Load(format!("vulkan context retired: incomplete expert cache fill, cleanup {idle:?}")),
         }
     }
 
+    fn check(&self) -> Result<(), VkError> {
+        if self.load(Ordering::Acquire) == 0 { Ok(()) } else { Err(self.error()) }
+    }
+}
+
+#[test]
+fn pe_retirement_is_sticky() {
+    let h = Health::default();
+    let loss = vk::Result::ERROR_DEVICE_LOST;
+    h.check().unwrap();
+    h.remember(Failure::Numeric(17), UNCERTAIN, Some(vk::Result::TIMEOUT));
+    assert_eq!(h.load(Ordering::Acquire), UNCERTAIN);
+    h.remember(Failure::Lost, LOST, Some(loss));
+    assert_eq!(h.load(Ordering::Acquire), LOST);
+    assert!(matches!(h.check(), Err(VkError::Numerical(17, Some(vk::Result::TIMEOUT)))));
+    for cause in [Failure::Queue(vk::Result::TIMEOUT), Failure::Lost] {
+        let h = Health::default();
+        let initial = h.remember(cause, RETIRED, None).to_string();
+        h.remember(Failure::Numeric(3), RETIRED, None);
+        assert_eq!(initial, h.check().unwrap_err().to_string());
+    }
+}
+
+impl VkContext {
+    pub(crate) fn numerical_failure(&self, bits: u32) -> VkError {
+        self.settle_locked(Failure::Numeric(bits))
+    }
+
+    pub fn check_health(&self) -> Result<(), VkError> { self.health.check() }
+
     pub(crate) fn submit_error(&self, e: vk::Result) -> VkError {
-        if e == vk::Result::ERROR_DEVICE_LOST { self.health.store(LOST, Ordering::Release); }
+        if e == vk::Result::ERROR_DEVICE_LOST {
+            return self.health.remember(Failure::Lost, LOST, None);
+        }
         VkError::Vk(e)
     }
 
-    // All submitters hold exec. Never take the ring mutex recursively.
     pub(crate) fn retire_locked(&self, cause: vk::Result) -> VkError {
         if cause == vk::Result::ERROR_DEVICE_LOST { return self.submit_error(cause); }
-        VkError::Retired(cause, self.settle_locked())
+        self.settle_locked(Failure::Queue(cause))
     }
 
-    fn settle_locked(&self) -> Option<vk::Result> {
+    #[doc(hidden)]
+    pub fn reject_cache_error(&self, cause: VkError) {
+        eprintln!("polaris: cache creation failed: {cause}");
+        let _exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
+        if let VkError::Vk(code) = cause { let _ = self.retire_locked(code); }
+        else { self.incomplete_cache_locked(); }
+    }
+
+    pub(crate) fn incomplete_cache_locked(&self) {
+        if self.health.check().is_ok() { let _ = self.settle_locked(Failure::Cache); }
+    }
+
+    fn settle_locked(&self, cause: Failure) -> VkError {
+        let _ = self.health.first.set(cause);
         let idle = unsafe { self.device.device_wait_idle() }.err();
         let state = match idle {
             None => RETIRED,
@@ -120,8 +185,7 @@ impl VkContext {
             Some(_) => UNCERTAIN,
         };
         if state == UNCERTAIN { self.hold_admission(); }
-        self.health.fetch_max(state, Ordering::AcqRel);
-        idle
+        self.health.remember(cause, state, idle)
     }
 
     pub fn drain_failed_work(&self) -> Result<(), VkError> {

@@ -588,7 +588,7 @@ impl MtpDrafter {
                     shexp_gate: up_mat(&h.shexp_gate)?,
                     slices,
                     cache: if cached {
-                        ExpertCache::new(&ctx, &slices, m.n_expert, slots)
+                        ExpertCache::try_new(&ctx, &slices, m.n_expert, slots).map_err(|e| EngineError::Backend(e.to_string()))?
                     } else {
                         None
                     },
