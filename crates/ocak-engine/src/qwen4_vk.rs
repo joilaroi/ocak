@@ -876,6 +876,40 @@ fn regrow_in_heap(
     Ok(())
 }
 
+// A direct reader never materializes either bank, even on a disk replan.
+// With mixed quantization the three independent maxima can come from different layers.
+fn stage_envelope(direct: bool, layers: impl Iterator<Item = [u64; 3]>) -> Option<u64> {
+    if direct { return Some(0); }
+    let maxima = layers.fold([0u64; 3], |mut acc, bytes| {
+        for (m, n) in acc.iter_mut().zip(bytes) { *m = (*m).max(n); }
+        acc
+    });
+    crate::placement_cost::stage_bytes(maxima)
+}
+
+fn stage_overlap_bytes(bank: u64, overlap: bool, copy_queue: bool) -> u64 {
+    if overlap && copy_queue { bank } else { 0 }
+}
+
+#[test]
+fn pe_stage_plan() {
+    let layers = [[1024, 256, 64], [256, 1024, 64], [128, 256, 512]];
+    let bank = stage_envelope(false, layers.into_iter()).unwrap();
+    assert_eq!(bank, 2560);
+    assert_eq!(stage_envelope(false, [[u64::MAX, 1, 0]].into_iter()), None);
+    assert_eq!(stage_envelope(false, [[0, 0, 0]].into_iter()), Some(48));
+    for direct in [true, false] {
+        let n = stage_envelope(direct, layers.into_iter()).unwrap();
+        assert_eq!(n, if direct { 0 } else { bank });
+        for overlap in [true, false] {
+            for queue in [true, false] {
+                assert_eq!(stage_overlap_bytes(n, overlap, queue),
+                    if !direct && queue && overlap { bank } else { 0 });
+            }
+        }
+    }
+}
+
 /// Whether prefill reads host-resident experts in place instead of copying each layer into VRAM staging buffers first.
 /// On an APU / integrated GPU "VRAM" is the same system RAM, so the copy only moves bytes from RAM to RAM; there it is
 /// on by default. `OCAK_QWEN4_NO_STAGE=1` forces it (a discrete card then reads them over PCIe, slower), `0` keeps the
@@ -1496,6 +1530,14 @@ impl Qwen4VkExec {
         let heap = if polaris { owner.local_heap_budget() } else { None };
         let margin = if heap.is_some() || vk_free.is_some() { 512u64 << 20 } else { 1024u64 << 20 };
         let refusal = || EngineError::Backend("Polaris: insufficient or overflowing memory plan".into());
+        let bank = if polaris {
+            stage_envelope(direct_host, layers_w.iter().map(|l| {
+                let f = &l.ffn;
+                [f.gate_exps.info.n_bytes, f.up_exps.info.n_bytes, f.down_exps.info.n_bytes]
+            })).ok_or_else(refusal)?
+        } else {
+            plan.as_ref().map_or(0, |p| p.expert_layer)
+        };
         let _window = if polaris && heap.is_some() {
             Some(owner.allocation_window(margin.checked_add(reserve).ok_or_else(refusal)?, vk_free).map_err(be)?)
         } else { None };
@@ -1506,7 +1548,7 @@ impl Qwen4VkExec {
                 let a = crate::placement_cost::Admission {
                     uuid: ctx.physical_uuid(), heap: heap.map(|h|h.0), total: heap.map_or(vk_vram,|h|h.1),
                     budget: heap.map(|h|h.2), usage: heap.map(|h|h.3), physical_free: vk_free,
-                    margin, reserve, weights:p.dense, scratch:p.scratch, staging:p.expert_layer,
+                    margin, reserve, weights:p.dense, scratch:p.scratch, staging:bank,
                     kv:(n_pages as u64).checked_mul(p.page_bytes).ok_or_else(refusal)?,
                     other:vision.checked_add(mtp_vram).ok_or_else(refusal)?, transient:0, expert_limit:0,
                     planned_experts:0, planned_host:0,
@@ -1554,10 +1596,7 @@ impl Qwen4VkExec {
         };
         // The second staging set (prefill copy overlap) comes out of the expert budget, needed only when some experts
         // end up in host memory.
-        let stage2_bytes = match &plan {
-            Some(p) if crate::qwen4_exec::qwen4_stage_overlap() && ctx.has_copy_queue() => p.expert_layer,
-            _ => 0,
-        };
+        let stage2_bytes = stage_overlap_bytes(bank, crate::qwen4_exec::qwen4_stage_overlap(), ctx.has_copy_queue());
         // Near max context the budget can be smaller than the set: then there is none and the experts keep what is left.
         let raw: Arc<dyn Fn(usize) -> u64 + Send + Sync> = Arc::from(budget_for);
         type Room = Box<dyn Fn(usize) -> bool + Send + Sync>;
@@ -1650,7 +1689,7 @@ impl Qwen4VkExec {
         // AND `grow()` / `replan()` at 32K+ stay cleanly inside 8 GB VRAM without ever spilling to GTT/CPU.
         let mut vram_budget = vram_budget;
         let mut pb_lend = pb_lend;
-        let (mut place, mut cached_plan) = pi.plan(vram_budget);
+        let (mut place, _) = pi.plan(vram_budget);
         let uses_disk = place.iter().any(|p| matches!(p, Place::DiskCached(_)));
         let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = if uses_disk && std::env::var_os("OCAK_QWEN4_VRAM_EXPERTS_MB").is_none() {
             let inner = budget_for;
@@ -1665,7 +1704,7 @@ impl Qwen4VkExec {
                 pb_lend = pb_lend.min(2048);
             }
             vram_budget = budget_for(cap);
-            (place, cached_plan) = pi.plan(vram_budget);
+            place = pi.plan(vram_budget).0;
         }
         if polaris {
             // The finished placement, before its first allocation, against the budgets it was planned from.
@@ -1841,11 +1880,16 @@ impl Qwen4VkExec {
         } else {
             (None, None, 0, 0)
         };
+        // A missing optional allocation, or a layered plan, invalidates the uniform estimate.
+        let counts = layers.iter().filter_map(|l| l.exp.as_ref()?.cache.as_ref().map(|c| c.slots));
+        let min_slots = counts.clone().min().unwrap_or(0);
+        let max_slots = counts.max().unwrap_or(0);
+        let actual_slots = if min_slots == max_slots { min_slots.to_string() } else { format!("{min_slots}..{max_slots}") };
         eprintln!(
             "ocak: qwen4exp experts: {n_vram} layers in VRAM ({} MiB), {n_gtt} in host memory ({} MiB), {n_disk} disk-cached ({n_cached} with a VRAM cache of {} experts), {n_cpu} on the CPU",
             vram_used >> 20,
             gtt_used >> 20,
-            cached_plan.unwrap_or(0)
+            actual_slots
         );
         let head = upload_hc(&ctx, &g, head_w)?;
         let n_vocab = output_w.info.ne[1] as usize;
@@ -1909,6 +1953,15 @@ impl Qwen4VkExec {
         } else {
             None
         };
+        if polaris {
+            let actual = |b: &Option<[Buffer; 3]>| b.as_ref().map_or(0, |a| a.iter().map(Buffer::size).sum::<u64>());
+            let stage1_actual = actual(&stage);
+            let stage2_actual = actual(&stage2);
+            let reserved2 = if room2 { stage2_bytes } else { 0 };
+            if stage1_actual > bank || stage2_actual > reserved2 { return Err(refusal()); }
+            let pb_env = std::env::var("OCAK_QWEN4_PB").ok().and_then(|v| v.parse::<usize>().ok());
+            eprintln!("polaris effective pb={pb} pb_env={pb_env:?} experts_limit={ceiling:?} host_limit={gtt_ceiling:?} device_budget={vram_budget} host_budget={gtt_budget} direct={direct_host} stage1_reserved={bank} stage2_reserved={reserved2} stage1_alloc={stage1_actual} stage2_alloc={stage2_actual} cached_layers={n_cached} slots={actual_slots} grow=off lend=off");
+        }
         let trace = match std::env::var("OCAK_QWEN4_TRACE") {
             // The trace buffer holds 8 expert ids for each of up to 64 layers (the MTP block included).
             Ok(_) if n_used != 8 || layers.len() + 1 > 64 => {

@@ -43,6 +43,6 @@ run('cargo','test','--locked','-p','ocak-vk','--lib',*features('ocak-vk'),'--',
 run('cargo','test','--locked','-p','ocak-engine','--lib',*features('ocak-engine'),'--',
     'expert_cache::pe_', 'engine::seq_file::', 'engine::kv_file::tests::seq_file_', 'ring_file_',
     'slot_parking_', 'slot_history_never', 'slot_mtp_', 'lookup::tests::', 'linear_snaps::',
-    'engine::image_tests::', 'linear_snaps_follow_', 'vk_exec::disk::tests::', 'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','polaris_i1_')
+    'engine::image_tests::', 'linear_snaps_follow_', 'vk_exec::disk::tests::', 'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','qwen4_vk::pe_stage_plan','polaris_i1_')
 run('cargo','test','--locked','-p','ocak-cpu','-p','ocak-gguf','-p','ocak-kv','-p','ocak-tok','-p','ocak-sysfs','--lib')
 run('node','--test','ci/polaris/metrics.cjs')
