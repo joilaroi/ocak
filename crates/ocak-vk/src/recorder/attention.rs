@@ -164,6 +164,12 @@ impl<'a> Recorder<'a> {
         }
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
+        self.note_scratch(
+            crate::host_stats::ScratchUser::MlaAttention,
+            scratch_off as u64 * 4,
+            bytes,
+            [latent, nh * batch, n_splits],
+        );
         let pc = [
             key_dim,
             nope,
@@ -242,6 +248,12 @@ impl<'a> Recorder<'a> {
                 }
                 scratch_off = off_u32(self.scratch_cursor / 4);
                 self.scratch_cursor += bytes;
+                self.note_scratch(
+                    crate::host_stats::ScratchUser::MlaAttentionRows,
+                    scratch_off as u64 * 4,
+                    bytes,
+                    [latent, nh, n_splits],
+                );
                 merges.push([scratch_off, row * nh * latent, latent, n_splits, 0]);
             }
             let pc = [
@@ -812,6 +824,12 @@ impl<'a> Recorder<'a> {
             self.barrier();
             self.scratch_cursor = 0;
         }
+        self.note_scratch(
+            crate::host_stats::ScratchUser::InklingAttention,
+            self.scratch_cursor,
+            bytes,
+            [a.n_head, rows.len() as u32, 1],
+        );
         let scratch = self.ctx.attn_scratch;
         let mut parts = Vec::with_capacity(rows.len());
         let [q, rel, sinks, q_clip, r_clip, r_bias] = bufs.map(|b| b.buf);
@@ -1302,6 +1320,12 @@ impl<'a> Recorder<'a> {
             }
             scratch_off = off_u32(self.scratch_cursor / 4);
             self.scratch_cursor += bytes;
+            self.note_scratch(
+                crate::host_stats::ScratchUser::SparseAttention,
+                scratch_off as u64 * 4,
+                bytes,
+                [n_heads, batch, n_splits],
+            );
         }
         let pc = |pass: u32| {
             [
@@ -1780,6 +1804,12 @@ impl<'a> Recorder<'a> {
         }
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
+        self.note_scratch(
+            crate::host_stats::ScratchUser::SplitAttention,
+            scratch_off as u64 * 4,
+            bytes,
+            [n_heads, head_dim, n_splits],
+        );
         let scratch = self.ctx.attn_scratch;
         if let Some(bs) = kv_hadamard_k_bs(head_dim) {
             self.hadamard(q, q_off, None, q, q_off, n_heads * head_dim, bs, 1, false, None);
@@ -1890,6 +1920,12 @@ impl<'a> Recorder<'a> {
         }
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
+        self.note_scratch(
+            crate::host_stats::ScratchUser::SplitAttentionPair,
+            scratch_off as u64 * 4,
+            bytes,
+            [n_heads, head_dim, n_splits],
+        );
         let scratch = self.ctx.attn_scratch;
         let pc = [
             off_u32(q_off),
@@ -2121,6 +2157,12 @@ impl<'a> Recorder<'a> {
             }
             let scratch_off = off_u32(self.scratch_cursor / 4);
             self.scratch_cursor += bytes;
+            self.note_scratch(
+                crate::host_stats::ScratchUser::AttentionParts,
+                scratch_off as u64 * 4,
+                bytes,
+                [n_heads, n as u32, n_parts],
+            );
             let (_, pipe, rows) = build(group * n).expect("checked above");
             let pc = [
                 off_u32(q_off + t as u64 * row),

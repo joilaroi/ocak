@@ -168,6 +168,7 @@ impl<'a> Recorder<'a> {
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
+        self.note_q8(crate::host_stats::ScratchUser::Q8Quant, q_off, bytes, [k, rows, g256 as u32]);
         let n_blocks = off_u32(n / 32);
         let pc = [off_u32(x_off / 4), off_u32(q_off / 4), off_u32((q_off + n) / 16), n_blocks];
         let q8 = self.ctx.q8_scratch;
@@ -250,6 +251,7 @@ impl<'a> Recorder<'a> {
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
+        self.note_q8(crate::host_stats::ScratchUser::Q8Swiglu, q_off, bytes, [k, rows, 1]);
         let n_blocks = off_u32(n / 32);
         let pc = [
             off_u32(gate_off / 4),
@@ -330,6 +332,7 @@ impl<'a> Recorder<'a> {
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
+        self.note_q8(crate::host_stats::ScratchUser::Q8Prequant, q_off, bytes, [k, rows, 1]);
         let n_blocks = off_u32(n / 32);
         let pc = [off_u32(x_off / 4), off_u32(q_off / 4), off_u32((q_off + n) / 16), n_blocks];
         let q8 = self.ctx.q8_scratch;
@@ -525,6 +528,7 @@ impl<'a> Recorder<'a> {
             }
             let s_off = self.scratch_cursor;
             self.scratch_cursor += bytes;
+            self.note_scratch(crate::host_stats::ScratchUser::QmmInt8Splits, s_off, bytes, [k, m, batch]);
             let kbchunk = kblocks.div_ceil(splits);
             let splits = kblocks.div_ceil(kbchunk);
             let scratch = self.ctx.attn_scratch;
@@ -675,6 +679,7 @@ impl<'a> Recorder<'a> {
                 }
                 let s_off = self.scratch_cursor;
                 self.scratch_cursor += bytes;
+                self.note_scratch(crate::host_stats::ScratchUser::QmmSplits, s_off, bytes, [k, m, batch]);
                 let kchunk = k.div_ceil(splits).next_multiple_of(32);
                 let splits = k.div_ceil(kchunk);
                 let scratch = self.ctx.attn_scratch;

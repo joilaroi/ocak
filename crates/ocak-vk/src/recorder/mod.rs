@@ -183,6 +183,16 @@ impl<'a> Recorder<'a> {
             .map(|&(_, _, _, _, q_off)| q_off)
     }
 
+    /// Accounting only, see `host_stats`: `at` and `bytes` are of a region in the attention scratch.
+    pub(crate) fn note_scratch(&self, user: crate::host_stats::ScratchUser, at: u64, bytes: u64, shape: [u32; 3]) {
+        crate::host_stats::scratch(user, at, bytes, self.ctx.attn_scratch_bytes, shape);
+    }
+
+    /// The same for the q8 scratch.
+    pub(crate) fn note_q8(&self, user: crate::host_stats::ScratchUser, at: u64, bytes: u64, shape: [u32; 3]) {
+        crate::host_stats::scratch(user, at, bytes, self.ctx.q8_scratch_bytes, shape);
+    }
+
     pub(crate) fn q8_restart(&mut self) {
         self.q8_cursor = 0;
         self.q8_wraps += 1;

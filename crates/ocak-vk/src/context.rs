@@ -147,6 +147,7 @@ pub(crate) const STAGING_SIZE: u64 = 64 * 1024 * 1024;
 /// As for `copy_nonoverlapping`.
 unsafe fn par_copy(src: *const u8, dst: *mut u8, n: usize) {
     const MIN_PART: usize = 4 << 20;
+    let _timed = Timed::new(n, &crate::host_stats::COPY_BYTES, &crate::host_stats::COPY_NS);
     // Weights that are still on disk: large reads instead of page faults.
     if ocak_gguf::coldread::copy(src, dst, n) {
         return;
@@ -172,6 +173,26 @@ unsafe fn par_copy(src: *const u8, dst: *mut u8, n: usize) {
         unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, part.min(n)) };
     });
 }
+/// Adds `bytes` and the time until drop to two counters, when `OCAK_LOAD_STATS` asks for them.
+struct Timed(Option<std::time::Instant>, &'static std::sync::atomic::AtomicU64);
+impl Timed {
+    fn new(bytes: usize, total: &'static std::sync::atomic::AtomicU64, ns: &'static std::sync::atomic::AtomicU64) -> Self {
+        let on = crate::host_stats::enabled();
+        if on {
+            total.fetch_add(bytes as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        Self(on.then(std::time::Instant::now), ns)
+    }
+}
+impl Drop for Timed {
+    fn drop(&mut self) {
+        if let Some(t0) = self.0 {
+            self.1
+                .fetch_add(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Split-K attention scratch (partial softmax states); wraps with a barrier when exhausted.
 pub(crate) const ATTN_SCRATCH_BYTES: u64 = 32 * 1024 * 1024;
 /// Contexts at or below this many attended tokens use the single-pass attention kernel
@@ -1564,6 +1585,8 @@ impl VkContext {
             return Ok(());
         }
         self.check_span(dst, dst_off, data.len())?;
+        crate::host_stats::UPLOADS.fetch_add(u64::from(crate::host_stats::enabled()), std::sync::atomic::Ordering::Relaxed);
+        let _timed = Timed::new(data.len(), &crate::host_stats::UPLOAD_BYTES, &crate::host_stats::UPLOAD_NS);
         // Larger than half the staging buffer: double-buffer it, the CPU copy of one half overlapping the DMA of the
         // other, then wait for the last copies.
         let half_cap = {
@@ -1775,6 +1798,7 @@ impl VkContext {
 
 impl Drop for VkContext {
     fn drop(&mut self) {
+        crate::host_stats::report();
         unsafe {
             match self.device.device_wait_idle() {
                 Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => {}
