@@ -518,6 +518,9 @@ macro_rules! dispatch_row {
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn row_dot_avx2(ty: GgmlType, w: &[u8], x: &[f32]) -> f32 {
+    if crate::fp32::is_iq2(ty) {
+        return crate::fp32::dot_iq2(ty, w, x);
+    }
     dispatch_row!(ty, w, x)
 }
 
@@ -848,9 +851,16 @@ pub fn gemm(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize, m: usi
     } else {
         Vec::new()
     };
+    #[cfg(target_arch = "x86_64")]
+    let fp32 = if q8 { None } else { crate::fp32::Batch::new(ty, xs, k, n) };
     let rows = |r0: usize, out: &mut [f32]| {
         for (i, o) in out.chunks_exact_mut(n).enumerate() {
             let row = &w[(r0 + i) * rb..(r0 + i + 1) * rb];
+            #[cfg(target_arch = "x86_64")]
+            if let Some(batch) = &fp32 {
+                batch.dot_row(ty, row, o);
+                continue;
+            }
             let mut t0 = 0;
             if q8 && crate::q8::has_dot4(ty) {
                 while t0 + 4 <= n {
@@ -919,6 +929,17 @@ pub fn gemm_serial(ty: GgmlType, w: &[u8], xs: &[f32], ys: &mut [f32], k: usize,
     } else {
         Vec::new()
     };
+    #[cfg(target_arch = "x86_64")]
+    if let Some(batch) = if q8 { None } else { crate::fp32::Batch::new(ty, xs, k, n) } {
+        let mut out = vec![0f32; n];
+        for r in 0..m {
+            batch.dot_row(ty, &w[r * rb..(r + 1) * rb], &mut out);
+            for (t, &v) in out.iter().enumerate() {
+                ys[t * m + r] = v;
+            }
+        }
+        return;
+    }
     for r in 0..m {
         let row = &w[r * rb..(r + 1) * rb];
         let mut t0 = 0;
