@@ -19,7 +19,8 @@ pub(super) fn groups_1d(n: u32, wg: u32) -> (u32, u32) {
 fn embed_shape(ty: WType, table: u64, out: u64, off: u64, k: u32, rows: u64) -> Option<u64> {
     use WType::*;
     if !matches!(ty, F32 | F16 | BF16 | Q4_0 | Q5_0 | Q5_1 | Q8_0 | Q2K | Q4K |
-        Q5K | Q6K | IQ4NL | IQ3S | IQ4XS | MXFP4 | Q2_0 | PTQ1_0) {
+        Q5K | Q6K | IQ4NL | IQ3S | IQ4XS | MXFP4 | Q2_0 | PTQ1_0 |
+        Q3K | IQ1M | IQ1S | IQ2XXS | IQ2XS | IQ2S | IQ3XXS | NVFP4) {
         return None;
     }
     if rows == 0 || rows > 65535 || k == 0 || k.div_ceil(256) > 65535 || table > u32::MAX as u64 {
@@ -36,11 +37,8 @@ fn embed_shape(ty: WType, table: u64, out: u64, off: u64, k: u32, rows: u64) -> 
 #[test]
 fn pe_embedding_requires_an_actual_reader() {
     use WType::*;
-    for ty in [Q3K, IQ1M, IQ1S, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, NVFP4] {
-        assert!(embed_shape(ty, 4096, 1024, 0, 256, 1).is_none());
-    }
     for ty in [F32, F16, BF16, Q4_0, Q5_0, Q5_1, Q8_0, Q2K, Q4K, Q5K, Q6K,
-        IQ4NL, IQ3S, IQ4XS, MXFP4, Q2_0, PTQ1_0] {
+        IQ4NL, IQ3S, IQ4XS, MXFP4, Q2_0, PTQ1_0, Q3K, IQ1M, IQ1S, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, NVFP4] {
         let row = ty.row_bytes(256) as u64;
         assert_eq!(embed_shape(ty, row*2, 2048, 256, 256, 1), Some(2));
         assert_eq!(embed_shape(ty, row-1, 2048, 0, 256, 1), None);

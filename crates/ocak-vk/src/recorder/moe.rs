@@ -146,7 +146,7 @@ impl<'a> Recorder<'a> {
         assert!(n_used > 0 && n_exp <= 512 && n_used <= n_exp, "moe_topk supports up to 512 experts");
         assert!((1..=64).contains(&groups.0) && n_exp.is_multiple_of(groups.0), "groups of experts");
         let pc = [n_exp, n_used, 1, 1, scale.to_bits(), groups.0, groups.1];
-        self.dispatch_raw(
+        self.dispatch_checked(
             &self.ctx.pipelines.moe_topk_groups,
             &[logits.buf, bias.buf, ids.buf, weights.buf],
             bytemuck::cast_slice(&pc),
