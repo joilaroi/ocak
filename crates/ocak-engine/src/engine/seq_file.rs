@@ -300,6 +300,22 @@ impl SeqFile {
     pub(super) fn load(mut self, state: impl FnOnce(&mut dyn Read) -> Result<bool, EngineError>) -> Result<Vec<u8>, LoadError> {
         let snap = read_vec(&mut self.r, self.snap_bytes as u64, self.total)?;
         let mut rest = self.total.checked_sub(self.r.n).ok_or("its header is damaged".to_string())?;
+        // A bad state must not reach an executor before the trailer is checked.
+        // Stream through the same handle. Retain the second check to detect a concurrent change.
+        let mut crc = self.r.crc.clone();
+        let pos = self.r.n;
+        let mut left = rest;
+        let mut buf = [0u8; 8192];
+        while left > 0 {
+            let n = left.min(buf.len() as u64) as usize;
+            self.r.io.read_exact(&mut buf[..n]).map_err(|e| e.to_string())?;
+            crc.update(&buf[..n]);
+            left -= n as u64;
+        }
+        if read_u64(&mut self.r.io)? != self.total || read_u32(&mut self.r.io)? != crc.finalize() {
+            return Err("its checksum is wrong".to_string().into());
+        }
+        self.r.io.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
         let mut part = (&mut self.r).take(rest);
         if !state(&mut part).map_err(LoadError::State)? {
             return Err("its state does not fit this model".to_string().into());
@@ -603,6 +619,8 @@ mod tests {
         bad[50_000] ^= 1;
         std::fs::write(d.file(), &bad).unwrap();
         assert_eq!(read_all(&d.file()).unwrap_err(), "its checksum is wrong");
+        let bad = SeqFile::open(&d.file(), ID).unwrap().unwrap();
+        assert!(bad.load(|_| panic!("damaged bytes reached executor")).is_err());
     }
 
     /// The largest block of memory that each thread has asked for.
