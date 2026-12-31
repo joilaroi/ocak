@@ -3008,7 +3008,7 @@ impl NemoChonkVkExec {
                                         while e0 < n_exp {
                                             let e1 = (e0 + per).min(n_exp);
                                             let n = e1 - e0;
-                                            rec.copy_buf_region(&sb_up.buf, e0 as u64 * *u_slice, stream, 0, n as u64 * *u_slice);
+                                            rec.copy_buf_region(sb_up.buffer().as_ref(), e0 as u64 * *u_slice, stream, 0, n as u64 * *u_slice);
                                             let list = if n == n_exp {
                                                 &self.b.moe_list
                                             } else {
@@ -3048,7 +3048,7 @@ impl NemoChonkVkExec {
                                     } else {
                                         rec.qmm_grouped(
                                             *up_ty,
-                                            &sb_up.buf,
+                                            sb_up.buffer().as_ref(),
                                             0,
                                             *u_slice,
                                             &self.b.lat_in,
@@ -3085,7 +3085,7 @@ impl NemoChonkVkExec {
                                         let up_copies: Vec<_> = l1_copies
                                             .iter()
                                             .map(|&(e, slot)| {
-                                                (&*sb_up.buf, e as u64 * *u_slice, &cache.bufs[0], slot as u64 * *u_slice, *u_slice)
+                                                (sb_up.buffer().as_ref(), e as u64 * *u_slice, &cache.bufs[0], slot as u64 * *u_slice, *u_slice)
                                             })
                                             .collect();
                                         rec.copy_buf_regions(&up_copies);
@@ -3124,7 +3124,7 @@ impl NemoChonkVkExec {
                                         let dn_copies: Vec<_> = l1_copies
                                             .iter()
                                             .map(|&(e, slot)| {
-                                                (&*sb_dn.buf, e as u64 * *d_slice, &cache.bufs[1], slot as u64 * *d_slice, *d_slice)
+                                                (sb_dn.buffer().as_ref(), e as u64 * *d_slice, &cache.bufs[1], slot as u64 * *d_slice, *d_slice)
                                             })
                                             .collect();
                                         rec.copy_buf_regions(&dn_copies);
@@ -3136,7 +3136,7 @@ impl NemoChonkVkExec {
                                         while e0 < n_exp {
                                             let e1 = (e0 + per).min(n_exp);
                                             let n = e1 - e0;
-                                            rec.copy_buf_region(&sb_dn.buf, e0 as u64 * *d_slice, stream, 0, n as u64 * *d_slice);
+                                            rec.copy_buf_region(sb_dn.buffer().as_ref(), e0 as u64 * *d_slice, stream, 0, n as u64 * *d_slice);
                                             let list = if n == n_exp {
                                                 &self.b.moe_list
                                             } else {
@@ -3176,7 +3176,7 @@ impl NemoChonkVkExec {
                                     } else {
                                         rec.qmm_grouped(
                                             *down_ty,
-                                            &sb_dn.buf,
+                                            sb_dn.buffer().as_ref(),
                                             0,
                                             *d_slice,
                                             &self.b.e_up,
@@ -3235,8 +3235,8 @@ impl NemoChonkVkExec {
                                         if stage_to_vram {
                                             let stream = self.stream.as_ref().expect("checked above");
                                             for (pass, (ty, k, m, slice, src_buf)) in [
-                                                (*up_ty, *up_k, *up_m, *u_slice, &sb_up.buf),
-                                                (*down_ty, *down_k, *down_m, *d_slice, &sb_dn.buf),
+                                                (*up_ty, *up_k, *up_m, *u_slice, sb_up.buffer().as_ref()),
+                                                (*down_ty, *down_k, *down_m, *d_slice, sb_dn.buffer().as_ref()),
                                             ]
                                             .into_iter()
                                             .enumerate()
@@ -3302,7 +3302,7 @@ impl NemoChonkVkExec {
                                             let list = Some(&self.b.moe_list);
                                             rec.qmm_grouped(
                                                 *up_ty,
-                                                &sb_up.buf,
+                                                sb_up.buffer().as_ref(),
                                                 0,
                                                 *u_slice,
                                                 &self.b.lat_in,
@@ -3323,7 +3323,7 @@ impl NemoChonkVkExec {
                                             rec.barrier();
                                             rec.qmm_grouped(
                                                 *down_ty,
-                                                &sb_dn.buf,
+                                                sb_dn.buffer().as_ref(),
                                                 0,
                                                 *d_slice,
                                                 &self.b.e_up,
@@ -3370,14 +3370,14 @@ impl NemoChonkVkExec {
                                             let mut copies = Vec::with_capacity(l1_copies.len() * 2);
                                             for (e, slot) in l1_copies {
                                                 copies.push((
-                                                    &*sb_up.buf,
+                                                    sb_up.buffer().as_ref(),
                                                     e as u64 * *u_slice,
                                                     &cache.bufs[0],
                                                     slot as u64 * *u_slice,
                                                     *u_slice,
                                                 ));
                                                 copies.push((
-                                                    &*sb_dn.buf,
+                                                    sb_dn.buffer().as_ref(),
                                                     e as u64 * *d_slice,
                                                     &cache.bufs[1],
                                                     slot as u64 * *d_slice,
@@ -3636,7 +3636,7 @@ impl NemoChonkVkExec {
                                             }
                                         }
                                         {
-                                            let ms_buf: &Buffer = &self.miss_stage.as_ref().unwrap().buf;
+                                            let ms_buf: &Buffer = self.miss_stage.as_ref().unwrap().buffer().as_ref();
                                             let mut copies = Vec::with_capacity(chunk_n * 2);
                                             for j in 0..chunk_n {
                                                 let slot = l1_miss_pairs[m0 + j].1 as u64;

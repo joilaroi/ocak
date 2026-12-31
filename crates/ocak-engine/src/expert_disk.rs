@@ -258,7 +258,7 @@ impl DiskIo {
     ) {
         let mut off = (j * self.stride) as u64;
         for (&d, &s) in dst.iter().zip(slices) {
-            out.push((&*self.stage.buf, off, d, at as u64 * s, s));
+            out.push((self.stage.buffer().as_ref(), off, d, at as u64 * s, s));
             off += s;
         }
     }
@@ -321,7 +321,7 @@ impl DiskIo {
         };
         self.due.pop_front();
         self.store.record_prefill_stats(lens.iter().sum(), secs);
-        let copies: Vec<_> = dst.iter().enumerate().map(|(k, &d)| (&*sb.buf, offs[k], d, 0, lens[k])).collect();
+        let copies: Vec<_> = dst.iter().enumerate().map(|(k, &d)| (sb.buffer().as_ref(), offs[k], d, 0, lens[k])).collect();
         rec.copy_buf_regions(&copies);
         rec.barrier();
         rec.flush().map_err(be)?;

@@ -775,7 +775,9 @@ fn experts_ahead(ctx: &Arc<VkContext>, g: &GgufFile, layers: &[[&Mat; 3]], place
         return None;
     }
     let host = layers.iter().zip(place).filter(|(_, p)| matches!(p, Place::Host(_)));
-    let sizes: Vec<u64> = host.flat_map(|(w, _)| w.map(|m| g.tensor_data(&m.info).len() as u64)).collect();
+    // Before `upload_experts` validates them: a tensor the file does not hold means no thread, and the upload reports it.
+    let sizes = host.flat_map(|(w, _)| w.map(|m| g.checked_tensor_data(&m.info).map(|raw| raw.len() as u64)));
+    let sizes: Vec<u64> = sizes.collect::<Option<_>>()?;
     if sizes.is_empty() {
         return None;
     }
