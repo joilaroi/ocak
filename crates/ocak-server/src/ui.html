@@ -127,7 +127,11 @@
   .chatItem:hover { background:var(--hover); color:var(--fg); }
   .chatItem.on { background:var(--card); color:var(--fg); box-shadow:inset 0 0 0 1px var(--border); }
   .chatItem.on::before { content:""; position:absolute; left:0; top:9px; bottom:9px; width:3px; border-radius:3px; background:var(--grad); }
-  .chatItem .t { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .chatItem .t, .chatItem .t:hover:not(:disabled) { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; text-align:left; background:none; border:0; padding:0; border-radius:4px; font:inherit; color:inherit; }
+  .chatItem .t:active:not(:disabled) { transform:none; }
+  .notice-row { display:flex; align-items:center; justify-content:space-between; gap:10px; max-width:800px; margin:0 auto 8px; padding:8px 12px; border:1px solid var(--warn); border-radius:10px; background:var(--card); font-size:12.5px; line-height:1.45; }
+  .notice-row button { flex:none; padding:3px 10px; font-size:12px; }
+  .sr-only { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inset(50%); white-space:nowrap; }
   .chatItem .rename-in { flex:1; min-width:0; padding:3px 6px; font-size:13px; border-radius:6px; }
   .chatItem .acts-side { display:flex; align-items:center; gap:1px; flex:none; }
   .chatItem .icon-btn { opacity:0; }
@@ -458,6 +462,7 @@
     <div id="chatMain">
       <div id="messages"><div class="thread" id="thread"></div></div>
       <div id="composer">
+        <div id="notice" role="status" aria-live="polite"></div>
         <div class="composer-card">
           <div id="liveBar" hidden>
             <span class="orb"></span><span class="what" id="liveWhat" role="status"></span><span class="time" id="liveTime"></span>
@@ -575,6 +580,7 @@
 </aside>
 <div id="drawerScrim"></div>
 <div id="toast" role="status" aria-live="polite"></div>
+<div id="announce" class="sr-only" aria-live="polite"></div>
 <script>
 'use strict';
 // Everything model- or user-provided is inserted as text (DOM nodes / textContent), never as HTML. The only markup
@@ -584,8 +590,10 @@ const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls)
 const gi = b => (b / (1024 ** 3)).toFixed(2) + ' GiB';
 const store = {
   get(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } },
-  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } },
 };
+// Read by screen readers only: outcomes that are otherwise just visible.
+function announce(msg) { const a = $('announce'); a.textContent = ''; requestAnimationFrame(() => { a.textContent = msg; }); }
 
 // ---------------- icons (constant markup) ----------------
 const P = (d, s = 18) => `<svg width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${d}</svg>`;
@@ -1333,29 +1341,79 @@ function stripChatForStore(c) {
   };
   return { ...c, messages: (c.messages || []).map(strip) };
 }
+// Writes of one conversation go out one after another, so an older copy cannot land after a newer one or after its delete.
+const writeTail = new Map();   // id -> promise of the last queued write
+const writeSeq = new Map();    // id -> number of the last queued write
+const unsynced = new Map();    // id -> 'save' | 'delete' that the server did not take
+const deletedChats = new Set();
+let listError = '', storageFull = false, noticeSig = '';
+function queueWrite(id, kind, request) {
+  const seq = (writeSeq.get(id) || 0) + 1;
+  writeSeq.set(id, seq);
+  const run = async () => {
+    if (writeSeq.get(id) !== seq) return;   // a newer write of this conversation is queued
+    let ok = false;
+    try { ok = (await request()).ok; } catch {}
+    if (writeSeq.get(id) !== seq) return;
+    if (ok) unsynced.delete(id); else unsynced.set(id, kind);
+    renderNotice();
+  };
+  writeTail.set(id, (writeTail.get(id) || Promise.resolve()).then(run));
+}
 function syncChatToServer(c) {
   if (!c || !c.id || !c.messages || !c.messages.length) return;
-  fetch('/v1/ocak/chats/' + encodeURIComponent(c.id), {
+  // The body is taken when the request starts, so a queued save carries the latest content.
+  queueWrite(c.id, 'save', () => fetch('/v1/ocak/chats/' + encodeURIComponent(c.id), {
     method: 'PUT',
     headers: authHeaders({ 'Content-Type': 'application/json' }),
     body: JSON.stringify(stripChatForStore(c)),
-  }).catch(() => {});
+    signal: AbortSignal.timeout(30000),
+  }));
 }
 function deleteChatOnServer(id) {
   if (!id) return;
-  fetch('/v1/ocak/chats/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders() }).catch(() => {});
+  deletedChats.add(id);
+  queueWrite(id, 'delete', () => fetch('/v1/ocak/chats/' + encodeURIComponent(id), { method: 'DELETE', headers: authHeaders(), signal: AbortSignal.timeout(30000) }));
+}
+function retryWrites() {
+  for (const [id, kind] of [...unsynced]) {
+    const c = chats.find(x => x.id === id);
+    if (kind === 'delete') deleteChatOnServer(id);
+    else if (c) syncChatToServer(c);
+    else unsynced.delete(id);
+  }
+  renderNotice();
+}
+function renderNotice() {
+  const rows = [], count = kind => [...unsynced.values()].filter(k => k === kind).length;
+  if (listError) rows.push(['Could not load conversations from the server: ' + listError, loadServerChats]);
+  if (count('save')) rows.push([count('save') + ' conversation(s) not saved on the server. They stay in this tab.', retryWrites]);
+  if (count('delete')) rows.push([count('delete') + ' conversation(s) removed here but not deleted on the server: they return on reload.', retryWrites]);
+  if (storageFull) rows.push(['The browser storage is full or blocked: recent changes are not kept in this browser. Export what you need.', null]);
+  const sig = rows.map(r => r[0]).join('|');
+  if (sig === noticeSig) return;
+  noticeSig = sig;
+  $('notice').replaceChildren(...rows.map(([text, retry]) => {
+    const row = el('div', 'notice-row');
+    row.append(el('span', null, text));
+    if (retry) { const b = el('button', null, 'Retry'); b.type = 'button'; b.onclick = () => retry(); row.append(b); }
+    return row;
+  }));
 }
 async function loadServerChats() {
   try {
     const r = await fetch('/v1/ocak/chats', { headers: authHeaders() });
-    if (!r.ok) return;
+    if (!r.ok) throw new Error(errText(await r.json().catch(() => ({})), r.status));
     const remote = await r.json();
-    if (!Array.isArray(remote)) return;
+    if (!Array.isArray(remote)) throw new Error('unexpected answer');
+    listError = ''; renderNotice();
     const byId = new Map();
     for (const c of chats) if (c && c.id) byId.set(c.id, c);
     const toPush = [];
     for (const rc of remote) {
       if (!rc || !rc.id || !Array.isArray(rc.messages) || !rc.messages.length) continue;
+      // Deleted while the list was on its way, or being written right now: the copy here wins.
+      if (deletedChats.has(rc.id) || (busy && rc.id === currentId)) continue;
       for (const m of rc.messages) if (m.streaming) { m.streaming = false; m.finish = m.finish || 'cancelled'; }
       const local = byId.get(rc.id);
       if (!local || (rc.updated || 0) > (local.updated || 0)) {
@@ -1372,11 +1430,12 @@ async function loadServerChats() {
     renderList(); renderThread(); renderContextMeter();
     // The server keeps 200 chats and never drops the one just sent: an older one would push out a newer chat.
     for (const c of toPush.filter(c => chats.includes(c)).slice(0, 25)) syncChatToServer(c);
-  } catch {}
+  } catch (e) { listError = String(e.message || e); renderNotice(); }
 }
 function saveChats(syncCurrent = true) {
-  store.set('ocak_chats', chats.slice(0, 200).map(stripChatForStore));
-  store.set('ocak_current_chat', currentId);
+  const kept = store.set('ocak_chats', chats.slice(0, 200).map(stripChatForStore));
+  storageFull = !store.set('ocak_current_chat', currentId) || !kept;
+  renderNotice();
   if (syncCurrent) {
     const c = current();
     if (c && c.messages && c.messages.length) syncChatToServer(c);
@@ -1438,8 +1497,11 @@ function startRenameChat(c, item, titleEl) {
       const v = inp.value.trim();
       if (v) { c.title = v.slice(0, 120); c.updated = Date.now(); saveChats(false); syncChatToServer(c); }
     }
+    const typing = document.activeElement === inp;
     renderList();
+    if (typing) document.querySelector('[data-fk="chat:' + CSS.escape(c.id) + '"]')?.focus();
   };
+  inp.setAttribute('aria-label', 'Conversation title');
   inp.onclick = ev => ev.stopPropagation();
   inp.onkeydown = ev => {
     if (ev.key === 'Enter') { ev.preventDefault(); finish(true); }
@@ -1458,7 +1520,11 @@ function renderList() {
     const g = dayGroup(c.updated || 0);
     if (g !== last) { out.push(el('div', 'group', g)); last = g; }
     const item = el('div', 'chatItem' + (c.id === currentId ? ' on' : ''));
-    const titleEl = el('span', 't', c.title);
+    const titleEl = el('button', 't', c.title);
+    titleEl.type = 'button';
+    titleEl.dataset.fk = 'chat:' + c.id;
+    if (c.id === currentId) titleEl.setAttribute('aria-current', 'true');
+    titleEl.onkeydown = ev => { if (ev.key === 'F2') { ev.preventDefault(); startRenameChat(c, item, titleEl); } };
     titleEl.ondblclick = ev => { ev.stopPropagation(); startRenameChat(c, item, titleEl); };
     item.append(titleEl);
     const acts = el('span', 'acts-side');
@@ -1469,19 +1535,23 @@ function renderList() {
     const del = iconButton('trash', 'Delete chat');
     del.onclick = ev => {
       ev.stopPropagation();
-      if (busy && c.id === currentId) return;
+      if (busy && c.id === currentId) { toast('Stop the reply before deleting its conversation', true); return; }
       chats = chats.filter(x => x.id !== c.id);
       releaseAttachments(c);
       deleteChatOnServer(c.id);
       if (currentId === c.id) currentId = chats[0] ? chats[0].id : null;
       saveChats(false); renderList(); renderThread(); renderContextMeter();
+      announce('Conversation deleted');
+      (document.querySelector('#chatList button.t') || $('newChatBtn')).focus();
     };
     acts.append(ren, exp, del);
     item.append(acts);
-    item.onclick = () => { if (busy) return; currentId = c.id; saveChats(); renderList(); renderThread(); $('sidebar').classList.remove('open'); };
+    // The title is the keyboard's way in; its click reaches this handler too.
+    item.onclick = () => { if (busy) return; currentId = c.id; saveChats(); keepFocus($('chatList'), renderList); renderThread(); $('sidebar').classList.remove('open'); };
     out.push(item);
   }
   if (!out.length) out.push(el('div', 'side-empty', q ? 'No matching chats.' : 'No conversations yet. Saved on the server across devices.'));
+  if (chats.length >= 200) out.push(el('div', 'side-empty', 'The server keeps 200 conversations: the oldest is removed when a new one is saved. Export what you need.'));
   $('chatList').replaceChildren(...out);
 }
 $('newChatBtn').onclick = () => { if (!busy) newChat(); };
@@ -1962,12 +2032,13 @@ function messageView(m, idx, isLast) {
       if (playing) speech.btn = sp;
       sp.onclick = () => (sounds.has(m) ? playSound(m, sp) : speak(m, bubble, sp)); meta.append(sp);
     }
-    if (isLast) { const rg = iconButton('redo', 'Regenerate'); rg.onclick = () => regenerate(); meta.append(rg); }
+    if (isLast) { const rg = iconButton('redo', m.error || m.finish === 'error' ? 'Retry' : 'Regenerate'); rg.onclick = () => regenerate(); meta.append(rg); }
     const st = statsText(m);
     if (m.model) meta.append(el('span', 'stat model', m.model));
     if (st) meta.append(el('span', 'stat', '· ' + st));
     if (m.finish === 'length') meta.append(el('span', 'note', 'stopped at max tokens'));
     if (m.finish === 'cancelled') meta.append(el('span', 'note', 'stopped'));
+    if (m.finish === 'error') meta.append(el('span', 'note', 'incomplete: interrupted by an error'));
     wrap.append(meta);
   }
   return wrap;
@@ -2984,6 +3055,7 @@ function queueRender(stick) {
   requestAnimationFrame(() => { renderQueued = false; updateStreamingMessage(); if (stick) scrollBottom(); });
 }
 async function send(text, clips) {
+  if (busy) return;
   let c = current() || newChat();
   if (!settings.model) { $('status').textContent = 'No model selected'; return; }
   if (text != null) {
@@ -3001,6 +3073,9 @@ async function send(text, clips) {
   }
   // A message with attachments becomes OpenAI content parts: images, documents (`file`, extracted by the server), audio clips
   // (in memory since this page load), then the text.
+  // Busy from here, so a second activation while the attachments arrive does not send twice.
+  setBusy(true);
+  abortCtl = new AbortController();
   await hydrateChat(c);
   const toApi = m => {
     const clipsIn = (m.audio || []).filter(a => a.b64), docsIn = (m.docs || []).filter(d => d.dataUrl);
@@ -3021,11 +3096,10 @@ async function send(text, clips) {
   c.updated = Date.now();
   chats = [c, ...chats.filter(x => x.id !== c.id)];
   saveChats(); renderList(); renderThread(); scrollBottom();
-  setBusy(true);
   $('status').textContent = 'Waiting for ' + settings.model + '…';
-  abortCtl = new AbortController();
   stopSpeech();
   const voice = voiceOn() ? speech = player(reply, null) : null, sound = [];
+  announce('Waiting for ' + settings.model);
   const body = {
     model: settings.model, stream: true, messages: history,
     ...sampling(),
@@ -3039,7 +3113,12 @@ async function send(text, clips) {
       method: 'POST', headers: authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify(body), signal: abortCtl.signal,
     });
-    if (!res.ok) throw new Error('HTTP ' + res.status + ': ' + (await res.text()).slice(0, 500));
+    if (!res.ok) {
+      const raw = (await res.text()).slice(0, 500);
+      let j = null; try { j = JSON.parse(raw); } catch {}
+      const said = typeof j?.error === 'string' ? j.error : j?.error?.message;
+      throw new Error('HTTP ' + res.status + ': ' + (said || raw));
+    }
     const reader = res.body.getReader(); const dec = new TextDecoder(); let buf = '';
     const t0 = performance.now(); let first = true, tFirst = 0, tokCount = 0, lastStat = 0;
     for (;;) {
@@ -3079,7 +3158,8 @@ async function send(text, clips) {
               lastStat = now;
               const dt = (now - tFirst) / 1000;
               const tps = dt > 0.05 ? (tokCount / dt).toFixed(1) : '…';
-              $('status').textContent = 'Generating… ' + tps + ' tok/s (' + tokCount + ' tok · TTFT ' + ((tFirst - t0) / 1000).toFixed(1) + ' s)';
+              // Counted from stream pieces, not from the engine's token count: the reply's own figures follow at the end.
+              $('status').textContent = 'Generating… ≈' + tps + ' tok/s (≈' + tokCount + ' tok · TTFT ' + ((tFirst - t0) / 1000).toFixed(1) + ' s)';
             }
           }
         }
@@ -3088,6 +3168,7 @@ async function send(text, clips) {
         queueRender(nearBottom());
       }
     }
+    if (!reply.finish) throw new Error('the connection ended before the reply was complete (incomplete)');
     $('status').textContent = '';
   } catch (e) {
     if (e.name === 'AbortError') { reply.finish = 'cancelled'; $('status').textContent = ''; }
@@ -3105,6 +3186,7 @@ async function send(text, clips) {
     setBusy(false);
     c.updated = Date.now();
     saveChats(); renderThread();
+    announce(reply.error ? 'Reply failed: ' + reply.content : reply.finish === 'error' ? 'Reply incomplete' : reply.finish === 'cancelled' ? 'Reply stopped' : 'Reply complete');
     if (nearBottom()) scrollBottom();
   }
 }
