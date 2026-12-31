@@ -1011,7 +1011,7 @@ impl VkExec {
                         on_disk: place == Place::File,
                         cache: if gtt && cache_slots > 0 && gu_gtt && d_gtt {
                             let n = cfg.moe.as_ref().map_or(0, |m| m.n_expert);
-                            crate::expert_cache::ExpertCache::new(&ctx, &[gu_slice, d_slice], n, cache_slots)
+                            crate::expert_cache::ExpertCache::try_new(&ctx, &[gu_slice, d_slice], n, cache_slots).map_err(|e| EngineError::Backend(e.to_string()))?
                         } else {
                             None
                         },
@@ -1082,7 +1082,7 @@ impl VkExec {
                         in_gtt: g_gtt || u_gtt || d_gtt,
                         on_disk: place == Place::File,
                         cache: if gtt && cache_slots > 0 && g_gtt && u_gtt && d_gtt {
-                            crate::expert_cache::ExpertCache::new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots)
+                            crate::expert_cache::ExpertCache::try_new(&ctx, &[g_slice, u_slice, d_slice], m.n_expert, cache_slots).map_err(|e| EngineError::Backend(e.to_string()))?
                         } else {
                             None
                         },

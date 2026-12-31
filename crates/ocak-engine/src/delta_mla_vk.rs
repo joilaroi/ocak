@@ -548,7 +548,7 @@ impl DeltaMlaVkExec {
             };
             let w = [load(0)?, load(1)?, load(2)?];
             let cache = if in_host && p.slots > 0 {
-                ExpertCache::new(&ctx, &slices, c.n_expert, p.slots)
+                ExpertCache::try_new(&ctx, &slices, c.n_expert, p.slots).map_err(|e| EngineError::Backend(e.to_string()))?
             } else {
                 None
             };

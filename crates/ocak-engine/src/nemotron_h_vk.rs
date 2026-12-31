@@ -450,7 +450,7 @@ impl NemotronHVkExec {
                                 .into_iter()
                                 .flatten()
                                 .collect();
-                            ExpertCache::new(&ctx, &slices, up_ti.ne[2] as usize, cache_slots)
+                            ExpertCache::try_new(&ctx, &slices, up_ti.ne[2] as usize, cache_slots).map_err(|e| EngineError::Backend(e.to_string()))?
                         } else {
                             None
                         };

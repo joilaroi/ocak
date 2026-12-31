@@ -761,7 +761,7 @@ impl XingExec {
                 #[cfg(feature = "vulkan")]
                 let vk_cache = match (&vk, &vk_gate_exps, &vk_up_exps, &vk_down_exps) {
                     (Some(c), Some(a), Some(b), Some(d)) if cache_slots > 0 && a.in_gtt && b.in_gtt && d.in_gtt => {
-                        crate::expert_cache::ExpertCache::new(c, &[a.slice_bytes, b.slice_bytes, d.slice_bytes], cfg.n_expert, cache_slots)
+                        crate::expert_cache::ExpertCache::try_new(c, &[a.slice_bytes, b.slice_bytes, d.slice_bytes], cfg.n_expert, cache_slots).map_err(|e| EngineError::Backend(e.to_string()))?
                     }
                     _ => None,
                 };

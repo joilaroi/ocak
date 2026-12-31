@@ -977,7 +977,7 @@ impl NemoChonkVkExec {
                     let down_ty = WType::from_ggml(down_ti.ty).map_err(|e| EngineError::Unsupported(e.to_string()))?;
                     let u_slice = up_ti.n_bytes / cfg.n_expert.max(1) as u64;
                     let d_slice = down_ti.n_bytes / cfg.n_expert.max(1) as u64;
-                    let cache = ExpertCache::new(&ctx, &[u_slice, d_slice], cfg.n_expert, cache_slots).ok_or_else(|| {
+                    let cache = ExpertCache::try_new(&ctx, &[u_slice, d_slice], cfg.n_expert, cache_slots).map_err(|e| EngineError::Backend(e.to_string()))?.ok_or_else(|| {
                         EngineError::Backend(format!(
                             "nemochonk: failed to allocate L1 ExpertCache ({cache_slots} slots) for layer {i}"
                         ))
@@ -1005,7 +1005,7 @@ impl NemoChonkVkExec {
                     let (down_exps, d_slice, d_gtt) = upload_experts(&ctx, &g, req_t(&g, &p("ffn_down_exps.weight"))?, gtt)?;
                     let in_gtt = u_gtt || d_gtt;
                     let cache = if in_gtt && cache_slots > 0 {
-                        ExpertCache::new(&ctx, &[u_slice, d_slice], cfg.n_expert, cache_slots)
+                        ExpertCache::try_new(&ctx, &[u_slice, d_slice], cfg.n_expert, cache_slots).map_err(|e| EngineError::Backend(e.to_string()))?
                     } else {
                         None
                     };

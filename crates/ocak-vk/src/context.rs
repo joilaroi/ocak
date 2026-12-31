@@ -102,7 +102,7 @@ pub struct VkContext {
     transition: Mutex<AllocationState>,
     pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
     charged: std::sync::atomic::AtomicBool,
-    pub(crate) health: std::sync::atomic::AtomicU8,
+    pub(crate) health: crate::copyq::Health,
     pub(crate) copy_limits: (u32, u64),
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
@@ -1202,7 +1202,7 @@ impl VkContext {
                 frees: std::sync::atomic::AtomicU64::new(0),
                 transition: Mutex::new(AllocationState::default()),
                 lifetimes: Mutex::new(Default::default()),
-                health: std::sync::atomic::AtomicU8::new(0),
+                health: Default::default(),
                 copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
                 exec: Mutex::new(ExecState {
                     cmd_pool,

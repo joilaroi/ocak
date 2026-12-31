@@ -185,7 +185,11 @@ impl ExpertCache {
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). At most `MAX_SLOTS` of `slots` are used.
     /// None when VRAM runs out.
     pub fn new(ctx: &Arc<VkContext>, slice_bytes: &[u64], n_expert: usize, slots: usize) -> Option<Self> {
-        Self::try_new(ctx, slice_bytes, n_expert, slots).ok().flatten()
+        // Legacy Option API. All engine callers use try_new and propagate the error.
+        match Self::try_new(ctx, slice_bytes, n_expert, slots) {
+            Ok(cache) => cache,
+            Err(e) => { ctx.reject_cache_error(e); None }
+        }
     }
 
     /// `new`, but only an ordinary allocation refusal means "no cache": a lost or retired device and any other failure
@@ -200,7 +204,8 @@ impl ExpertCache {
         if slice_bytes.iter().any(|b| b % 16 != 0) {
             return Ok(None);
         }
-        let words = 1 + n_expert + 2 * slots + 2;
+        let words = n_expert.checked_add(3 + 2 * slots).filter(|n| *n <= usize::MAX / 4)
+            .ok_or(ocak_vk::VkError::InvalidCopy("expert metadata overflow"))?;
         let sizes: Option<Vec<u64>> = slice_bytes
             .iter()
             .map(|&b| b.checked_mul(slots as u64))
@@ -208,9 +213,7 @@ impl ExpertCache {
             .collect::<Vec<_>>()
             .into_iter()
             .collect();
-        let Some(sizes) = sizes else {
-            return Ok(None);
-        };
+        let sizes = sizes.ok_or(ocak_vk::VkError::InvalidCopy("expert payload overflow"))?;
         let Some(mut bufs) = crate::placement_cost::all_or_none(
             sizes.len(),
             |i| ctx.create_device_buffer(sizes[i]),
@@ -222,11 +225,7 @@ impl ExpertCache {
         let Some(state) = bufs.pop() else {
             return Ok(None);
         };
-        match ctx.upload(&state, 0, &vec![0u8; words * 4]) {
-            Ok(()) => {}
-            Err(e) if e.optional_allocation_failure() => return Ok(None),
-            Err(e) => return Err(e),
-        }
+        ctx.upload(&state, 0, &vec![0u8; words * 4])?;
         Ok(Some(Self {
             bufs,
             state,
@@ -594,4 +593,22 @@ mod tests {
         assert_eq!(super::plan(true, 24, 24, 24, 128, 8, None), (24, 0));
         assert_eq!(super::plan(false, 24, 24, 12, 128, 8, None), (12, 0));
     }
+}
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn disk_group(slots: u32, used: u32) -> Result<u32, crate::exec::EngineError> {
+    let count = slots.min(MAX_IDS as u32);
+    if used == 0 || count < used {
+        return Err(crate::exec::EngineError::Backend("disk L1 cannot hold one full route".into()));
+    }
+    Ok(count / used)
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+#[test]
+fn pe_disk_fanout() {
+    for s in 0..8 { assert!(disk_group(s, 8).is_err()); }
+    assert!(disk_group(8, 0).is_err());
+    assert_eq!(disk_group(8, 8).unwrap(), 1);
+    assert_eq!(disk_group(128, 8).unwrap(), 4);
 }
