@@ -1,0 +1,45 @@
+"""Reflect actual SPIR-V descriptors and scalar push constants against routing layouts."""
+import pathlib, re, struct
+
+def reflect(path):
+    data = path.read_bytes()
+    words = struct.unpack('<%dI' % (len(data)//4), data)
+    bindings, sets, offsets, types, pointers, blocks = {}, {}, {}, {}, {}, []
+    i = 5
+    while i < len(words):
+        n, op = divmod(words[i], 65536)
+        if not n or i+n > len(words):
+            raise ValueError(path)
+        v = words[i+1:i+n]
+        if op == 71 and v[1] in (33,34):
+            (bindings if v[1]==33 else sets)[v[0]] = v[2]
+        if op == 72 and v[2] == 35:
+            offsets[v[0],v[1]] = v[3]
+        if op in (21,22,30):
+            types[v[0]] = (op,v[1:])
+        if op == 32:
+            pointers[v[0]] = v[2]
+        if op == 59 and v[2] == 9:
+            blocks.append(pointers[v[0]])
+        i += n
+    block, = blocks
+    op, fields = types[block]
+    assert op == 30
+    for j,t in enumerate(fields):
+        kind,width = types[t]
+        assert kind in (21,22) and width[0] == 32 and offsets[block,j] == 4*j, path
+    return sorted((sets[k],b) for k,b in bindings.items()), len(fields)*4
+
+def check(out):
+    src = pathlib.Path('crates/ocak-vk/src/pipelines.rs').read_text()
+    for name in ('moe_topk','moe_topk_groups','moe_topk_softmax','idx_topk','idx_score','idx_score4'):
+        pattern = r'"/'+name+r'\.spv"\)\),\s*"'+name+r'",\s*(\d+),\s*(\d+)'
+        m = re.search(pattern,src)
+        assert m, name
+        n,size = map(int,m.groups())
+        bindings,pc = reflect(out/(name+'.spv'))
+        required = {"idx_topk": (2,3,4), "idx_score": (0,1,2,5), "idx_score4": (0,1,2,5)}.get(name,range(n))
+        assert all((0,i) in bindings for i in required) and all(k == 0 and b < n for k,b in bindings) and size == pc, (name,n,size,bindings,pc)
+        print('ABI',name,n,pc)
+    moe = pathlib.Path('crates/ocak-vk/src/recorder/moe.rs').read_text()
+    assert re.search(r'dispatch_checked\(\s*&self.ctx.pipelines.moe_topk_groups,',moe)

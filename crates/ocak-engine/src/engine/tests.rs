@@ -1872,3 +1872,23 @@ fn linear_snaps_follow_a_conversation_that_is_parked() {
     drop(e);
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn polaris_i1_lookup_setter_reload() {
+    use super::{BackendKind, EngineOptions, NativeEngine};
+    let path = std::env::temp_dir().join(format!("polaris-setter-{}.gguf", std::process::id()));
+    std::fs::write(&path, tiny_model()).unwrap();
+    for _ in 0..2 {
+        let opts = EngineOptions { backend: BackendKind::CpuAvx2, max_ctx: 64, kv_pages: 8 };
+        let mut engine = NativeEngine::load(&path, opts).unwrap();
+        if cfg!(feature = "polaris-fp32") {
+            assert!(!engine.prompt_lookup && !engine.has_mtp() && engine.draft.is_none());
+            assert_eq!(engine.verify_cap, 0);
+        }
+        for on in [true, false, true] {
+            engine.set_prompt_lookup(on);
+            assert_eq!(engine.prompt_lookup, on && !cfg!(feature = "polaris-fp32"));
+        }
+    }
+    std::fs::remove_file(path).unwrap();
+}
