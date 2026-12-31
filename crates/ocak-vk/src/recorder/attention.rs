@@ -818,6 +818,22 @@ impl<'a> Recorder<'a> {
     /// way share a dispatch in which they read each key range side by side: at 45K tokens the reads of one token (1.5 GB
     /// for all layers of Neutrino-2) are limited by VRAM, and the others then find them in the GPU's caches.
     fn inkling_attn_rows(&mut self, a: &InklingAttn, bufs: [&Buffer; 6], gate: &Buffer, out: &Buffer, rows: &[InklingRow]) {
+        let sizes: Vec<u64> = rows.iter().map(|r| a.part_floats(r.pos) * 4).collect();
+        let Some(runs) = crate::host_stats::runs_within(&sizes, self.ctx.attn_scratch_bytes) else {
+            self.transfer_guard(false, "inkling attention row does not fit the attention scratch");
+            return;
+        };
+        // Usually one run. Rows that do not all fit together take turns in the scratch, each run keeping its place in `out`.
+        let (mut first, mut rest) = (0, rows);
+        for n in runs {
+            self.inkling_attn_run(a, bufs, gate, out, &rest[..n], first);
+            first += n as u32;
+            rest = &rest[n..];
+        }
+    }
+
+    /// One run of `inkling_attn_rows` that fits the scratch; its first row is row `first` of `out`.
+    fn inkling_attn_run(&mut self, a: &InklingAttn, bufs: [&Buffer; 6], gate: &Buffer, out: &Buffer, rows: &[InklingRow], first: u32) {
         const HD: u32 = 128;
         let bytes = rows.iter().map(|r| a.part_floats(r.pos)).sum::<u64>() * 4;
         if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
@@ -877,7 +893,7 @@ impl<'a> Recorder<'a> {
         }
         self.dep_barrier();
         for (i, (r, (splits, part_off))) in rows.iter().zip(parts).enumerate() {
-            let pc = [r.g_off, a.n_head, splits, part_off, i as u32 * a.n_head * HD];
+            let pc = [r.g_off, a.n_head, splits, part_off, (first + i as u32) * a.n_head * HD];
             self.dispatch_raw(
                 &self.ctx.pipelines.inkling_attn_merge,
                 &[scratch, gate.buf, out.buf],

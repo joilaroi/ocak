@@ -112,9 +112,44 @@ pub(crate) fn report() {
     }
 }
 
+/// Cuts `sizes` into consecutive runs that each fit `capacity`, in order, and gives the run lengths. `None` when one item
+/// alone does not fit.
+pub(crate) fn runs_within(sizes: &[u64], capacity: u64) -> Option<Vec<usize>> {
+    let (mut runs, mut used, mut n) = (Vec::new(), 0u64, 0usize);
+    for &size in sizes {
+        if size > capacity {
+            return None;
+        }
+        if n > 0 && used.checked_add(size).is_none_or(|u| u > capacity) {
+            runs.push(n);
+            (used, n) = (0, 0);
+        }
+        used += size;
+        n += 1;
+    }
+    if n > 0 {
+        runs.push(n);
+    }
+    Some(runs)
+}
+
 #[cfg(test)]
 mod pe_host_stats {
     use super::*;
+
+    #[test]
+    fn pe_scratch_runs_keep_order_and_fit() {
+        assert_eq!(runs_within(&[], 10), Some(vec![]));
+        assert_eq!(runs_within(&[10], 10), Some(vec![1]));
+        assert_eq!(runs_within(&[4, 4, 4, 4], 8), Some(vec![2, 2]));
+        // Tail.
+        assert_eq!(runs_within(&[4, 4, 1], 8), Some(vec![2, 1]));
+        assert_eq!(runs_within(&[3, 8, 3], 8), Some(vec![1, 1, 1]));
+        assert_eq!(runs_within(&[9], 8), None);
+        assert_eq!(runs_within(&[1, 9], 8), None);
+        // A sum past u64 starts a new run instead of wrapping.
+        assert_eq!(runs_within(&[u64::MAX, 1], u64::MAX), Some(vec![1, 1]));
+    }
 
     #[test]
     fn pe_scratch_row_keeps_the_largest_shape_and_flags_overruns() {
