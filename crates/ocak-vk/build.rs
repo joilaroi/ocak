@@ -5,6 +5,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=POLARIS_SPARSE_UNROLL");
     println!("cargo:rerun-if-changed=shaders");
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let shaders = [
@@ -1037,8 +1038,20 @@ fn compile(c: &Compiler, name: &str, src: &str, defs: &[String], dst: &Path) {
         }
     };
     assert!(status.success(), "shader compilation failed on {src} ({name})");
-    if matches!(c, Compiler::Glslang) && unroll_for_windows(src, defs) {
-        unroll(name, dst);
+    // PEW-162. Keep upstream glslang behaviour. Allow an isolated Windows FP32
+    // glslc experiment without changing the shipped defaults or the FDOT2 path.
+    if unroll_for_windows(src, defs) {
+        let trial = cfg!(feature = "polaris-fp32")
+            && matches!(c, Compiler::Glslc(_))
+            && env::var("POLARIS_SPARSE_UNROLL").as_deref() == Ok("1");
+        if trial || matches!(c, Compiler::Glslang) {
+            let optimized = unroll(name, dst);
+            if trial {
+                assert!(optimized, "requested sparse trial requires spirv-opt for {name}");
+                let valid = Command::new("spirv-val").args(["--target-env", "vulkan1.3"]).arg(dst).status();
+                assert!(valid.is_ok_and(|s| s.success()), "invalid sparse trial on {name}");
+            }
+        }
     }
     let _ = fs::metadata(dst).expect("spv missing");
 }
@@ -1071,7 +1084,7 @@ const UNROLL_PASSES: [&str; 13] = [
 ];
 
 /// Unrolls every loop of a module that has a constant count. Keeps the module as it is when spirv-opt is missing or fails.
-fn unroll(name: &str, spv: &Path) {
+fn unroll(name: &str, spv: &Path) -> bool {
     // Not *.spv: `shader_limits` reads all of those.
     let (marked, done) = (spv.with_extension("marked"), spv.with_extension("unrolled"));
     // spirv-opt unrolls only the loops that ask for it, and the source has no [[unroll]].
@@ -1083,7 +1096,8 @@ fn unroll(name: &str, spv: &Path) {
         .arg("-o")
         .arg(&done)
         .status();
-    if st.is_ok_and(|s| s.success()) {
+    let success = st.is_ok_and(|s| s.success());
+    if success {
         // The loop over the keys is still there: the driver must not take the mark for a wish.
         fs::write(spv, set_loop_control(&fs::read(&done).expect("spv missing"), 1, 0)).expect("cannot write the module");
     } else {
@@ -1091,6 +1105,7 @@ fn unroll(name: &str, spv: &Path) {
     }
     let _ = fs::remove_file(&marked);
     let _ = fs::remove_file(&done);
+    success
 }
 
 /// Replaces the loop control `from` by `to` in every OpLoopMerge of a SPIR-V module (0: none, 1: unroll).
