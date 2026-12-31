@@ -16,7 +16,34 @@ pub const CANVAS_LIST: u32 = 2048;
 /// Most tokens of a logged `inkling_conv_batch`.
 pub const CONV_LOG: u32 = 8;
 
+// The index can be visible before the payload arrives. From that point a failed
+// fetch, cancellation or incomplete submission must invalidate the consumer.
+#[doc(hidden)]
+#[must_use]
+pub struct DiskUpdate<'a>(Option<&'a std::sync::atomic::AtomicBool>);
+impl Drop for DiskUpdate<'_> {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() { flag.store(true, std::sync::atomic::Ordering::Release); }
+    }
+}
+
+#[test]
+fn pe_abandoned_cache() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for stop in 0..=3 {
+        let stale = AtomicBool::new(false);
+        let mut ticket = DiskUpdate(Some(&stale));
+        for chunk in 0..3 {
+            if chunk == stop { break; }
+            if chunk == 2 { ticket.0.take(); }
+        }
+        drop(ticket);
+        assert_eq!(stale.load(Ordering::Acquire), stop < 3);
+    }
+}
+
 pub struct Recorder<'a> {
+    pub(crate) cache_pending: bool,
     pub(crate) ctx: &'a VkContext,
     pub(crate) exec: std::sync::MutexGuard<'a, ExecState>,
     pub(crate) failed: Option<&'static str>,
@@ -126,11 +153,21 @@ impl Drop for Recorder<'_> {
         if self.stage.last_copy != 0 {
             let _ = self.ctx.wait_copy(self.stage.last_copy);
         }
+        if self.cache_pending { self.ctx.incomplete_cache_locked(); }
         self.ctx.update_lifetimes(|life| life.recording = false);
     }
 }
 
 impl<'a> Recorder<'a> {
+    #[doc(hidden)]
+    pub fn disk_update(&self) -> DiskUpdate<'a> { DiskUpdate(Some(&self.ctx.abandoned_cache)) }
+
+    #[doc(hidden)]
+    pub fn protect_disk_fill(&mut self, mut update: DiskUpdate<'a>) {
+        assert!(std::ptr::eq(update.0.take().unwrap(), &self.ctx.abandoned_cache));
+        self.cache_pending = true;
+    }
+
     /// Enable / disable the integer-dot prefill matmul for this recording (default: on unless
     /// OCAK_MMQ=0).
     pub fn set_mmq(&mut self, enable: bool) {
@@ -443,6 +480,7 @@ impl<'a> Recorder<'a> {
         self.ctx.complete_fence(self.exec.alt_fence, true)?;
         self.exec.split_pending = false;
         self.check_faults_after_wait()?;
+        self.cache_pending = false;
         self.failed = None;
         Ok(())
     }
@@ -704,6 +742,7 @@ impl<'a> Recorder<'a> {
         self.in_flight = false;
         self.ctx.drain_async(&mut self.exec)?;
         self.check_faults_after_wait()?;
+        self.cache_pending = false;
         self.copy_staged(outs.iter_mut().map(|o| &mut **o));
         Ok(())
     }
@@ -772,6 +811,7 @@ impl<'a> Recorder<'a> {
             self.stage.last_copy = 0;
             self.ctx.drain_async(&mut self.exec)?;
             self.check_faults_after_wait()?;
+            self.cache_pending = false;
             let n = self.exec.q_names.len();
             if n > 0 {
                 // (time, available): the fence has signalled, so a query that is not available now never will be (waiting

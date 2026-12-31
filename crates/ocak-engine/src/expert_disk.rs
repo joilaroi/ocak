@@ -336,6 +336,7 @@ impl DiskIo {
     }
 
     /// Fills the VRAM cache of layer `li` after its lookup of `count` ids has been recorded (`misses`).
+    #[allow(clippy::too_many_arguments)]
     fn fill(
         &mut self,
         rec: &mut Recorder<'_>,
@@ -343,22 +344,17 @@ impl DiskIo {
         cache: &ExpertCache,
         misses: &Buffer,
         count: u32,
+        n_expert: u32,
         slices: &[u64],
     ) -> Result<(), EngineError> {
         let words = 1 + 2 * count as usize;
         rec.copy_to_host(misses, 0, &self.back, 0, words as u64 * 4);
         rec.flush().map_err(be)?;
         let w = self.words(words);
-        let n = (w[0] as usize).min(count as usize);
+        let n = crate::expert_cache::checked_misses(&w, count, n_expert, cache.slots)?;
         let missing: Vec<(usize, usize)> = w[1..1 + 2 * n].chunks_exact(2).map(|p| (p[0] as usize, p[1] as usize)).collect();
         let dst: Vec<&Buffer> = cache.bufs.iter().collect();
-        let r = self.load(rec, li, &missing, &dst, slices);
-        if r.is_err() {
-            // The lookup already counts the missing experts as present: forget them all.
-            rec.fill_zero(&cache.state);
-            let _ = rec.flush();
-        }
-        r
+        self.load(rec, li, &missing, &dst, slices)
     }
 
     /// Looks up the `count` routed ids from `ids[id_off..]` on in the cache of layer `li` and reads the missing experts. Their
@@ -375,9 +371,16 @@ impl DiskIo {
         n_expert: u32,
         slices: &[u64],
     ) -> Result<(), EngineError> {
+        if count == 0 || count > cache.slots || count as usize > MAX_IDS || cache.slots as usize > MAX_SLOTS || n_expert == 0 {
+            return Err(EngineError::Backend("invalid disk cache geometry".into()));
+        }
+        // Metadata changes before any payload is available.
+        let ticket = rec.disk_update();
         rec.moe_cache_resolve_at(ids, id_off, &cache.state, slot_ids, misses, count, n_expert, cache.slots);
         rec.barrier();
-        self.fill(rec, li, cache, misses, count, slices)
+        self.fill(rec, li, cache, misses, count, n_expert, slices)?;
+        rec.protect_disk_fill(ticket);
+        Ok(())
     }
 
     /// Puts the experts of layer `li` that a prompt batch of `batch` rows uses into the staging buffers `dst`, each at its own

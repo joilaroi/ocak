@@ -103,6 +103,7 @@ pub struct VkContext {
     pub(crate) lifetimes: Mutex<crate::buffer::Lifetimes>,
     charged: std::sync::atomic::AtomicBool,
     pub(crate) health: crate::copyq::Health,
+    pub(crate) abandoned_cache: std::sync::atomic::AtomicBool,
     pub(crate) copy_limits: (u32, u64),
     pub(crate) ts_period_ns: f64,
     /// Async copy queue (`copy_async`), when the device has a second compute queue family.
@@ -1206,6 +1207,7 @@ impl VkContext {
                 transition: Mutex::new(AllocationState::default()),
                 lifetimes: Mutex::new(Default::default()),
                 health: Default::default(),
+                abandoned_cache: Default::default(),
                 copy_limits: (limits.max_compute_work_group_count[0].min(65535), limits.max_storage_buffer_range as u64),
                 exec: Mutex::new(ExecState {
                     cmd_pool,
@@ -1749,6 +1751,10 @@ impl VkContext {
     pub fn try_begin(&self) -> Result<Recorder<'_>, VkError> {
         let mut exec = self.exec.lock().unwrap_or_else(|e| e.into_inner());
         self.drain_async(&mut exec)?;
+        if self.abandoned_cache.load(std::sync::atomic::Ordering::Acquire) {
+            self.incomplete_cache_locked();
+            self.check_health()?;
+        }
         unsafe {
             if self.push_desc.is_none() {
                 self.device
@@ -1769,6 +1775,7 @@ impl VkContext {
         self.update_lifetimes(|life| life.recording = true);
         Ok(Recorder {
             failed: None,
+            cache_pending: false,
             numeric_guard: false,
             route_rows: 0,
             ctx: self,

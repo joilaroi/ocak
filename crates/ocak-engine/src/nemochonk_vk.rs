@@ -3536,14 +3536,15 @@ impl NemoChonkVkExec {
                             // Resolve L1 on the CPU (LFU-LRU, 0 GPU dispatch), fetch L2/L3 misses from NVMe in parallel
                             // with GPU Mixer/Shared Expert, upload into VRAM L1 slots, and run `qmv_id_batch`.
                             let l1_slots = self.cpu_l1[li].as_ref().expect("CpuL1Cache for DiskCached layer").slots as u32;
-                            let group_toks = (l1_slots / n_used).max(1);
                             let mut eff_n_used = n_used;
+                            let group_toks = crate::expert_cache::disk_group(l1_slots, n_used)?;
                             let mut t0 = 0u32;
                             while t0 < bt {
                                 let gn = (bt - t0).min(group_toks);
                                 let mut count = (gn * n_used) as usize;
                                 let id_off = (t0 * n_used) as usize;
                                 let tp1 = std::time::Instant::now();
+                                let ticket = rec.disk_update();
                                 if want_top_w && bt == 1 {
                                     let nu = n_used as usize;
                                     let mut in_cache = [false; 32];
@@ -3662,6 +3663,7 @@ impl NemoChonkVkExec {
                                         }
                                     }
                                 }
+                                rec.protect_disk_fill(ticket);
                                 let tp2 = std::time::Instant::now();
                                 if let Some(p) = self.prof.as_mut().filter(|_| bt == 1 || self.ver_active) {
                                     p[0] += overlap_gpu_wait_s;

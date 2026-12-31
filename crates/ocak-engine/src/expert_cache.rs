@@ -612,3 +612,27 @@ fn pe_disk_fanout() {
     assert_eq!(disk_group(8, 8).unwrap(), 1);
     assert_eq!(disk_group(128, 8).unwrap(), 4);
 }
+
+#[cfg(feature = "vulkan")]
+pub(crate) fn checked_misses(words: &[u32], count: u32, experts: u32, slots: u32) -> Result<usize, crate::exec::EngineError> {
+    let bad = || crate::exec::EngineError::Backend("invalid disk cache receipt".into());
+    let n = *words.first().ok_or_else(bad)?;
+    if n > count || count > slots || slots > MAX_SLOTS as u32 || words.len() < 1 + 2 * n as usize {
+        return Err(bad());
+    }
+    let mut used = 0u128;
+    for pair in words[1..1 + 2 * n as usize].chunks_exact(2) {
+        if pair[0] >= experts || pair[1] >= slots || used & (1u128 << pair[1]) != 0 { return Err(bad()); }
+        used |= 1u128 << pair[1];
+    }
+    Ok(n as usize)
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+#[test]
+fn pe_disk_receipt() {
+    for w in [&[][..], &[3], &[2,1,1], &[1,8,1], &[1,0,2], &[2,0,1,3,1]] {
+        assert!(checked_misses(w, 2, 8, 2).is_err());
+    }
+    assert_eq!(checked_misses(&[2,0,1,3,0], 2, 8, 2).unwrap(), 2);
+}
