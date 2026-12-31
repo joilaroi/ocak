@@ -1598,7 +1598,9 @@ impl NemoChonkVkExec {
             0
         };
         let ram_backed_bytes = l1_disk_bytes + l2_max_bytes + cpu_ram_backed;
-        let mtp = if crate::nemochonk_mtp::should_enable_mtp(off_gpu_expert_bytes, ram_backed_bytes) {
+        let mtp = if cfg!(feature = "polaris-fp32") {
+            None
+        } else if crate::nemochonk_mtp::should_enable_mtp(off_gpu_expert_bytes, ram_backed_bytes) {
             crate::nemochonk_mtp::NemoChonkMtp::try_load(&g, &cfg, max_ctx)
         } else {
             if let Some((p, _)) = g.tensor("token_embd.weight").and_then(|t| g.tensor_file_location(t)) {
@@ -2451,8 +2453,8 @@ impl NemoChonkVkExec {
                                         rec.moe_topk_batch_mode(
                                             &self.b.r_logits,
                                             next_bias,
-                                            &pids.buf,
-                                            &pw.buf,
+                                            pids.buffer().as_ref(),
+                                            pw.buffer().as_ref(),
                                             n_exp,
                                             n_used,
                                             bias_mode,
@@ -2831,7 +2833,7 @@ impl NemoChonkVkExec {
                                                     let n = (h_count - loc).min(per);
                                                     let g_e0 = h_start + loc;
                                                     rec.copy_buf_region(
-                                                        &hf.sb.buf,
+                                                        hf.sb.buffer().as_ref(),
                                                         base_off + loc as u64 * slice,
                                                         stream,
                                                         0,
@@ -2881,7 +2883,7 @@ impl NemoChonkVkExec {
                                                 rec.barrier();
                                                 rec.qmm_grouped(
                                                     ty,
-                                                    &hf.sb.buf,
+                                                    hf.sb.buffer().as_ref(),
                                                     base_off,
                                                     slice,
                                                     x,
@@ -2926,14 +2928,14 @@ impl NemoChonkVkExec {
                                             if e >= hf.e_start && e < hf.e_start + hf.e_count {
                                                 let rel = (e - hf.e_start) as u64;
                                                 copies.push((
-                                                    &*hf.sb.buf,
+                                                    hf.sb.buffer().as_ref(),
                                                     rel * *u_slice,
                                                     &cache.bufs[0],
                                                     slot as u64 * *u_slice,
                                                     *u_slice,
                                                 ));
                                                 copies.push((
-                                                    &*hf.sb.buf,
+                                                    hf.sb.buffer().as_ref(),
                                                     hf.dn_off + rel * *d_slice,
                                                     &cache.bufs[1],
                                                     slot as u64 * *d_slice,
