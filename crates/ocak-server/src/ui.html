@@ -509,7 +509,7 @@
         <div class="card"><div class="label"><span class="ic" data-icon="chip"></span>GPU VRAM</div><div class="val" id="vram">--</div><div class="barline"><div class="fill" id="vramBar" style="width:0%"></div></div><div class="sub" id="gpuName"></div></div>
         <div class="card"><div class="label"><span class="ic" data-icon="layers"></span>GPU GTT</div><div class="val" id="gtt">--</div><div class="barline"><div class="fill" id="gttBar" style="width:0%"></div></div></div>
         <div class="card"><div class="label"><span class="ic" data-icon="bolt"></span>Power · Temp · Busy</div><div class="val" id="pwr">--</div><div class="sub" id="hip">--</div></div>
-        <div class="card"><div class="label"><span class="ic" data-icon="pulse"></span>Inference</div><div class="val" id="stats">--</div><div class="sub" id="kv">--</div></div>
+        <div class="card"><div class="label"><span class="ic" data-icon="pulse"></span>Inference</div><div class="val" id="stats">--</div><div class="sub" id="kv">--</div><div class="sub" id="activeInfo"></div></div>
       </div>
       <div class="card">
         <div class="card-head"><span class="title">Models</span><span class="right2"><span class="count" id="modelCount"></span><button id="sortReset" hidden>Default order</button></span></div>
@@ -768,22 +768,33 @@ async function setGpuDevice(val) {
   }
 }
 $('gpuSelect').onchange = e => setGpuDevice(e.target.value);
+// Status readings: a value that is missing or not a number is "n/a", never 0 or NaN.
+const isNum = v => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+const isCount = v => Number.isInteger(v) && v >= 0;
+const sum = (a, b) => isNum(a) && isNum(b) ? a + b : null;
+const gib = v => isNum(v) ? gi(v) : 'n/a';
+const unit = (v, u) => isNum(v) ? v.toFixed(0) + u : 'n/a ' + u.trim();
+const share = (used, total) => isNum(used) && isNum(total) && total > 0 ? Math.min(100, 100 * used / total) : null;
+const pctText = p => p == null ? 'n/a' : p.toFixed(0) + '%';
+function renderActiveInfo(a) {
+  $('activeInfo').textContent = a ? 'Active: ' + [a.id, a.backend, a.kv_format && 'KV ' + a.kv_format, isCount(a.max_ctx) && a.max_ctx > 0 && 'ctx ' + a.max_ctx, a.generating && 'generating'].filter(Boolean).join(' · ') : '';
+}
 function renderContextMeter() {
   const m = $('ctxMeter');
   if (!m) return;
   const c = current();
-  let used = 0;
+  let used = 0, estimated = false;
   if (c && c.messages.length) {
-    for (let i = c.messages.length - 1; i >= 0; i--) {
+    let seen = null;
+    for (let i = c.messages.length - 1; i >= 0 && seen == null; i--) {
       const t = c.messages[i].timings;
-      if (t && (t.prompt_n != null || t.predicted_n != null)) {
-        used = (t.prompt_n || 0) + (t.predicted_n || 0);
-        break;
-      }
+      if (t && (isCount(t.prompt_n) || isCount(t.predicted_n))) seen = (isCount(t.prompt_n) ? t.prompt_n : 0) + (isCount(t.predicted_n) ? t.predicted_n : 0);
     }
-    if (!used) {
+    if (seen != null) used = seen;
+    else {
       const chars = c.messages.reduce((n, x) => n + (x.content || '').length + (x.reasoning || '').length, 0);
       used = Math.ceil(chars / 4);
+      estimated = used > 0;
     }
   }
   const b = docBudget();
@@ -793,12 +804,12 @@ function renderContextMeter() {
   if (!used && !maxCtx) { m.className = 'ctx-meter'; m.replaceChildren(); return; }
   const pct = maxCtx > 0 ? Math.min(100, (100 * used) / maxCtx) : 0;
   m.className = 'ctx-meter on' + (pct >= 90 ? ' hot' : pct >= 75 ? ' warn' : '');
-  const txt = maxCtx > 0 ? (fmtTok(used) + ' / ' + fmtTok(maxCtx) + ' ctx') : (fmtTok(used) + ' tok');
+  const txt = (estimated ? '~' : '') + (maxCtx > 0 ? (fmtTok(used) + ' / ' + fmtTok(maxCtx) + ' ctx') : (fmtTok(used) + ' tok'));
   const bar = el('span', 'cm-bar'); const fill = el('i'); fill.style.width = pct.toFixed(1) + '%'; bar.append(fill);
   m.replaceChildren(el('span', null, txt), ...(maxCtx > 0 ? [bar] : []));
   m.title = maxCtx > 0
     ? ('Context: ' + used.toLocaleString() + ' / ' + maxCtx.toLocaleString() + ' tokens (' + pct.toFixed(1) + '%)')
-    : ('Estimated conversation tokens: ' + used.toLocaleString());
+    : ((estimated ? 'Estimated' : 'Reported') + ' conversation tokens: ' + used.toLocaleString());
 }
 // Every applied status counts up: an answer asked for before a newer event arrived is dropped.
 let statusSeq = 0;
@@ -825,46 +836,35 @@ function renderStatus(s) {
   const gpuDevs = s.gpu_devices || [];
   renderGpuDevices(gpuDevs, s.selected_gpu ?? null);
   if (s.gpu) {
-    const isApu = s.gpu.vram_total_bytes > 0 && s.gpu.vram_total_bytes <= 2 * 1024 * 1024 * 1024 && s.gpu.gtt_total_bytes > s.gpu.vram_total_bytes;
+    const g = s.gpu, hm = s.host_memory || {};
+    const isApu = g.vram_total_bytes > 0 && g.vram_total_bytes <= 2 * 1024 * 1024 * 1024 && g.gtt_total_bytes > g.vram_total_bytes;
+    const hTotal = isNum(hm.total_bytes) ? hm.total_bytes : 0;
+    const hp = hTotal && isNum(hm.available_bytes) ? share(Math.max(0, hTotal - hm.available_bytes), hTotal) : null;
+    const ram = 'RAM ' + gib(hm.available_bytes) + ' free / ' + gib(hm.total_bytes);
+    const bar = (id, p) => { $(id).style.width = (p || 0).toFixed(1) + '%'; };
+    const mini = p => { const m = el('span', 'mini'); const fill = el('i'); fill.style.width = (p || 0).toFixed(0) + '%'; m.append(fill); return m; };
+    const power = unit(g.power_watts, ' W'), busyPct = isNum(g.gpu_busy_percent) ? g.gpu_busy_percent + '%' : 'n/a';
+    const tail = el('span', null, power + ' · ' + busyPct + ' busy');
+    $('pwr').textContent = power + ' · ' + unit(g.temp_celsius, '°C') + ' · ' + busyPct;
     if (isApu) {
-      const uUsed = s.gpu.vram_used_bytes + s.gpu.gtt_used_bytes;
-      const uTotal = s.gpu.vram_total_bytes + s.gpu.gtt_total_bytes;
-      const up = uTotal ? 100 * uUsed / uTotal : 0;
-      const hm = s.host_memory;
-      const hTotal = hm && hm.total_bytes || 0;
-      const hAvail = hm && hm.available_bytes || 0;
-      const hUsed = hTotal > hAvail ? hTotal - hAvail : 0;
-      const hp = hTotal ? 100 * hUsed / hTotal : 0;
-      $('vram').textContent = 'APU ' + gi(uUsed) + ' / ' + gi(uTotal);
-      $('vramBar').style.width = up.toFixed(1) + '%';
-      $('gtt').textContent = hTotal ? ('RAM ' + gi(hAvail) + ' free / ' + gi(hTotal)) : (gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes));
-      $('gttBar').style.width = (hTotal ? hp : (s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0)).toFixed(1) + '%';
-      $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
-      const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = (hTotal ? hp : up).toFixed(0) + '%'; mini.append(fill);
-      const freeLabel = hTotal ? ('APU ' + gi(hAvail) + ' free') : ('APU ' + up.toFixed(0) + '%');
-      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, freeLabel), mini,
-        el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+      const used = sum(g.vram_used_bytes, g.gtt_used_bytes), total = sum(g.vram_total_bytes, g.gtt_total_bytes), up = share(used, total);
+      $('vram').textContent = 'APU ' + gib(used) + ' / ' + gib(total);
+      bar('vramBar', up);
+      $('gtt').textContent = hTotal ? ram : gib(g.gtt_used_bytes) + ' / ' + gib(g.gtt_total_bytes);
+      bar('gttBar', hTotal ? hp : share(g.gtt_used_bytes, g.gtt_total_bytes));
+      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, hTotal ? 'APU ' + gib(hm.available_bytes) + ' free' : 'APU ' + pctText(up)), mini(hTotal ? hp : up), tail);
     } else {
-      const vp = s.gpu.vram_total_bytes ? 100 * s.gpu.vram_used_bytes / s.gpu.vram_total_bytes : 0;
-      const gp = s.gpu.gtt_total_bytes ? 100 * s.gpu.gtt_used_bytes / s.gpu.gtt_total_bytes : 0;
-      $('vram').textContent = gi(s.gpu.vram_used_bytes) + ' / ' + gi(s.gpu.vram_total_bytes);
-      $('vramBar').style.width = vp.toFixed(1) + '%';
-      if (s.gpu.gtt_total_bytes > 0) {
-        $('gtt').textContent = gi(s.gpu.gtt_used_bytes) + ' / ' + gi(s.gpu.gtt_total_bytes);
-        $('gttBar').style.width = gp.toFixed(1) + '%';
+      const vp = share(g.vram_used_bytes, g.vram_total_bytes);
+      $('vram').textContent = gib(g.vram_used_bytes) + ' / ' + gib(g.vram_total_bytes);
+      bar('vramBar', vp);
+      if (g.gtt_total_bytes > 0) {
+        $('gtt').textContent = gib(g.gtt_used_bytes) + ' / ' + gib(g.gtt_total_bytes);
+        bar('gttBar', share(g.gtt_used_bytes, g.gtt_total_bytes));
       } else {
-        const hm = s.host_memory;
-        const hTotal = hm && hm.total_bytes || 0;
-        const hAvail = hm && hm.available_bytes || 0;
-        const hUsed = hTotal > hAvail ? hTotal - hAvail : 0;
-        const hp = hTotal ? 100 * hUsed / hTotal : 0;
-        $('gtt').textContent = hTotal ? ('RAM ' + gi(hAvail) + ' free / ' + gi(hTotal)) : '—';
-        $('gttBar').style.width = hp.toFixed(1) + '%';
+        $('gtt').textContent = hTotal ? ram : '—';
+        bar('gttBar', hp);
       }
-      $('pwr').textContent = s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.temp_celsius.toFixed(0) + '°C · ' + s.gpu.gpu_busy_percent + '%';
-      const mini = el('span', 'mini'); const fill = el('i'); fill.style.width = vp.toFixed(0) + '%'; mini.append(fill);
-      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, 'VRAM ' + vp.toFixed(0) + '%'), mini,
-        el('span', null, s.gpu.power_watts.toFixed(0) + ' W · ' + s.gpu.gpu_busy_percent + '% busy'));
+      $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, 'VRAM ' + pctText(vp)), mini(vp), tail);
     }
   } else if (gpuDevs.length) {
     const d = gpuDevs.find(x => x.selected) || gpuDevs[0];
@@ -872,8 +872,10 @@ function renderStatus(s) {
     $('gpuLine').replaceChildren(el('span', 'dot'), el('span', null, '[' + d.index + '] ' + d.name));
   }
   $('hip').textContent = s.hip ? s.hip.detail : '';
-  $('stats').textContent = s.tokens_generated_total + ' tok · ' + s.requests_total + ' req';
-  $('kv').textContent = 'Radix KV prefix hits: ' + s.kv_radix_hits_total;
+  const n = v => isCount(v) ? v : 'n/a';
+  $('stats').textContent = n(s.tokens_generated_total) + ' tok · ' + n(s.requests_total) + ' req';
+  $('kv').textContent = 'Radix KV prefix hits: ' + n(s.kv_radix_hits_total);
+  renderActiveInfo(s.active);
   const raw = s.models || [];
   lastModels = raw;
   renderModelTable();
