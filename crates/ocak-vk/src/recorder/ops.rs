@@ -206,6 +206,7 @@ impl<'a> Recorder<'a> {
             }
             let q_off = self.q8_cursor;
             self.q8_cursor += bytes;
+            self.note_q8(crate::host_stats::ScratchUser::Q8RmsNorm, q_off, bytes, [n, batch, groups]);
             let pc = [
                 off_u32(x_off),
                 off_u32(w_off),
@@ -306,6 +307,7 @@ impl<'a> Recorder<'a> {
             }
             let q_off = self.q8_cursor;
             self.q8_cursor += bytes;
+            self.note_q8(crate::host_stats::ScratchUser::Q8AddRmsNorm, q_off, bytes, [n, batch, 1]);
             let pc = [
                 off_u32(x_off),
                 off_u32(r_off),
@@ -354,6 +356,7 @@ impl<'a> Recorder<'a> {
         }
         let at = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes.next_multiple_of(256);
+        self.note_scratch(crate::host_stats::ScratchUser::TokenProb, at as u64 * 4, bytes, [n, parts, 1]);
         let scratch = self.ctx.attn_scratch;
         for (mode, groups) in [(0, parts), (1, 1)] {
             let pc = [n, mode, at, parts, id_idx, out_idx, cap.to_bits()];
@@ -377,6 +380,7 @@ impl<'a> Recorder<'a> {
         }
         let p_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes.next_multiple_of(256);
+        self.note_scratch(crate::host_stats::ScratchUser::Argmax, p_off as u64 * 4, bytes, [n, parts, 1]);
         let scratch = self.ctx.attn_scratch;
         let pc0 = [off_u32(x_off), n, 0, p_off, parts, out_idx];
         self.dispatch_raw(
@@ -957,6 +961,7 @@ impl<'a> Recorder<'a> {
         }
         let t_off = self.scratch_cursor;
         self.scratch_cursor += bytes;
+        self.note_scratch(crate::host_stats::ScratchUser::EmbedIds, t_off, bytes, [tokens.len() as u32, k, 1]);
         let scratch = self.ctx.attn_scratch;
         let data: &[u8] = bytemuck::cast_slice(tokens);
         unsafe {
@@ -1609,6 +1614,7 @@ impl<'a> Recorder<'a> {
         }
         let q_off = self.q8_cursor;
         self.q8_cursor += bytes;
+        self.note_q8(crate::host_stats::ScratchUser::Q8GateMix, q_off, bytes, [n, batch, hc]);
         let pc = [n, hc, q_off as u32, ((q_off + total) / 16) as u32];
         let q8 = self.ctx.q8_scratch;
         self.dispatch_raw(

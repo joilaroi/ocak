@@ -5,6 +5,7 @@ mod context;
 mod coopmat;
 mod coopmat_attn;
 mod copyq;
+mod host_stats;
 mod stage;
 mod pipelines;
 mod profile;
