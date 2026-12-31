@@ -1,13 +1,211 @@
 {
-  "base": "edcbe6df23d2cb6fbfb7463273f2244605a77909",
-  "base_tree": "8e7e81287c3a1b3933abaaba8a6ce813205a3110",
+  "base": "04d378274bb3e7342e75d6518d2f03939b749a49",
+  "base_tree": "d53e115e2dfccf5e9eb0ba9886128e996f88bf63",
   "patches": [
-    {"id":"I1-01","requires":[],"origin":"A07 6f2abf41 + Ocak sparse and grouped","tests":"pe_pipelines, pe_group, shader_limits, SPIR-V"},
-    {"id":"I1-02","requires":["I1-01"],"origin":"A07 copyq, context, stage, receipt and placement","tests":"pe_bank, transition_debits, pe_snapshot, pe_heap_contract, pe_readback, optional_storage"},
-    {"id":"I1-03","requires":["I1-02"],"origin":"A07 admission, GGUF, engine and current Qwen4 planner","tests":"pe_layout, pe_slot_stride, plan_picks_disk_cached"},
-    {"id":"I1-04","requires":[],"origin":"M07 metrics only fd97d9ca3c76cd61e98d3f88e83a25bedb5b9758df4ec43044493c6193e3c213","tests":"node --test ci/polaris/metrics.cjs"},
-    {"id":"I1-05","requires":["I1-03"],"origin":"A07 router, FFN host protocol + Ocak error mapping","tests":"router, polaris_i1_exact_route_policy, both builds"},
-    {"id":"I1-06","requires":[],"origin":"Polaris CI ae9ce45b + replay","tests":"replay base, conflict and blocked dependencies, both profiles"},
-    {"id":"I1-07","requires":["I1-05","I1-06"],"origin":"I1 integration review","tests":"polaris_i1_retired_requires_reload, sampler, both builds"}
+    {
+      "id": "I1-01",
+      "requires": [],
+      "origin": "A07 6f2abf41 + Ocak sparse and grouped",
+      "tests": "pe_pipelines, pe_group, shader_limits, SPIR-V"
+    },
+    {
+      "id": "I1-02",
+      "requires": [
+        "I1-01"
+      ],
+      "origin": "A07 copyq, context, stage, receipt and placement",
+      "tests": "pe_bank, transition_debits, pe_snapshot, pe_heap_contract, pe_readback, optional_storage"
+    },
+    {
+      "id": "I1-03",
+      "requires": [
+        "I1-02"
+      ],
+      "origin": "A07 admission, GGUF, engine and current Qwen4 planner",
+      "tests": "pe_layout, pe_slot_stride, plan_picks_disk_cached"
+    },
+    {
+      "id": "I1-04",
+      "requires": [],
+      "origin": "M07 metrics only fd97d9ca3c76cd61e98d3f88e83a25bedb5b9758df4ec43044493c6193e3c213",
+      "tests": "node --test ci/polaris/metrics.cjs"
+    },
+    {
+      "id": "I1-05",
+      "requires": [
+        "I1-03"
+      ],
+      "origin": "A07 router, FFN host protocol + Ocak error mapping",
+      "tests": "router, polaris_i1_exact_route_policy, both builds"
+    },
+    {
+      "id": "I1-06",
+      "requires": [],
+      "origin": "Polaris CI ae9ce45b + replay",
+      "tests": "replay base, conflict and blocked dependencies, both profiles"
+    },
+    {
+      "id": "I1-07",
+      "requires": [
+        "I1-05",
+        "I1-06"
+      ],
+      "origin": "I1 integration review",
+      "tests": "polaris_i1_retired_requires_reload, sampler, both builds"
+    },
+    {
+      "id": "REV-01",
+      "requires": [
+        "I1-05"
+      ],
+      "origin": "D1+D2",
+      "tests": "ABI,embedding"
+    },
+    {
+      "id": "I2-S1-01",
+      "requires": [
+        "I1-03"
+      ],
+      "origin": "S1/23921dc",
+      "tests": "heap,slots"
+    },
+    {
+      "id": "I2-S1-02",
+      "requires": [
+        "I2-S1-01"
+      ],
+      "origin": "S1/fb2f7a7",
+      "tests": "cache"
+    },
+    {
+      "id": "I2-S1-03",
+      "requires": [
+        "I2-S1-02"
+      ],
+      "origin": "S1/44efc58",
+      "tests": "placement"
+    },
+    {
+      "id": "UP-02",
+      "requires": [
+        "I1-02"
+      ],
+      "origin": "Ocak",
+      "tests": "transfer_extents"
+    },
+    {
+      "id": "I2-S2-01",
+      "requires": [
+        "I1-02"
+      ],
+      "origin": "S2",
+      "tests": "coldread"
+    },
+    {
+      "id": "I2-S2-02",
+      "requires": [
+        "I2-S2-01"
+      ],
+      "origin": "S2",
+      "tests": "alloc_ahead"
+    },
+    {
+      "id": "I2-S2-03",
+      "requires": [
+        "I2-S2-02",
+        "I2-S1-03"
+      ],
+      "origin": "S2",
+      "tests": "scratch"
+    },
+    {
+      "id": "I2-S2-04",
+      "requires": [
+        "I2-S2-03"
+      ],
+      "origin": "S2",
+      "tests": "Inkling"
+    },
+    {
+      "id": "I3-S3-01",
+      "requires": [
+        "I1-01"
+      ],
+      "origin": "S3/c3f1301",
+      "tests": "SPIR-V,C2",
+      "subject_prefix": "perf(vk): dq8"
+    },
+    {
+      "id": "I3-S4-01",
+      "requires": [],
+      "origin": "S4/976f092",
+      "tests": "AVX2"
+    },
+    {
+      "id": "UP-03",
+      "requires": [
+        "UP-02",
+        "I2-S2-03"
+      ],
+      "origin": "Ocak+S2",
+      "tests": "builds,layout"
+    },
+    {
+      "id": "REV-02",
+      "requires": [
+        "I2-S1-03",
+        "UP-03",
+        "I1-07"
+      ],
+      "origin": "D3+D4",
+      "tests": "health,cache"
+    },
+    {
+      "id": "MEM-01",
+      "requires": [
+        "REV-02",
+        "REV-01"
+      ],
+      "origin": "disk",
+      "tests": "routing,rollback"
+    },
+    {
+      "id": "KV-01",
+      "requires": [],
+      "origin": "Ocak",
+      "tests": "persistence,CRC"
+    },
+    {
+      "id": "REV-03",
+      "requires": [
+        "REV-01",
+        "REV-02",
+        "MEM-01",
+        "KV-01",
+        "I1-06",
+        "I3-S4-01",
+        "I2-S2-04"
+      ],
+      "origin": "D5+D6",
+      "tests": "check.py"
+    },
+    {
+      "id": "REV-04",
+      "requires": [
+        "REV-03"
+      ],
+      "origin": "I1+Ocak",
+      "tests": "images,CRC"
+    },
+    {
+      "id": "CI-01",
+      "requires": [
+        "REV-04",
+        "I3-S3-01",
+        "I1-04"
+      ],
+      "origin": "Astra",
+      "tests": "replay,conflicts"
+    }
   ]
 }
