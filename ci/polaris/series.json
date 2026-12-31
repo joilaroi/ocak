@@ -1,6 +1,6 @@
 {
-  "base": "04d378274bb3e7342e75d6518d2f03939b749a49",
-  "base_tree": "d53e115e2dfccf5e9eb0ba9886128e996f88bf63",
+  "base": "e383089b1adc7927dfcec98aaa03069f1ba5ffe4",
+  "base_tree": "bc58a6a21beb0fca80b230b67ac4a1b9cc4ea064",
   "patches": [
     {
       "id": "I1-01",
@@ -206,6 +206,56 @@
       ],
       "origin": "Astra",
       "tests": "replay,conflicts"
+    },
+    {
+      "id": "UP-04",
+      "requires": [
+        "UP-03",
+        "REV-02",
+        "REV-03",
+        "MEM-01",
+        "I1-03"
+      ],
+      "origin": "Nemo PR142/143, audio fixture",
+      "tests": "workspace, lookup setter, L1"
+    },
+    {
+      "id": "I2-05",
+      "requires": [
+        "I2-S1-03",
+        "MEM-01",
+        "REV-03"
+      ],
+      "origin": "R1\u2013R3 E03/E04/E13/E14",
+      "tests": "pe_stage_plan, placement"
+    },
+    {
+      "id": "I3-02",
+      "requires": [
+        "I1-01"
+      ],
+      "origin": "C2 + CFG routes",
+      "tests": "pe_route_shapes"
+    },
+    {
+      "id": "I3-03",
+      "requires": [
+        "I1-01"
+      ],
+      "origin": "PR157 Windows glslc FP32",
+      "tests": "sparse SPIR-V, opt-in trial"
+    },
+    {
+      "id": "CI-02",
+      "requires": [
+        "CI-01",
+        "UP-04",
+        "I2-05",
+        "I3-02",
+        "I3-03"
+      ],
+      "origin": "Astra",
+      "tests": "dual profiles, sparse, disk, replay"
     }
   ]
 }

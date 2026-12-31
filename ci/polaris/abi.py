@@ -43,3 +43,18 @@ def check(out):
         print('ABI',name,n,pc)
     moe = pathlib.Path('crates/ocak-vk/src/recorder/moe.rs').read_text()
     assert re.search(r'dispatch_checked\(\s*&self.ctx.pipelines.moe_topk_groups,',moe)
+
+
+def no_half(path):
+    data = path.read_bytes()
+    words = struct.unpack('<%dI' % (len(data)//4),data)
+    assert words[0]==0x07230203
+    i=5
+    while i<len(words):
+        n,op=divmod(words[i],65536)
+        assert n and i+n<=len(words),path
+        if op==17:
+            assert words[i+1] not in (8,9,6912),path
+        if op==22:
+            assert words[i+2]!=16,path
+        i+=n
