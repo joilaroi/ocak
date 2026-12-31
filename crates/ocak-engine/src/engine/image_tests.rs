@@ -182,6 +182,7 @@ impl Executor for StandIn {
     }
     /// Right most of the time, so that verifies end both ways.
     fn mtp_draft(&mut self, h: Option<&[f32]>, token: u32, _: usize) -> Result<u32, EngineError> {
+        assert!(!cfg!(feature = "polaris-fp32"), "draft invoked despite FP32 policy");
         if h.is_some() {
             self.draft = self.sh.lock().unwrap().seq.clone();
         }
@@ -431,7 +432,7 @@ fn image_chat_resumes_like_a_full_read() {
             assert!(r.cache_n > turn2 && r.evaluated < 80);
             same(&r, &r3);
         }
-        assert_eq!(sh.lock().unwrap().rejected > 0, mtp, "drafts were refused on the way");
+        assert_eq!(sh.lock().unwrap().rejected > 0, mtp && !cfg!(feature = "polaris-fp32"), "only enabled MTP can reject drafts");
     }
 }
 
@@ -547,7 +548,7 @@ fn a_new_image_resumes_before_it() {
         let r6 = ask(&mut e, &sh, &p6, &imgs);
         assert!(r6.cache_n >= len(&r5) - 1, "cache {}", r6.cache_n);
         same(&r6, &full(&mut f, &fsh, &p6, &imgs));
-        assert_eq!(sh.lock().unwrap().rejected > 0, mtp, "drafts were refused on the way");
+        assert_eq!(sh.lock().unwrap().rejected > 0, mtp && !cfg!(feature = "polaris-fp32"), "only enabled MTP can reject drafts");
     }
 }
 

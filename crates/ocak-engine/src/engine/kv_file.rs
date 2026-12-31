@@ -852,7 +852,7 @@ mod tests {
             e.linear_snaps.add(&other, 100, false, vec![1]);
             assert_eq!(e.linear_snaps.resume_at(&changed, 299), Some(100));
             restore(&mut e, &d, &next_turn(&big));
-            assert_eq!((s.lock().unwrap().loads, e.seq_damaged), (1, damaged));
+            assert_eq!((s.lock().unwrap().loads, e.seq_damaged), (usize::from(!damaged), damaged));
             assert_eq!(e.linear_snaps.resume_at(&changed, 299), None);
             assert_eq!(e.parked[0].marks.resume_at(&changed, 299), Some(100), "parked with its own");
         }
