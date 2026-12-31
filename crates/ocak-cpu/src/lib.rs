@@ -1,4 +1,6 @@
 //! CPU kernels (AVX2/FMA auto-vectorised) for quantised GEMV and transformer ops.
+#[cfg(target_arch = "x86_64")]
+mod fp32;
 pub mod gemv;
 pub mod ops;
 pub mod packed;
