@@ -517,8 +517,9 @@ impl<'a> Recorder<'a> {
         if !copies.iter().any(|c| c.4 > 0) {
             return;
         }
-        let valid = std::ptr::eq(src.ctx.as_ref(), self.ctx) && std::ptr::eq(dst.ctx.as_ref(), self.ctx)
-            && copy_extent(src.size, src_off, dst.size, dst_off, bytes, src.buf == dst.buf);
+        let valid = copies.iter().all(|&(src, src_off, dst, dst_off, bytes)| bytes == 0 ||
+            (std::ptr::eq(src.ctx.as_ref(), self.ctx) && std::ptr::eq(dst.ctx.as_ref(), self.ctx)
+            && copy_extent(src.size, src_off, dst.size, dst_off, bytes, src.buf == dst.buf)));
         if !self.transfer_guard(valid, "invalid or overlapping copy") { return; }
         self.q8_cache.clear();
         unsafe {
