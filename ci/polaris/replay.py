@@ -26,11 +26,18 @@ def main():
     patches = data['patches']
     prev = base
     ids = set()
-    for item, rev in zip(patches,read('rev-list','--reverse',base+'..HEAD').splitlines(),strict=True):
+    commits=read('rev-list','--reverse',base+'..HEAD').splitlines()
+    def reject(message):
+        data.update(complete=False,error=message,target=target)
+        pathlib.Path(args.report).write_text(json.dumps(data,indent=2)+'\n')
+        sys.exit(message)
+    if len(commits)!=len(patches):
+        reject(f'Series length mismatch: {len(commits)} commits, {len(patches)} entries')
+    for item, rev in zip(patches,commits,strict=True):
         title = read('show','-s','--format=%s',rev)
-        if (read('show','-s','--format=%P',rev)!=prev or not title.startswith(item['id']+' ')
+        if (read('show','-s','--format=%P',rev)!=prev or not title.startswith(item.get('subject_prefix',item['id'])+' ')
             or item['id'] in ids or not ids.issuperset(item['requires'])):
-            sys.exit('Invalid series at '+rev)
+            reject('Invalid series at '+rev)
         item.update(commit=rev, subject=title, tree=read('rev-parse',rev+'^{tree}'))
         ids.add(item['id'])
         prev=rev
@@ -70,6 +77,7 @@ def main():
                 data.update(profile=args.check,check_exit=result.returncode)
                 if result.returncode:
                     failed.add('regression')
+                    data['complete']=False
         finally:
             pathlib.Path(args.report).write_text(json.dumps(data,indent=2)+'\n')
             git('worktree','remove','--force',str(path))

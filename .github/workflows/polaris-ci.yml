@@ -4,10 +4,10 @@ on:
     branches: ['pe/candidate/**','pe/probe/**']
   workflow_dispatch:
     inputs:
-      probe:
-        description: Compare against current public Ocak HEAD
-        type: boolean
-        default: false
+      target:
+        description: Optional full SHA of a reviewed Ocak descendant
+        type: string
+        required: false
 permissions:
   contents: read
 concurrency:
@@ -29,7 +29,7 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       RUSTUP_TOOLCHAIN: '1.97.1'
       PROFILE: ${{ matrix.profile }}
-      PROBE: ${{ inputs.probe || startsWith(github.ref, 'refs/heads/pe/probe/') }}
+      PROBE: ${{ inputs.target }}
       PYTHONUTF8: '1'
     defaults:
       run:
@@ -45,19 +45,16 @@ jobs:
           $PSNativeCommandUseErrorActionPreference=$true
           $base=(Get-Content -Raw ci/polaris/series.json | ConvertFrom-Json).base
           $target=$base
-          if ($env:PROBE -eq 'true') {
-            git fetch --no-tags https://github.com/Mechres/ocak.git HEAD
-            $target=git rev-parse FETCH_HEAD
+          if ($env:PROBE) {
+            if ($env:PROBE -cnotmatch '^[a-f0-9]{40}$') { throw 'Invalid SHA' }
+            git fetch --no-tags https://github.com/Mechres/ocak.git $env:PROBE
+            $target=git rev-parse 'FETCH_HEAD^{commit}'
+            if ($target -cne $env:PROBE) { throw 'Unexpected commit' }
+            git merge-base --is-ancestor $base $target
           }
           "TARGET_SHA=$target" >> $env:GITHUB_ENV
-          if ($target -eq $base -and $env:PROBE -eq 'true') {
-            "NO_DELTA=true" >> $env:GITHUB_ENV
-            "No upstream delta" >> $env:GITHUB_STEP_SUMMARY
-          } else {
-            python ci/polaris/replay.py --target $target
-          }
+          python ci/polaris/replay.py --target $target
       - name: Toolchain
-        if: env.NO_DELTA != 'true'
         run: |
           $ErrorActionPreference='Stop'
           $PSNativeCommandUseErrorActionPreference=$true
@@ -76,7 +73,6 @@ jobs:
           $bin >> $env:GITHUB_PATH
           rustup toolchain install 1.97.1 --profile minimal
       - name: Check experimental tree
-        if: env.NO_DELTA != 'true'
         run: |
           $env:POLARIS_LOG=Join-Path $pwd modules.sha256
           python ci/polaris/replay.py --target $env:TARGET_SHA --check $env:PROFILE
