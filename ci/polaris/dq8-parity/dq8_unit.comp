@@ -1,0 +1,18 @@
+#version 460
+#extension GL_EXT_shader_8bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_GOOGLE_include_directive : require
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer W { uint8_t w[]; };
+layout(set = 0, binding = 0) readonly buffer W32 { uint w32[]; };
+layout(set = 0, binding = 1) writeonly buffer Y { uint y[]; };
+layout(set = 0, binding = 3) readonly buffer T { uint tbl[]; };
+layout(set = 0, binding = 2) readonly buffer U { uint unused[]; };
+#include "dequant8.glsl"
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    float v[8];
+    dq8(0u, id * 8u, v);
+    for (uint i = 0u; i < 8u; i++) y[id * 8u + i] = floatBitsToUint(v[i]);
+}
