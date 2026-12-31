@@ -169,7 +169,7 @@ impl VkExec {
         if let Some(cache) = cached.filter(|c| batch > c.group_tokens(n_used)) {
             // More ids than one lookup maps (several slots decoding): run the expert FFN in token groups, each group's
             // experts read before the next lookup may evict them.
-            let gt = cache.group_tokens(n_used);
+            let gt = crate::expert_cache::disk_group(cache.slots, n_used)?;
             for t0 in (0..batch).step_by(gt as usize) {
                 let t1 = (t0 + gt).min(batch);
                 let slices = [moe.g_slice, moe.u_slice, moe.d_slice];
@@ -612,7 +612,7 @@ impl VkExec {
         if let Some(cache) = cached.filter(|c| batch > c.group_tokens(n_used)) {
             // More ids than one lookup maps (several slots decoding): token groups, each group's experts read
             // before the next lookup may evict them.
-            let gt = cache.group_tokens(n_used);
+            let gt = crate::expert_cache::disk_group(cache.slots, n_used)?;
             for t0 in (0..batch).step_by(gt as usize) {
                 let t1 = (t0 + gt).min(batch);
                 self.record_cached(rec, li, moe, cache, t0 * n_used, (t1 - t0) * n_used, &[&vgu.buf, &vd.buf], &slices)?;

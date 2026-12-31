@@ -4572,11 +4572,12 @@ impl Qwen4VkExec {
                 rec.barrier();
                 rec.mul_head_sigmoid_batch(&self.b.sh_out, &self.b.sg, 1, l.down_sh.m, bt);
             }
+            let ticket = rec.disk_update();
             let read_len = 1 + 2 * count as usize;
             rec.finish_and_read(&mut [(&self.b.cache_misses, 0, bytemuck::cast_slice_mut(&mut miss_words[..read_len]))])
                 .map_err(be)?;
 
-            let nm = (miss_words[0] as usize).min(count as usize);
+            let nm = crate::expert_cache::checked_misses(&miss_words[..read_len], count, n_exp, cache_slots)?;
             rec = ctx.try_begin().map_err(be)?;
             rec.set_defer_barriers(defer_barriers());
 
@@ -4617,6 +4618,7 @@ impl Qwen4VkExec {
                 rec.barrier();
             }
 
+            rec.protect_disk_fill(ticket);
             let b = &self.b;
             let c = self.layers[il].exp.as_ref().unwrap().cache.as_ref().unwrap();
             for t in t0..(t0 + gn) {

@@ -260,19 +260,16 @@ impl VkExec {
         let mut io = self.disk.lock().unwrap_or_else(|e| e.into_inner());
         let io = io.as_mut().expect("disk layer without its store");
         let words = 1 + 2 * count as usize;
+        let ticket = rec.disk_update();
         rec.copy_to_host(&self.cache_misses, 0, &io.back, 0, words as u64 * 4);
         rec.flush().map_err(be)?;
         let w = io.words(words);
-        let n = (w[0] as usize).min(count as usize);
+        let n = crate::expert_cache::checked_misses(&w, count, self.cfg.moe.as_ref().unwrap().n_expert as u32, cache.slots)?;
         let missing: Vec<(usize, usize)> = w[1..1 + 2 * n].chunks_exact(2).map(|p| (p[0] as usize, p[1] as usize)).collect();
         let dst: Vec<&Buffer> = cache.bufs.iter().collect();
-        let r = io.load(rec, li, &missing, &dst, slices);
-        if r.is_err() {
-            // The lookup already counts the missing experts as present: forget them all.
-            rec.fill_zero(&cache.state);
-            let _ = rec.flush();
-        }
-        r
+        io.load(rec, li, &missing, &dst, slices)?;
+        rec.protect_disk_fill(ticket);
+        Ok(())
     }
 
     /// Puts the experts of disk layer `li` that the `batch` rows of `moe_list` use into the staging buffers `dst`.
