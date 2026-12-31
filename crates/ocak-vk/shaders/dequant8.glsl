@@ -23,8 +23,7 @@ void load8_2(uint o, out uint lo, out uint hi) {
     }
 }
 float s8(uint word, uint byte_idx) {
-    int v = int((word >> (8u * byte_idx)) & 0xFFu);
-    return float(v >= 128 ? v - 256 : v);
+    return float(bitfieldExtract(int(word), int(8u * byte_idx), 8));
 }
 
 // Dequantize the 8 consecutive weights starting at column k0 (k0 % 8 == 0) of the row at rb.
@@ -417,9 +416,16 @@ void dq8(uint rb, uint k0, out float v[8]) {
 #else
 #error "qmm_tiled: no weight type defined"
 #endif
-    for (uint j = 0u; j < 4u; j++) {
-        v[j] = dl * float((glo >> (8u * j)) & 0xFFu) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
-        v[j + 4u] = dl * float((ghi >> (8u * j)) & 0xFFu) * (((sg & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0);
+    // Signs are applied to the grid bytes before the float conversion. Every magnitude of these
+    // five grids is in 1..127, so the per-byte negation never carries or produces zero, and
+    // dl * float(-g) is exactly the negation of dl * float(g).
+    uint mlo = ((sg & 15u) * 0x00204081u) & 0x01010101u;
+    uint mhi = (((sg >> 4) & 15u) * 0x00204081u) & 0x01010101u;
+    int slo = int((glo ^ (mlo * 255u)) + mlo);
+    int shi = int((ghi ^ (mhi * 255u)) + mhi);
+    for (int j = 0; j < 4; j++) {
+        v[j] = dl * float(bitfieldExtract(slo, 8 * j, 8));
+        v[j + 4] = dl * float(bitfieldExtract(shi, 8 * j, 8));
     }
 #endif
 }
