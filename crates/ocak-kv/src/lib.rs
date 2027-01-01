@@ -576,7 +576,7 @@ pub struct KvFileCache {
 const KV_FILE_MAGIC: &[u8; 8] = b"OCAKKV02";
 
 /// Reads the file at `path` if it starts like a cache file: another one can be larger than the memory.
-fn read_if_kv_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
+fn read_if_kv_file(path: &std::path::Path, limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut f = std::fs::File::open(path)?;
     let mut bytes = vec![0; KV_FILE_MAGIC.len()];
@@ -584,7 +584,9 @@ fn read_if_kv_file(path: &std::path::Path) -> std::io::Result<Vec<u8>> {
     if bytes != KV_FILE_MAGIC {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    f.read_to_end(&mut bytes)?;
+    if f.metadata()?.len() > limit as u64 { return Err(std::io::ErrorKind::InvalidData.into()); }
+    f.take(limit.saturating_sub(7) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit { return Err(std::io::ErrorKind::InvalidData.into()); }
     Ok(bytes)
 }
 
@@ -620,8 +622,13 @@ fn read_kv_file(bytes: &[u8], id: &str, store: &mut CompressedKvStore) -> Option
             .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
             .collect();
         let clen = r.u32()? as usize;
-        let comp = r.take(clen)?.to_vec();
-        store.insert_compressed(key, comp);
+        let comp = r.take(clen)?;
+        if !clen.is_multiple_of(36) || comp.chunks_exact(36).any(|block| {
+            let d = f32::from_le_bytes(block[..4].try_into().unwrap());
+            !d.is_finite() || d < 0.0 || (d > f32::MAX / 128.0 &&
+                block[4..].iter().any(|&v| !(d * (v as i8 as f32)).is_finite()))
+        }) { return None; }
+        if !store.insert_compressed(key, comp.to_vec()) { return None; }
     }
     Some(())
 }
@@ -632,7 +639,10 @@ impl KvFileCache {
     pub fn open(path: impl Into<std::path::PathBuf>, max_bytes: usize, id: &str) -> Self {
         let path = path.into();
         let mut store = CompressedKvStore::new(max_bytes);
-        if let Ok(bytes) = read_if_kv_file(&path) {
+        // Pages contain at least one 36-byte block, plus two u32 lengths.
+        // Include framing, including an empty page, but bound the read even if the file grows.
+        let limit = max_bytes.saturating_mul(3).saturating_add(id.len()).saturating_add(20);
+        if let Ok(bytes) = read_if_kv_file(&path, limit) {
             if read_kv_file(&bytes, id, &mut store).is_none() {
                 store = CompressedKvStore::new(max_bytes);
             }
@@ -646,6 +656,7 @@ impl KvFileCache {
     }
 
     pub fn put(&mut self, prefix: &[u32], kv_f32: &[f32]) -> bool {
+        if kv_f32.iter().any(|v| !v.is_finite()) { return false; }
         if self.store.put(prefix.to_vec(), kv_f32) {
             self.dirty = true;
             true
@@ -684,8 +695,12 @@ impl KvFileCache {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.subsec_nanos())
         ));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+        let file = opts.open(&tmp)?;
         let write = || -> std::io::Result<()> {
-            let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tmp)?);
+            let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
             w.write_all(KV_FILE_MAGIC)?;
             w.write_all(&(self.id.len() as u32).to_le_bytes())?;
             w.write_all(self.id.as_bytes())?;
@@ -1039,10 +1054,33 @@ mod tests {
     }
 
     #[test]
+    fn pe_page_rejects_bad_scales_and_excess_before_restore() {
+        let path = std::env::temp_dir().join(format!("pe-kv-{}.bin", std::process::id()));
+        let mut k = KvFileCache::open(&path, 128, "m");
+        assert!(!k.put(&[1], &[f32::NAN;32]));
+        assert!(k.put(&[1], &[0.5;32]));
+        k.flush().unwrap();
+        #[cfg(unix)] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o077, 0);
+        }
+        let mut data = std::fs::read(&path).unwrap();
+        assert!(read_if_kv_file(&path, data.len()-1).is_err());
+        assert_eq!(KvFileCache::open(&path, 128, "m").len(), 1);
+        let at = data.len()-36;
+        for v in [f32::NAN, f32::INFINITY, -1.0, f32::MAX] {
+            data[at..at+4].copy_from_slice(&v.to_le_bytes());
+            std::fs::write(&path, &data).unwrap();
+            assert!(KvFileCache::open(&path, 128, "m").is_empty());
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn kv_file_of_another_format_is_not_read() {
         let path = std::env::temp_dir().join(format!("ocak-kv-other-{}.bin", std::process::id()));
         std::fs::write(&path, b"OCAKSEQ\0 a conversation").unwrap();
-        assert!(read_if_kv_file(&path).is_err());
+        assert!(read_if_kv_file(&path, 1024).is_err());
         let mut cache = KvFileCache::open(&path, 1 << 20, "m");
         assert!(cache.is_empty());
         cache.flush().unwrap();
@@ -1052,7 +1090,7 @@ mod tests {
             "no page was added: the file stays"
         );
         std::fs::write(&path, b"OCAKKV02 rest").unwrap();
-        assert_eq!(read_if_kv_file(&path).unwrap(), b"OCAKKV02 rest");
+        assert_eq!(read_if_kv_file(&path, 1024).unwrap(), b"OCAKKV02 rest");
         std::fs::remove_file(&path).unwrap();
     }
 

@@ -87,7 +87,12 @@ pub(super) fn write(
     // A name of its own for every write: another Ocak may be writing to the same path.
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(format!(".{}-{}.tmp", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    let r = write_tmp(Path::new(&tmp), id, kind, tokens, snap, state).and_then(|n| {
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(io_err)?; }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)] { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let file = opts.open(&tmp).map_err(io_err)?;
+    let r = write_tmp(file, id, kind, tokens, snap, state).and_then(|n| {
         if n.is_some() {
             rename(Path::new(&tmp), path).map_err(io_err)?;
         }
@@ -175,17 +180,14 @@ fn io_err(e: io::Error) -> EngineError {
 }
 
 fn write_tmp(
-    tmp: &Path,
+    file: File,
     id: &str,
     kind: Kind,
     tokens: &[u32],
     snap: Option<(usize, &[u8])>,
     state: impl FnOnce(&mut dyn Write) -> Result<bool, EngineError>,
 ) -> Result<Option<u64>, EngineError> {
-    if let Some(dir) = tmp.parent() {
-        std::fs::create_dir_all(dir).map_err(io_err)?;
-    }
-    let mut w = Summed::new(BufWriter::new(File::create(tmp).map_err(io_err)?));
+    let mut w = Summed::new(BufWriter::new(file));
     let (snap_len, blob) = snap.unwrap_or((0, &[]));
     let mut head = MAGIC.to_vec();
     head.extend(VERSION.to_le_bytes());
