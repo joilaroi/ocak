@@ -1364,6 +1364,9 @@ pub fn split_gguf_experts(
     partial_os.push(".partial");
     let partial_path = PathBuf::from(partial_os);
 
+    // Claim this partial file exclusively before any cleanup path may remove it.
+    let f = File::create_new(&partial_path)
+        .map_err(|e| EngineError::Backend(format!("claim partial {}: {e}", partial_path.display())))?;
     let write_res = (|| -> Result<u64, EngineError> {
         let align = g.alignment;
         let pad = |n: u64| n.div_ceil(align) * align;
@@ -1420,8 +1423,6 @@ pub fn split_gguf_experts(
         }
         head.resize(pad(head.len() as u64) as usize, 0);
 
-        let f =
-            File::create(&partial_path).map_err(|e| EngineError::Backend(format!("create backbone {}: {e}", partial_path.display())))?;
         let mut out = BufWriter::with_capacity(8 << 20, f);
         out.write_all(&head)
             .map_err(|e| EngineError::Backend(format!("write backbone header: {e}")))?;
@@ -1456,6 +1457,7 @@ pub fn split_gguf_experts(
         if reused_sidecar || delete_source {
             compare_split_with_source(&g, &partial_path)?;
         }
+        if backbone_dst.exists() { return Err(EngineError::Backend("destination already published".into())); }
         std::fs::rename(&partial_path, backbone_dst)
             .map_err(|e| EngineError::Backend(format!("rename {} -> {}: {e}", partial_path.display(), backbone_dst.display())))?;
         Ok(len)
@@ -1523,6 +1525,9 @@ pub fn restore_split_gguf(backbone: &Path, out_gguf: &Path) -> Result<u64, Engin
     partial_os.push(".partial");
     let partial_path = PathBuf::from(partial_os);
 
+    // Claim this partial file exclusively before any cleanup path may remove it.
+    let f = File::create_new(&partial_path)
+        .map_err(|e| EngineError::Backend(format!("claim partial {}: {e}", partial_path.display())))?;
     let res = (|| -> Result<u64, EngineError> {
         let align = g.alignment;
         let pad = |n: u64| n.div_ceil(align) * align;
@@ -1573,8 +1578,6 @@ pub fn restore_split_gguf(backbone: &Path, out_gguf: &Path) -> Result<u64, Engin
         }
         head.resize(pad(head.len() as u64) as usize, 0);
 
-        let f =
-            File::create(&partial_path).map_err(|e| EngineError::Backend(format!("create restored {}: {e}", partial_path.display())))?;
         let mut out = BufWriter::with_capacity(8 << 20, f);
         out.write_all(&head)
             .map_err(|e| EngineError::Backend(format!("write restored header: {e}")))?;
@@ -1624,6 +1627,7 @@ pub fn restore_split_gguf(backbone: &Path, out_gguf: &Path) -> Result<u64, Engin
         drop(inner);
         GgufFile::open_as_stored(&partial_path)
             .map_err(|e| EngineError::Backend(format!("verify restored {}: {e}", partial_path.display())))?;
+        if out_gguf.exists() { return Err(EngineError::Backend("destination already published".into())); }
         std::fs::rename(&partial_path, out_gguf)
             .map_err(|e| EngineError::Backend(format!("rename {} -> {}: {e}", partial_path.display(), out_gguf.display())))?;
         Ok(len)

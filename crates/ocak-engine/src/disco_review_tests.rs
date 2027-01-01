@@ -446,3 +446,16 @@ fn pe_split_reuse_compares_unsampled_bytes_even_when_source_is_kept() {
     assert!(split_gguf_experts(&src, &bb, None, false).is_err());
     assert!(src.exists() && sc.exists() && !bb.exists());
 }
+
+#[test]
+fn pe_split_does_not_truncate_an_existing_partial() {
+    let dir = Tmp::new("claim");
+    let src = dir.0.join("src.gguf");
+    let bb = dir.0.join("bb.gguf");
+    let partial = dir.0.join("bb.gguf.partial");
+    write_gguf(&src, 3, 64, 1);
+    std::fs::write(&partial, b"other writer").unwrap();
+    assert!(split_gguf_experts(&src, &bb, None, false).is_err());
+    assert_eq!(std::fs::read(partial).unwrap(), b"other writer");
+    assert!(src.exists() && !bb.exists());
+}
