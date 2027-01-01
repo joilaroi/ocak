@@ -6169,3 +6169,7 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 }
+
+#[cfg(test)]
+#[path = "disco_review_tests.rs"]
+mod disco_review_tests;
