@@ -27,15 +27,14 @@ impl<T> Shared<T> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Ends the allocations and frees what was not taken (outside the lock: freeing a buffer may wait for the GPU).
+    /// Ends the allocations and frees what was not taken. Under the lock, although freeing a buffer may wait for the
+    /// GPU: a taker that finds the queue empty must find these gone, whoever is freeing them, and would wait anyway.
     fn stop(&self) {
-        let unused = {
-            let mut s = self.lock();
-            s.done = true;
-            std::mem::take(&mut s.ready)
-        };
+        let mut s = self.lock();
+        s.done = true;
+        s.ready.clear();
+        drop(s);
         self.changed.notify_all();
-        drop(unused);
     }
 
     /// Waits for the thread to end, so that a caller that goes on to allocate itself does not do so while the thread
@@ -84,6 +83,16 @@ impl<T: Send + 'static> AllocAhead<T> {
         if switched_off(std::env::var("OCAK_ALLOC_AHEAD").ok().as_deref()) {
             return None;
         }
+        Self::start_on(std::thread::Builder::new(), sizes, limit, alloc)
+    }
+
+    /// `start` on a given thread builder (the tests make the spawn fail).
+    fn start_on(
+        builder: std::thread::Builder,
+        sizes: Vec<u64>,
+        limit: u64,
+        alloc: impl Fn(u64) -> Option<T> + Send + 'static,
+    ) -> Option<Self> {
         let shared = Arc::new(Shared {
             state: Mutex::new(State {
                 ready: VecDeque::new(),
@@ -123,7 +132,7 @@ impl<T: Send + 'static> AllocAhead<T> {
                 sh.changed.notify_all();
             }
         };
-        let thread = std::thread::Builder::new().name("alloc-ahead".into()).spawn(work).ok()?;
+        let thread = builder.name("alloc-ahead".into()).spawn(work).ok()?;
         Some(Self {
             shared,
             thread: Some(thread),
@@ -438,5 +447,63 @@ mod tests {
         }
         drop(g);
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A buffer that takes a while to free.
+    struct Slow(Arc<Count>);
+    impl Drop for Slow {
+        fn drop(&mut self) {
+            std::thread::sleep(Duration::from_millis(150));
+            self.0.live.fetch_sub(1, SeqCst);
+        }
+    }
+
+    /// One taker gives up and is freeing what was ready: another must not be told `None` before that is done.
+    #[test]
+    fn alloc_ahead_none_waits_for_another_takers_frees() {
+        let c = Arc::new(Count::default());
+        let c2 = Arc::clone(&c);
+        let a = AllocAhead::start(vec![8; 2], 64, move |_| {
+            c2.live.fetch_add(1, SeqCst);
+            Some(Slow(Arc::clone(&c2)))
+        })
+        .unwrap();
+        wait_for(|| a.shared.lock().exited);
+        std::thread::scope(|sc| {
+            sc.spawn(|| assert!(a.take(9).is_none()));
+            wait_for(|| a.shared.lock().done && a.shared.lock().ready.is_empty());
+            assert!(a.take(8).is_none());
+            assert_eq!(c.live.load(SeqCst), 0, "None while buffers were still being freed");
+        });
+    }
+
+    #[test]
+    fn alloc_ahead_without_a_thread_allocates_nothing() {
+        let (c, calls) = (Arc::new(Count::default()), Arc::new(AtomicU64::new(0)));
+        let (c2, calls2) = (Arc::clone(&c), Arc::clone(&calls));
+        // A stack no system can reserve.
+        let builder = std::thread::Builder::new().stack_size(1 << (usize::BITS - 2));
+        let count = move |n| {
+            calls2.fetch_add(1, SeqCst);
+            Some(alloc(&c2, n))
+        };
+        assert!(AllocAhead::start_on(builder, vec![8; 4], 64, count).is_none());
+        assert_eq!((c.live.load(SeqCst), calls.load(SeqCst)), (0, 0));
+    }
+
+    /// Dropping is the only cancellation: an allocation in progress is waited for and freed, none is started after.
+    #[test]
+    fn alloc_ahead_drop_waits_for_the_allocation_in_flight() {
+        let (c, calls) = (Arc::new(Count::default()), Arc::new(AtomicU64::new(0)));
+        let (c2, calls2) = (Arc::clone(&c), Arc::clone(&calls));
+        let a = AllocAhead::start(vec![8; 4], 64, move |n| {
+            calls2.fetch_add(1, SeqCst);
+            std::thread::sleep(Duration::from_millis(100));
+            Some(alloc(&c2, n))
+        })
+        .unwrap();
+        wait_for(|| calls.load(SeqCst) == 1);
+        drop(a);
+        assert_eq!((c.live.load(SeqCst), calls.load(SeqCst)), (0, 1));
     }
 }
