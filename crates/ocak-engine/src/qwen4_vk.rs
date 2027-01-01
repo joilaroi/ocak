@@ -891,6 +891,37 @@ fn stage_overlap_bytes(bank: u64, overlap: bool, copy_queue: bool) -> u64 {
     if overlap && copy_queue { bank } else { 0 }
 }
 
+// A second overlap bank cannot be used by a disk-only plan. Try the
+// uncharged budget once, but never silently turn disk into a host plan.
+fn pure_disk_credit(pi: &PlanInputs, charged: u64, overlap: u64, margin: u64) -> Option<(u64, Vec<Place>)> {
+    let budget = charged.checked_add(overlap)?.checked_sub(margin)?;
+    let (trial, slots) = pi.plan(budget);
+    (slots.is_some() && !trial.is_empty() && trial.iter().all(|p| matches!(p, Place::DiskCached(_))))
+        .then_some((budget, trial))
+}
+
+fn disk_stage_budget(planned: u64, live: u64, stage: u64, prepaid: bool) -> u64 {
+    // Admission has charged the first bank in FP32, not in the live free reading.
+    live.saturating_sub(stage).min(if prepaid { planned } else { planned.saturating_sub(stage) })
+}
+
+#[test]
+fn pe_stage_plan_disk_credit_is_conditional() {
+    let mut pi = PlanInputs::new_with_mode(vec![312 << 20; 40], 256, 3500 << 20, DiskCacheMode::Auto, false);
+    pi.cache_off = false;
+    pi.min_slots = 12;
+    let (budget, trial) = pure_disk_credit(&pi, 3622 << 20, 312 << 20, 384 << 20).unwrap();
+    assert_eq!(budget, 3550 << 20);
+    assert_eq!(trial, pi.plan(budget).0);
+    assert!(pure_disk_credit(&pi, u64::MAX, 1, 0).is_none());
+    assert!(pure_disk_credit(&pi, 0, 100, 384).is_none());
+    assert!(pure_disk_credit(&pi, 14 << 30, 312 << 20, 0).is_none());
+    assert_eq!(disk_stage_budget(80, 110, 20, true), 80);
+    assert_eq!(disk_stage_budget(80, 90, 20, true), 70);
+    assert_eq!(disk_stage_budget(80, 110, 20, false), 60);
+    assert_eq!(disk_stage_budget(80, 10, 20, true), 0);
+}
+
 #[test]
 fn pe_stage_plan() {
     let layers = [[1024, 256, 64], [256, 1024, 64], [128, 256, 512]];
@@ -1621,7 +1652,7 @@ impl Qwen4VkExec {
             }
             _ => (Box::new(move |c| raw(c)), Box::new(|_| false)),
         };
-        let room2 = stage2_room(cap);
+        let mut room2 = stage2_room(cap);
         let vram_budget = budget_for(cap);
         let disk_mode = DiskCacheMode::from_env();
         let (free_host, host_reserve) = (crate::gpu_mem::free_gtt(&ctx), crate::gpu_mem::host_reserve(1536));
@@ -1691,11 +1722,17 @@ impl Qwen4VkExec {
         let mut pb_lend = pb_lend;
         let (mut place, _) = pi.plan(vram_budget);
         let uses_disk = place.iter().any(|p| matches!(p, Place::DiskCached(_)));
-        let budget_for: Box<dyn Fn(usize) -> u64 + Send + Sync> = if uses_disk && std::env::var_os("OCAK_QWEN4_VRAM_EXPERTS_MB").is_none() {
-            let inner = budget_for;
-            Box::new(move |c| inner(c).saturating_sub(384 << 20))
+        let disk_margin = if uses_disk && ceiling.is_none() { 384 << 20 } else { 0 };
+        let credit = if polaris && uses_disk && room2 {
+            pure_disk_credit(&pi, vram_budget, stage2_bytes, disk_margin)
+        } else { None };
+        let (budget_for, stage2_room): (Box<dyn Fn(usize) -> u64 + Send + Sync>, Room) = if let Some((budget, trial)) = credit {
+            room2 = false;
+            place = trial;
+            vram_budget = budget;
+            (Box::new(move |c| if c == cap { budget } else { 0 }), Box::new(|_| false))
         } else {
-            budget_for
+            (Box::new(move |c| budget_for(c).saturating_sub(disk_margin)), stage2_room)
         };
         if uses_disk {
             // Borrowing 832 MiB for 3072-token scratch is too tight on 8 GB GPUs, whereas 2048 tokens
@@ -1703,8 +1740,10 @@ impl Qwen4VkExec {
             if std::env::var_os("OCAK_QWEN4_PB_LEND").is_none() {
                 pb_lend = pb_lend.min(2048);
             }
-            vram_budget = budget_for(cap);
-            place = pi.plan(vram_budget).0;
+            if vram_budget != budget_for(cap) {
+                vram_budget = budget_for(cap);
+                place = pi.plan(vram_budget).0;
+            }
         }
         if polaris {
             // The finished placement, before its first allocation, against the budgets it was planned from.
@@ -2257,16 +2296,15 @@ impl Qwen4VkExec {
             return Ok(());
         }
         let need = self.disk_stage_need;
-        let total: u64 = need.iter().sum();
+        let total = crate::placement_cost::stage_bytes(need).ok_or_else(|| EngineError::Backend("disk stage overflow".into()))?;
         let reserve = vram_reserve_bytes();
-        let need_borrow = dgpu_free(&self.ctx).is_some_and(|free| free < total.saturating_add(reserve));
-        if need_borrow {
+        if let Some(free) = dgpu_free(&self.ctx).filter(|&f| f < total.saturating_add(reserve)) {
             let held: u64 = (0..self.gs.place.len()).map(|il| self.held_vram(self.gs.place[il], il)).sum();
-            let live_budget = dgpu_free(&self.ctx).map_or(u64::MAX, |free| {
-                held.saturating_add(free)
-                    .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA))
-            });
-            let budget = self.plan_budget(self.cap).min(live_budget).saturating_sub(total);
+            let live_budget = held.saturating_add(free)
+                .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA));
+            let planned = self.plan_budget(self.cap);
+            let budget = disk_stage_budget(planned, live_budget, total, cfg!(feature = "polaris-fp32"));
+            if budget == planned && held > budget { return Ok(()); }
             let (target, slots) = self.gs.pi.plan(budget);
             let only_caches = slots.is_some()
                 && target.iter().zip(&self.gs.place).all(|(t, c)| match (t, c) {
@@ -2276,21 +2314,24 @@ impl Qwen4VkExec {
             if !only_caches {
                 return Ok(());
             }
-            self.stage_lent = total;
+            self.stage_lent = if cfg!(feature = "polaris-fp32") { planned - budget } else { total };
             if let Err(e) = self.replan(budget) {
                 self.stage_lent = 0;
                 // Without the staging buffers the prompt takes the path of the cached experts.
                 return if e.is_device_lost() { Err(e) } else { Ok(()) };
             }
         }
-        let mk = |bytes: u64| self.ctx.create_device_buffer(bytes.max(16)).map_err(be);
-        match (mk(need[0]), mk(need[1]), mk(need[2])) {
-            (Ok(b0), Ok(b1), Ok(b2)) => {
-                self.stage = Some([b0, b1, b2]);
-            }
-            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
-                eprintln!("ocak: qwen4exp could not allocate on-demand prefill stage ({e}); falling back to cached path");
+        match crate::placement_cost::all_or_none(3, |i| self.ctx.create_device_buffer(need[i].max(16)),
+            ocak_vk::VkError::optional_allocation_failure) {
+            Ok(Some(parts)) => self.stage = Some(parts.try_into().unwrap_or_else(|_| unreachable!())),
+            Ok(None) => {
+                eprintln!("ocak: on-demand stage out of memory; using cached path");
                 self.release_disk_stage()?;
+            }
+            Err(e) => {
+                let cause = be(e);
+                if cause.needs_reload() { return Err(cause); }
+                return Err(cause.after_cleanup(self.release_disk_stage()));
             }
         }
         Ok(())
