@@ -11,8 +11,10 @@
 //! file cache. So there `copy` reads every large enough range from the file, also when it is cached, and only while a
 //! `KeepReaders` lives; otherwise it does nothing. The list of mapped files also serves `release_mapped`.
 
-/// What `copy` did, summed over the process since it started. Copies it never looks at (small, not from a model file,
-/// switched off) are not counted. Compare two snapshots to measure one load.
+/// What `copy` did, summed over the process since it started. Fields are read one by one: a snapshot taken while copies
+/// run can fall between them, and two measurement windows that overlap both count a copy that falls in the overlap.
+/// Copies it never looks at (small, not from a model file, switched off) are not counted. Compare two snapshots to
+/// measure one load.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Stats {
     /// Copies `copy` did itself, and their bytes.
@@ -85,6 +87,20 @@ mod count {
         }
     }
 }
+
+/// The builder of the extra reader threads; the tests can make every spawn fail.
+#[cfg(any(target_os = "linux", windows))]
+fn reader_thread() -> std::thread::Builder {
+    let builder = std::thread::Builder::new();
+    // A stack no system can reserve.
+    #[cfg(test)]
+    if NO_THREADS.load(std::sync::atomic::Ordering::Relaxed) {
+        return builder.stack_size(1 << (usize::BITS - 2));
+    }
+    builder
+}
+#[cfg(test)]
+static NO_THREADS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The counters of `copy` so far; all zero where it does nothing.
 #[allow(clippy::needless_update)]
@@ -248,7 +264,7 @@ mod imp {
         true
     }
 
-    /// See `super::copy`.
+    /// See `super::copy`. Synchronous and not cancellable: it returns only once every reader has stopped.
     pub unsafe fn copy(src: *const u8, dst: *mut u8, n: usize) -> bool {
         if n < CHUNK / 2 {
             return false;
@@ -298,7 +314,7 @@ mod imp {
         std::thread::scope(|sc| {
             for _ in 1..THREADS.min(parts.len()) {
                 // Without another thread those that run take all the parts.
-                if std::thread::Builder::new().spawn_scoped(sc, work).is_err() {
+                if super::reader_thread().spawn_scoped(sc, work).is_err() {
                     break;
                 }
             }
@@ -544,7 +560,7 @@ mod imp {
         }
     }
 
-    /// See `super::copy`.
+    /// See `super::copy`. Synchronous and not cancellable: it returns only once every reader has stopped.
     pub unsafe fn copy(src: *const u8, dst: *mut u8, n: usize) -> bool {
         if n < CHUNK / 2 || KEEP.load(Ordering::SeqCst) == 0 || setting() == "0" {
             return false;
@@ -595,7 +611,7 @@ mod imp {
         std::thread::scope(|sc| {
             for _ in 1..THREADS.min(parts.len()) {
                 // Without another thread those that run take all the parts.
-                if std::thread::Builder::new().spawn_scoped(sc, work).is_err() {
+                if super::reader_thread().spawn_scoped(sc, work).is_err() {
                     break;
                 }
             }
@@ -785,6 +801,34 @@ mod tests {
         drop(reg);
         std::fs::remove_file(&long).unwrap();
         std::fs::remove_file(&short).unwrap();
+    }
+
+    /// With no thread to spare the calling one reads every part: same bytes, nothing left behind.
+    #[test]
+    fn cold_read_without_extra_threads_reads_everything() {
+        assert!(reader_thread().spawn(|| ()).is_ok());
+        let path = std::env::temp_dir().join(format!("ocak-coldread-alone-{}", std::process::id()));
+        let data: Vec<u8> = (0..(9u32 << 20)).map(|i| (i.wrapping_mul(2654435761) >> 11) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        // SAFETY: an open descriptor.
+        unsafe {
+            libc::fsync(file.as_raw_fd());
+            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+        }
+        let reg = Registration::new(&map, std::fs::File::open(&path).unwrap());
+        NO_THREADS.store(true, std::sync::atomic::Ordering::Relaxed);
+        let refused = reader_thread().spawn(|| ()).is_err();
+        let mut out = vec![0u8; data.len()];
+        // SAFETY: both ranges are valid for this length.
+        let done = unsafe { copy(map.as_ptr(), out.as_mut_ptr(), out.len()) };
+        NO_THREADS.store(false, std::sync::atomic::Ordering::Relaxed);
+        assert!(refused);
+        assert!(!done || out == data);
+        eprintln!("without extra threads: read from the file = {done}");
+        drop(reg);
+        std::fs::remove_file(&path).unwrap();
     }
 }
 
