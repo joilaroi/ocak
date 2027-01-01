@@ -180,6 +180,30 @@ pub struct ExpertCache {
     pub slots: u32,
 }
 
+/// The driver or the load-time allocation window refusing a part: either way the layer does without its cache.
+/// A lost or retired device and every other failure keep their cause.
+#[cfg(feature = "vulkan")]
+fn cache_refused(e: &ocak_vk::VkError) -> bool {
+    e.optional_allocation_failure() || matches!(e, ocak_vk::VkError::InvalidCopy(WINDOW_REFUSAL))
+}
+
+/// The message `VkContext` gives when the transition window has no room left (see `pe_window_refusal_message`).
+#[cfg(feature = "vulkan")]
+const WINDOW_REFUSAL: &str = "heap transition limit";
+
+#[cfg(all(test, feature = "vulkan"))]
+#[test]
+fn pe_window_refusal_message() {
+    use ocak_vk::VkError as E;
+    // `VkError` has no variant of its own for the window: fail here if the allocator's wording changes.
+    let raised = format!("InvalidCopy(\"{WINDOW_REFUSAL}\"))?");
+    assert!(include_str!("../../ocak-vk/src/context.rs").contains(&raised));
+    assert!(cache_refused(&E::InvalidCopy(WINDOW_REFUSAL)));
+    assert!(!cache_refused(&E::InvalidCopy("memory transition busy")));
+    assert!(!cache_refused(&E::InvalidCopy("buffer padding overflow")));
+    assert!(!cache_refused(&E::NoMemoryType));
+}
+
 #[cfg(feature = "vulkan")]
 impl ExpertCache {
     /// `slice_bytes[i]` is the per-expert size of tensor `i` (a multiple of 16). At most `MAX_SLOTS` of `slots` are used.
@@ -217,7 +241,7 @@ impl ExpertCache {
         let Some(mut bufs) = crate::placement_cost::all_or_none(
             sizes.len(),
             |i| ctx.create_device_buffer(sizes[i]),
-            ocak_vk::VkError::optional_allocation_failure,
+            cache_refused,
         )?
         else {
             return Ok(None);
@@ -653,4 +677,31 @@ fn pe_disk_receipt() {
         assert!(checked_misses(w, 2, 8, 2).is_err());
     }
     assert_eq!(checked_misses(&[2,0,1,3,0], 2, 8, 2).unwrap(), 2);
+}
+
+/// Real allocator and transition window on whatever Vulkan device is present (a software driver is enough).
+#[cfg(all(test, feature = "vulkan"))]
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn pe_window_refusal_means_no_cache() {
+    const MIB: u64 = 1 << 20;
+    let ctx = ocak_vk::VkContext::new().unwrap();
+    let (_, total, budget, used) = ctx.local_heap_budget().expect("memory budget extension");
+    let room = budget.min(total) - used;
+    let slice = [MIB; 3]; // 8 slots: three parts of 8 MiB, then the state
+    for allowance in [0, 4, 12, 20] {
+        let _window = ctx.allocation_window(room - allowance * MIB, None).unwrap();
+        let got = ExpertCache::try_new(&ctx, &slice, 256, 8);
+        assert!(matches!(got, Ok(None)), "allowance {allowance} MiB: {:?}", got.err().map(|e| e.to_string()));
+        ctx.check_health().unwrap();
+    }
+    {
+        // Debits of the parts already made are not returned, and the window is still enforced.
+        let _window = ctx.allocation_window(room - 20 * MIB, None).unwrap();
+        assert!(ExpertCache::try_new(&ctx, &slice, 256, 8).unwrap().is_none());
+        assert!(ctx.create_device_buffer(8 * MIB).is_err());
+        assert!(ctx.create_device_buffer(2 * MIB).is_ok());
+    }
+    let _window = ctx.allocation_window(room - 64 * MIB, None).unwrap();
+    assert_eq!(ExpertCache::try_new(&ctx, &slice, 256, 8).unwrap().expect("fits").slots, 8);
 }
