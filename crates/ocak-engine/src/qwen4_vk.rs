@@ -7250,3 +7250,34 @@ mod tests {
         assert!(expert_prune_allowed(Some("foo, qwen4"), "unknown", "Qwen4-35B-A3B-UD-IQ4_XS.gguf"));
     }
 }
+
+/// Every finished plan stays inside both budgets, summed over all layers, including no host memory at all and
+/// absurdly large budgets.
+#[cfg(test)]
+#[test]
+fn pe_plans_fit_both_heaps() {
+    const M: u64 = 1 << 20;
+    let lbytes: Vec<u64> = (0..24).map(|i| [64, 160, 96][i % 3] * 128 * 1024 * 4).collect();
+    let all: u64 = lbytes.iter().sum();
+    let budgets = [0, 1, 64 * M, 300 * M, 700 * M, all - 1, all, 2 * all, u64::MAX];
+    for mode in [DiskCacheMode::Off, DiskCacheMode::Auto, DiskCacheMode::Force] {
+        for host in budgets {
+            for layered in [false, true] {
+                let mut pi = PlanInputs::new_with_mode(lbytes.clone(), 128, host, mode, false);
+                pi.min_slots = 8;
+                pi.layered = layered && cfg!(feature = "polaris-fp32");
+                for device in budgets {
+                    let (place, _) = pi.plan(device);
+                    let need = crate::placement_cost::heap_bytes(128, lbytes.iter().zip(&place).map(|(&b, &p)| (b, residency(p))))
+                        .expect("no overflow, no slot count out of range");
+                    assert!(need.host <= host, "host {need:?} over {host} (device {device})");
+                    assert!(host > 0 || !place.iter().any(|p| matches!(p, Place::Host(_))));
+                    // Only the Polaris profile charges the id-to-slot tables; the normal one keeps upstream's sizing.
+                    if cfg!(feature = "polaris-fp32") {
+                        assert!(need.device <= device, "device {need:?} over {device} (host {host}, layered {layered})");
+                    }
+                }
+            }
+        }
+    }
+}

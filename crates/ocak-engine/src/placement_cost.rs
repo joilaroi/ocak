@@ -327,3 +327,54 @@ fn optional_parts_keep_the_first_fatal_cause() {
     }
     assert_eq!(all_or_none(3, Ok::<usize, ()>, |_| false), Ok(Some(vec![0, 1, 2])));
 }
+
+/// SYNTHETIC report, not a measurement: LRU hit rate of each layer's cache under the same seeded, skewed expert
+/// ids for both placements. Run with `--ignored --nocapture`.
+#[cfg(test)]
+#[test]
+#[ignore = "report only"]
+fn pe_synthetic_hits_per_mib() {
+    let sizes: Vec<u64> = (0..12).map(|i| [64u64, 160, 96][i % 3] * (128 << 20) / 64).collect();
+    let (experts, min) = (128usize, 8usize);
+    let payloads: Vec<u64> = sizes.iter().map(|&b| b / experts as u64).collect();
+    let largest = *payloads.iter().max().unwrap();
+    for room in [1u64 << 30, 2 << 30, 3 << 30] {
+        let uniform = uniform_slots(room, sizes.len(), experts, largest);
+        for (name, slots) in [("uniform", vec![uniform; sizes.len()]), ("layered", layered_slots(room, experts, &payloads).unwrap())] {
+            if slots.iter().any(|&s| s < min) {
+                println!("room={} MiB {name}: refused", room >> 20);
+                continue;
+            }
+            let (mut seed, mut hits, mut total, mut missed) = (0x2545_f491_4f6c_dd1du64, 0u64, 0u64, 0u64);
+            for (il, &s) in slots.iter().enumerate() {
+                let mut lru = std::collections::VecDeque::new();
+                for _ in 0..20_000 {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                    let id = (u * u * u * experts as f64) as usize;
+                    total += 1;
+                    match lru.iter().position(|&x| x == id) {
+                        Some(at) => {
+                            hits += 1;
+                            lru.remove(at);
+                        }
+                        None => {
+                            missed += sizes[il] / experts as u64;
+                            if lru.len() == s {
+                                lru.pop_front();
+                            }
+                        }
+                    }
+                    lru.push_back(id);
+                }
+            }
+            let used = heap_bytes(experts, sizes.iter().zip(&slots).map(|(&b, &s)| (b, Residency::Disk(s)))).unwrap().device;
+            let rate = hits as f64 / total as f64;
+            println!("room={} MiB {name}: used={} MiB slots={:?}..{:?} hit={:.4} missed={} MiB hit_pct_per_GiB={:.2}",
+                room >> 20, used >> 20, slots.iter().min().unwrap(), slots.iter().max().unwrap(), rate, missed >> 20,
+                100.0 * rate / (used as f64 / (1u64 << 30) as f64));
+        }
+    }
+}
