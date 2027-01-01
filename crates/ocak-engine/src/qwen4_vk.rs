@@ -2405,8 +2405,11 @@ impl Qwen4VkExec {
                 "ocak: qwen4exp could not lend {} MiB of expert cache to {big}-token prefill chunks: {e}",
                 total_extra >> 20
             );
-            self.unlend(false)?;
-            return Ok(false);
+            // Refused but clean: go on without the loan. Otherwise the refusal stays the cause.
+            match self.unlend(false) {
+                Ok(()) if !e.is_device_lost() => return Ok(false),
+                cleanup => return Err(e.after_cleanup(cleanup)),
+            }
         }
         if std::env::var_os("OCAK_QWEN4_PROF").is_some() {
             eprintln!(
@@ -3758,6 +3761,21 @@ impl Qwen4VkExec {
     }
 
     /// Allocates the speculative-verify state (rollback snapshots, per-row logits) for up to `cap` drafted tokens.
+    /// Whether `n` tokens can be verified now. A lost device is an error, not "verify unavailable".
+    fn verify_ready(&mut self, n: usize) -> Result<bool, EngineError> {
+        if cfg!(feature = "polaris-fp32") || !(2..=self.ver_cap + 1).contains(&n) {
+            return Ok(false);
+        }
+        match self.ensure_ver(self.ver_cap) {
+            Ok(()) => Ok(true),
+            Err(e) if e.is_device_lost() => Err(e),
+            Err(e) => {
+                eprintln!("ocak: qwen4exp: no verify state ({e})");
+                Ok(false)
+            }
+        }
+    }
+
     fn ensure_ver(&mut self, cap: usize) -> Result<(), EngineError> {
         if self.ver.as_ref().is_some_and(|v| v.cap >= cap) {
             return Ok(());
@@ -3797,7 +3815,7 @@ impl Qwen4VkExec {
 
     /// `rows` as for `run_from`.
     fn verify_from(&mut self, tokens: &[u32], rows: Option<&[f32]>, pos0: usize, logits: bool) -> Result<bool, EngineError> {
-        if !self.can_verify(tokens.len()) {
+        if !self.verify_ready(tokens.len())? {
             return Ok(false);
         }
         let inputs = self.text_inputs(tokens, rows, pos0)?;
@@ -6322,7 +6340,10 @@ impl Executor for Qwen4VkExec {
         }
         // No short call follows a prompt that ended early, so the lent VRAM goes back here.
         if lent && at < total {
-            self.unlend(false)?;
+            match r {
+                Err(e) => return Err(e.after_cleanup(self.unlend(false))),
+                Ok(()) => self.unlend(false)?,
+            }
         }
         r.map(|()| (at, rows))
     }
@@ -6483,8 +6504,7 @@ impl Part for Qwen4VkExec {
     }
 
     fn can_verify(&mut self, n: usize) -> bool {
-        if cfg!(feature = "polaris-fp32") { return false; }
-        (2..=self.ver_cap + 1).contains(&n) && self.ensure_ver(self.ver_cap).is_ok()
+        self.verify_ready(n).unwrap_or(false)
     }
 
     fn check_image(&self, embds: &[&[f32]], _deepstack: &[Vec<&[f32]>], rope: &[[i32; 3]]) -> Result<(), EngineError> {
