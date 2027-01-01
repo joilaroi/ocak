@@ -2,7 +2,7 @@
 //! Concurrent requests targeting the same active pure-attention native model are dynamically
 //! admitted into the active slot pool and decoded together via `NativeEngine::step_slots`
 //! (`forward_multi_slot`) in a single batched Vulkan submit per decode step.
-use crate::state::ActiveNative;
+use crate::state::{ActiveNative, Reload};
 use crate::AppState;
 use ocak_engine::{ActiveSlot, GenRequest, GenResult, Generated, NativeEngine, PendingSlot, TokenLogprob};
 use std::collections::VecDeque;
@@ -59,8 +59,8 @@ fn send_logprobs(tx: &Option<mpsc::UnboundedSender<TokenLogprob>>, all: &[TokenL
     }
 }
 
-/// The GPU went away: the caller drops the engine. Holds the request, whether nothing of its answer was sent yet, and the error.
-struct DeviceLost(Box<BatchJob>, bool, String);
+/// The instance cannot be reused: the caller drops the engine. Holds the request, whether nothing of its answer was sent yet, and the error.
+struct Retirement(Box<BatchJob>, bool, String, bool);
 
 /// A request being decoded in a slot.
 struct LiveJob {
@@ -147,8 +147,8 @@ impl BatchCoordinator {
 
     /// Drops the engine after a lost GPU. When it was lost for want of memory, the next load leaves more free, and the
     /// requests whose answer had not begun (`true`) go back to the head of the queue. The others get the error.
-    fn recover(&self, st: &AppState, guard: &mut Option<ActiveNative>, model: &str, jobs: Vec<(BatchJob, bool)>, msg: &str) {
-        let was_short = st.forget_native_after_device_loss(guard, model);
+    fn recover(&self, st: &AppState, guard: &mut Option<ActiveNative>, model: &str, jobs: Vec<(BatchJob, bool)>, msg: &str, lost: bool) {
+        let was_short = st.discard_native(guard, model, lost);
         let retry = was_short && jobs.iter().any(|(j, fresh)| *fresh && !j.done_tx.is_closed()) && self.claim_retry();
         let (again, failed): (Vec<_>, Vec<_>) = jobs.into_iter().partition(|(_, fresh)| retry && *fresh);
         for (job, _) in failed {
@@ -199,19 +199,19 @@ impl BatchCoordinator {
         !self.steps.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Runs the waiting steps. True when the GPU was lost: the engine has to go.
-    fn run_steps(&self, st: &AppState, active: Option<&mut ActiveNative>) -> bool {
+    /// Runs the waiting steps. Return the first failure requiring retirement.
+    fn run_steps(&self, st: &AppState, active: Option<&mut ActiveNative>) -> Option<ocak_engine::EngineError> {
         let mut active = active;
         loop {
             let next = self.steps.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-            let Some((model, step)) = next else { return false };
+            let (model, step) = next?;
             let Some(a) = active.as_deref_mut().filter(|a| a.id == model) else {
                 continue;
             };
-            let lost = step(&mut a.engine).is_err_and(|e| e.is_device_lost());
+            let failed = step(&mut a.engine).err().filter(|e| e.needs_reload());
             st.governor.blocking_lock().touch(&model, Instant::now());
-            if lost {
-                return true;
+            if failed.is_some() {
+                return failed;
             }
         }
     }
@@ -242,7 +242,7 @@ impl BatchCoordinator {
         hand_over: bool,
         (greq, mut token_tx, lp_tx, mut lp_sent, done_tx): JobParts,
         slot: Option<ActiveSlot>,
-    ) -> Result<Option<LiveJob>, DeviceLost> {
+    ) -> Result<Option<LiveJob>, Retirement> {
         // A resumed answer may have been streamed in part.
         let mut fresh = token_tx.is_none() || slot.is_none();
         let on_chunk = |_: u32, piece: &str, lps: &[TokenLogprob]| {
@@ -295,7 +295,7 @@ impl BatchCoordinator {
             st.prompt_tokens_total
                 .fetch_add((gr.timings.prompt_n + gr.timings.cache_n) as u64, Ordering::Relaxed);
         }
-        if let Some(e) = res.as_ref().err().filter(|e| e.is_device_lost()) {
+        if let Some(e) = res.as_ref().err().filter(|e| e.needs_reload()) {
             let job = BatchJob {
                 model_id: model.to_string(),
                 greq,
@@ -303,7 +303,7 @@ impl BatchCoordinator {
                 lp_tx,
                 done_tx,
             };
-            return Err(DeviceLost(Box::new(job), fresh && lp_sent == 0, e.to_string()));
+            return Err(Retirement(Box::new(job), fresh && lp_sent == 0, e.to_string(), e.is_device_lost()));
         }
         if let Ok(gr) = &res {
             send_logprobs(&lp_tx, &gr.logprobs, &mut lp_sent);
@@ -399,7 +399,7 @@ impl BatchCoordinator {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| active.engine.release_idle_context()));
                 let Ok(result) = result else {
                     tracing::error!(model = %id, "ocak: idle shrink panicked; discarding engine");
-                    st.forget_native_after_device_loss(&mut guard, &id);
+                    st.discard_native(&mut guard, &id, false);
                     return;
                 };
                 match result {
@@ -407,8 +407,8 @@ impl BatchCoordinator {
                         model = %id, capacity = active.engine.kv_capacity(), "ocak: idle context released after grace"
                     ),
                     Ok(false) => return,
-                    Err(e) if e.is_device_lost() => {
-                        st.forget_native_after_device_loss(&mut guard, &id);
+                    Err(e) if e.needs_reload() => {
+                        st.discard_native(&mut guard, &id, e.is_device_lost());
                         return;
                     }
                     Err(e) => tracing::warn!(model = %id, error = %e, "ocak: idle context release failed"),
@@ -442,7 +442,7 @@ impl BatchCoordinator {
                             let id = a.id.clone();
                             // A second panic while unwinding would abort the process.
                             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(a)));
-                            self.1.forget_native_after_device_loss(&mut g, &id);
+                            self.1.discard_native(&mut g, &id, false);
                         }
                     }
                     self.0.store(false, Ordering::Release);
@@ -462,9 +462,9 @@ impl BatchCoordinator {
         'serve: loop {
             if self.step_waiting() {
                 let mut guard = st.native.blocking_lock();
-                if self.run_steps(&st, guard.as_mut()) {
+                if let Some(e) = self.run_steps(&st, guard.as_mut()) {
                     if let Some(id) = guard.as_ref().map(|a| a.id.clone()) {
-                        st.forget_native_after_device_loss(&mut guard, &id);
+                        st.discard_native(&mut guard, &id, e.is_device_lost());
                     }
                 }
             }
@@ -561,8 +561,8 @@ impl BatchCoordinator {
                         st.governor.blocking_lock().touch(&target_model, Instant::now());
                         continue;
                     }
-                    Err(DeviceLost(job, fresh, msg)) => {
-                        self.recover(&st, &mut guard, &target_model, vec![(*job, fresh)], &msg);
+                    Err(Retirement(job, fresh, msg, lost)) => {
+                        self.recover(&st, &mut guard, &target_model, vec![(*job, fresh)], &msg, lost);
                         continue;
                     }
                 }
@@ -576,8 +576,8 @@ impl BatchCoordinator {
                         lp_sent: 0,
                         done_tx: first_job.done_tx,
                     }),
-                    Err(e) if e.is_device_lost() => {
-                        self.recover(&st, &mut guard, &target_model, vec![(first_job, true)], &e.to_string());
+                    Err(e) if e.needs_reload() => {
+                        self.recover(&st, &mut guard, &target_model, vec![(first_job, true)], &e.to_string(), e.is_device_lost());
                         continue;
                     }
                     Err(e) => {
@@ -591,8 +591,18 @@ impl BatchCoordinator {
             let mut pending: Vec<PendingJob> = Vec::new();
             let mut busy_at: Option<usize> = None;
             while !live.is_empty() || !pending.is_empty() {
-                // After a lost GPU the next decode step fails too and cleans up.
-                self.run_steps(&st, Some(&mut *active));
+                // A failed restore need not fail the next dispatch. Never wait for another
+                // token, park an uncertain slot, or replay a partially delivered request.
+                macro_rules! discard_batch {
+                    ($e:expr) => {{
+                        let msg = $e.to_string();
+                        for job in live.drain(..) { let _ = job.done_tx.send(Err(msg.clone())); }
+                        for pj in pending.drain(..) { let _ = pj.done_tx.send(Err(msg.clone())); }
+                        st.discard_native(&mut guard, &target_model, $e.is_device_lost());
+                        continue 'serve;
+                    }};
+                }
+                if let Some(e) = self.run_steps(&st, Some(&mut *active)) { discard_batch!(e); }
                 if self.closing() {
                     for pj in pending.drain(..) {
                         active.engine.abort_pending(pj.slot);
@@ -669,9 +679,7 @@ impl BatchCoordinator {
                             }
                             Err(e) => {
                                 let _ = done_tx.send(Err(e.to_string()));
-                                if e.is_device_lost() {
-                                    break;
-                                }
+                                if e.needs_reload() { discard_batch!(e); }
                             }
                         }
                         continue;
@@ -710,11 +718,7 @@ impl BatchCoordinator {
                         }
                         Err(e) => {
                             let _ = done_tx.send(Err(e.to_string()));
-                            if e.is_device_lost() {
-                                // Stop admitting: the next decode step fails with the same loss and
-                                // runs the shared recovery (forget the engine, fail every live job).
-                                break;
-                            }
+                            if e.needs_reload() { discard_batch!(e); }
                         }
                     }
                 }
@@ -731,8 +735,8 @@ impl BatchCoordinator {
                         match self.run_solo(&st, &mut active.engine, &target_model, hand_over, parts, Some(lj.slot)) {
                             Ok(Some(job)) => live.push(job),
                             Ok(None) => {}
-                            Err(DeviceLost(job, fresh, msg)) => {
-                                self.recover(&st, &mut guard, &target_model, vec![(*job, fresh)], &msg);
+                            Err(Retirement(job, fresh, msg, lost)) => {
+                                self.recover(&st, &mut guard, &target_model, vec![(*job, fresh)], &msg, lost);
                                 continue 'serve;
                             }
                         }
@@ -771,25 +775,14 @@ impl BatchCoordinator {
                                     }),
                                     Err(e) => {
                                         let _ = done_tx.send(Err(e.to_string()));
-                                        if e.is_device_lost() {
-                                            let msg = e.to_string();
-                                            for pj in pending.drain(..) {
-                                                active.engine.abort_pending(pj.slot);
-                                                let _ = pj.done_tx.send(Err(msg.clone()));
-                                            }
-                                            if live.is_empty() {
-                                                st.forget_native_after_device_loss(&mut guard, &target_model);
-                                                continue 'serve;
-                                            }
-                                            // Live slots remain: their next decode step fails with the same
-                                            // loss and runs the shared recovery.
-                                        }
+                                        if e.needs_reload() { discard_batch!(e); }
                                     }
                                 }
                             }
                             Err(e) => {
                                 let msg = e.to_string();
-                                let lost = e.is_device_lost();
+                                if e.needs_reload() && !live.is_empty() { discard_batch!(e); }
+                                let lost = e.needs_reload();
                                 // A failed evaluation may have left the executor inconsistent: fail this
                                 // request, and on device loss every other pending one too.
                                 let failed: Vec<PendingJob> = if lost {
@@ -810,7 +803,7 @@ impl BatchCoordinator {
                                 }
                                 if lost && live.is_empty() {
                                     let jobs = jobs.into_iter().map(|j| (j, true)).collect();
-                                    self.recover(&st, &mut guard, &target_model, jobs, &msg);
+                                    self.recover(&st, &mut guard, &target_model, jobs, &msg, e.is_device_lost());
                                     continue 'serve;
                                 }
                                 for job in jobs {
@@ -902,7 +895,7 @@ impl BatchCoordinator {
                             ));
                         };
                         for (slot, (tx, done_tx, lp_tx, _n, greq)) in slots_tmp.into_iter().zip(metas) {
-                            let _ = active.engine.close_slot(slot);
+                            if !e.needs_reload() { let _ = active.engine.close_slot(slot); }
                             // A streamed answer has most likely begun.
                             add(tx.is_none(), greq, tx, lp_tx, done_tx);
                         }
@@ -910,8 +903,8 @@ impl BatchCoordinator {
                             active.engine.abort_pending(pj.slot);
                             add(true, pj.greq, pj.token_tx, pj.lp_tx, pj.done_tx);
                         }
-                        if e.is_device_lost() {
-                            self.recover(&st, &mut guard, &target_model, jobs, &msg);
+                        if e.needs_reload() {
+                            self.recover(&st, &mut guard, &target_model, jobs, &msg, e.is_device_lost());
                             continue 'serve;
                         }
                         for (job, _) in jobs {

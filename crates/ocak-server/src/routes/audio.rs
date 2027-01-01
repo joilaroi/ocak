@@ -227,9 +227,9 @@ pub(crate) async fn audio_transcriptions(State(st): State<Arc<AppState>>, body: 
             }
             Err(e) => {
                 let msg = e.to_string();
-                if e.is_device_lost() {
+                if crate::state::Reload::needs_reload(&e) {
                     // Dead device: drop the ASR engine so the next request reloads it.
-                    tracing::error!(model = %model_id, "GPU device lost in ASR; it reloads on the next request");
+                    tracing::error!(model = %model_id, "ASR engine retired; it reloads on the next request");
                     *guard = None;
                     st_c.governor
                         .blocking_lock()

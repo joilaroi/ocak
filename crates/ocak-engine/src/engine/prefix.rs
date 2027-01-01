@@ -769,7 +769,7 @@ mod polaris_i4_restore {
         for cause in ["ERROR_OUT_OF_DEVICE_MEMORY", "ERROR_DEVICE_LOST"] {
             let mut bad = Restores(Some(cause), vec![]);
             let e = restore_rows(&mut bad, 1).unwrap_err();
-            assert!(e.is_device_lost() && e.to_string().contains(cause), "{e}");
+            assert!(e.needs_reload() && e.to_string().contains(cause), "{e}");
             assert_eq!(bad.1, [1]);
         }
     }

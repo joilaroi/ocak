@@ -701,7 +701,7 @@ impl AppState {
                 tokio::task::spawn_blocking(move || {
                     let bad = |e: String| (StatusCode::BAD_REQUEST, e);
                     let failed = |e: ocak_engine::EngineError| {
-                        if e.is_device_lost() {
+                        if e.needs_reload() {
                             lost_in.store(true, Ordering::Relaxed);
                         }
                         (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
@@ -735,7 +735,7 @@ impl AppState {
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             if lost.load(Ordering::Relaxed) {
                 // The encoder's device is dead: drop it so the next image request loads a fresh one.
-                tracing::error!(model = %entry.id, "GPU device lost in the vision encoder; it reloads on the next image request");
+                tracing::error!(model = %entry.id, "Vision encoder retired; it reloads on the next image request");
                 if let Some(old) = self.vision.lock().await.take() {
                     let _ = tokio::task::spawn_blocking(move || drop(old)).await;
                 }
@@ -1217,12 +1217,10 @@ impl AppState {
         self.templates.read().unwrap().get(id).map_or(0, |t| t.max_ctx)
     }
 
-    /// The GPU device was lost (driver reset): drop the loaded engine so the next request reloads
-    /// the model on a fresh device instead of failing forever. Called from the batcher thread. True when the GPU had run
-    /// out of host memory: the next load leaves more of it free.
-    pub(crate) fn forget_native_after_device_loss(&self, guard: &mut Option<ActiveNative>, id: &str) -> bool {
-        tracing::error!(model = %id, "GPU device lost; unloading the model, it reloads on the next request");
-        let was_short = ocak_engine::gpu_mem::note_device_lost(); // reads the memory use, so before the engine is dropped
+    /// Only driver loss may change the RAM heuristic or trigger an automatic retry.
+    pub(crate) fn discard_native(&self, guard: &mut Option<ActiveNative>, id: &str, device_lost: bool) -> bool {
+        tracing::error!(model = %id, device_lost, "engine retired; unloading the model");
+        let was_short = device_lost && ocak_engine::gpu_mem::note_device_lost();
         *guard = None;
         *self.active_meta.write().unwrap() = None;
         *self.active_status_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1326,8 +1324,8 @@ impl AppState {
             return Err(format!("model mismatch: requested '{id}' but '{}' is loaded", active.id));
         }
         let out = f(&mut active.engine).map_err(|e| {
-            if e.is_device_lost() {
-                self.forget_native_after_device_loss(&mut guard, id);
+            if e.needs_reload() {
+                self.discard_native(&mut guard, id, e.is_device_lost());
             }
             e.to_string()
         });
@@ -2008,5 +2006,30 @@ mod tests {
         assert_eq!(state.governor.lock().await.cfg.vram_total_bytes, 16 * GIB);
         assert!(state.telemetry_cache.lock().unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// Keep the server policy private. No change to HTTP errors or EngineError's public variants.
+pub(crate) trait Reload {
+    fn needs_reload(&self) -> bool;
+}
+impl Reload for ocak_engine::EngineError {
+    fn needs_reload(&self) -> bool {
+        self.is_device_lost() || matches!(self, Self::Backend(m)
+            if m.contains("vulkan context retired:") || m.contains("instance retired:"))
+    }
+}
+
+#[test]
+fn pe_reload_policy() {
+    use ocak_engine::EngineError::Backend;
+    for (msg, reload, lost) in [
+        ("vulkan context retired: incomplete expert cache fill", true, false),
+        ("instance retired: sequence restore unproven", true, false),
+        ("ERROR_OUT_OF_DEVICE_MEMORY", false, false),
+        ("vulkan context retired: ERROR_DEVICE_LOST", true, true),
+    ] {
+        let e = Backend(msg.into());
+        assert_eq!((e.needs_reload(), e.is_device_lost()), (reload, lost));
     }
 }

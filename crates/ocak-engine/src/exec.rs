@@ -27,12 +27,14 @@ pub enum EngineError {
 pub const NO_TOKEN: u32 = u32::MAX;
 
 impl EngineError {
-    /// True when the GPU device (or the driver context) is gone: after a driver reset every further
-    /// call on the same device fails, so the engine must be dropped and reloaded.
-    /// A restore that did not happen leaves the sequence in an unknown state, so the instance is retired (see
-    /// `is_device_lost`). A lost device is returned as it is.
+    pub(crate) fn needs_reload(&self) -> bool {
+        self.is_device_lost() || matches!(self, Self::Backend(m)
+            if m.contains("vulkan context retired:") || m.contains("instance retired:"))
+    }
+
+    /// A failed restore makes the sequence unsafe to reuse, even with a healthy GPU.
     pub(crate) fn unproven_restore(cause: EngineError) -> EngineError {
-        if cause.is_device_lost() {
+        if cause.needs_reload() {
             cause
         } else {
             EngineError::Backend(format!("instance retired: sequence restore unproven: {cause}"))
@@ -44,7 +46,7 @@ impl EngineError {
     pub(crate) fn after_cleanup(self, cleanup: Result<(), EngineError>) -> EngineError {
         let Err(also) = cleanup else { return self };
         eprintln!("ocak: cleanup after a failure also failed: {also}");
-        if also.is_device_lost() && !self.is_device_lost() {
+        if (also.is_device_lost() && !self.is_device_lost()) || (also.needs_reload() && !self.needs_reload()) {
             EngineError::Backend(format!("{self}; cleanup also failed: {also}"))
         } else {
             self
@@ -52,8 +54,7 @@ impl EngineError {
     }
 
     pub fn is_device_lost(&self) -> bool {
-        const MARKERS: [&str; 10] = [
-            "vulkan context retired:",
+        const MARKERS: [&str; 8] = [
             "ERROR_DEVICE_LOST",
             "ERROR_INITIALIZATION_FAILED",
             "unspecified launch failure",
@@ -62,8 +63,6 @@ impl EngineError {
             "hipErrorIllegalAddress",
             "hipErrorNoDevice",
             "device lost",
-            // Not a lost device, but the engine must be dropped and reloaded all the same.
-            "instance retired:",
         ];
         matches!(self, EngineError::Backend(m) if MARKERS.iter().any(|k| m.contains(k)))
     }
@@ -687,7 +686,10 @@ mod tests {
 
 #[test]
 fn polaris_i1_retired_requires_reload() {
-    assert!(EngineError::Backend("vulkan context retired: invalid numerical decision".into()).is_device_lost());
+    for reason in ["invalid numerical decision", "incomplete expert cache fill"] {
+        let e = EngineError::Backend(format!("vulkan context retired: {reason}"));
+        assert!(e.needs_reload() && !e.is_device_lost());
+    }
     assert!(!EngineError::Backend("ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
 }
 
@@ -702,7 +704,7 @@ mod polaris_i4_errors {
     #[test]
     fn an_unproven_restore_retires_and_keeps_its_cause() {
         let e = EngineError::unproven_restore(backend("out of memory"));
-        assert!(e.is_device_lost() && e.to_string().contains("out of memory"));
+        assert!(e.needs_reload() && !e.is_device_lost() && e.to_string().contains("out of memory"));
         let lost = EngineError::unproven_restore(backend("device lost"));
         assert_eq!(lost.to_string(), backend("device lost").to_string());
     }

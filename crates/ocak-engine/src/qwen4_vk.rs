@@ -2407,7 +2407,7 @@ impl Qwen4VkExec {
             );
             // Refused but clean: go on without the loan. Otherwise the refusal stays the cause.
             match self.unlend(false) {
-                Ok(()) if !e.is_device_lost() => return Ok(false),
+                Ok(()) if !e.needs_reload() => return Ok(false),
                 cleanup => return Err(e.after_cleanup(cleanup)),
             }
         }
@@ -3768,7 +3768,7 @@ impl Qwen4VkExec {
         }
         match self.ensure_ver(self.ver_cap) {
             Ok(()) => Ok(true),
-            Err(e) if e.is_device_lost() => Err(e),
+            Err(e) if e.needs_reload() => Err(e),
             Err(e) => {
                 eprintln!("ocak: qwen4exp: no verify state ({e})");
                 Ok(false)

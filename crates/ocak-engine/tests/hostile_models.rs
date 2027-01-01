@@ -1781,6 +1781,7 @@ mod verify_causality {
             logprobs: None,
             thinking: None,
             images: Vec::new(),
+            hiddens: None,
         }
     }
 
