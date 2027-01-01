@@ -348,3 +348,88 @@ fn control_reads_unaligned_overlapping_and_eof() {
         assert!(read_shard_aligned_zero_copy(&s, (data.len() / ALIGN * ALIGN) as u64, z.slice_mut(ALIGN), None).is_err());
     }
 }
+
+/// Helper process for the kill probe; does nothing unless DISCO_R3_SRC is set.
+#[test]
+#[ignore = "DISCO: helper process"]
+fn r3_child_builder() {
+    if let Ok(src) = std::env::var("DISCO_R3_SRC") {
+        let src = PathBuf::from(src);
+        let _ = build(&src, &sidecar_path_for(&src));
+    }
+}
+
+#[test]
+#[ignore = "DISCO: reproduced gap, run with --ignored"]
+fn r3_killed_second_process_must_not_leave_incomplete_sidecar() {
+    let t = Tmp::new("r3k");
+    let src = t.0.join("m.gguf");
+    let sc = sidecar_path_for(&src);
+    write_gguf(&src, 4, 512, 1);
+    let started = std::time::Instant::now();
+    build(&src, &sc).unwrap();
+    let one = started.elapsed().as_micros() as u64;
+    let (rounds, mut first_ok, mut persistent_bad, mut accepted_bad) = (150u64, 0, 0, 0);
+    for r in 0..rounds {
+        let _ = std::fs::remove_file(&sc);
+        let mut child = None;
+        let res = std::thread::scope(|s| {
+            let h = s.spawn(|| build(&src, &sc).map(drop));
+            std::thread::sleep(std::time::Duration::from_micros(r * 997 % one.max(1)));
+            child = Some(
+                std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["disk_expert_store::disco_review_tests::r3_child_builder", "--exact", "--ignored"])
+                    .env("DISCO_R3_SRC", &src)
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .unwrap(),
+            );
+            h.join().unwrap()
+        });
+        let mut child = child.unwrap();
+        let _ = child.kill(); // the second process dies as soon as the first reports
+        child.wait().unwrap();
+        if res.is_ok() {
+            first_ok += 1;
+            if sc.exists() {
+                match reopen(&src, &sc) {
+                    Ok(Some(p)) if mismatches(&src, &p) != 0 => {
+                        persistent_bad += 1;
+                        accepted_bad += 1;
+                    }
+                    Ok(_) => {}
+                    Err(_) => persistent_bad += 1,
+                }
+            }
+        }
+    }
+    println!("rounds={rounds} first_ok={first_ok} persistent_bad={persistent_bad} accepted_on_reopen={accepted_bad}");
+    assert_eq!(persistent_bad, 0);
+}
+
+#[test]
+#[ignore = "DISCO: run with OCAK_EXPERT_SIDECAR=build"]
+fn r4_runtime_build_mode_must_not_replace_sole_source_sidecar() {
+    assert_eq!(std::env::var("OCAK_EXPERT_SIDECAR").as_deref(), Ok("build"));
+    let t = Tmp::new("r4c");
+    let (src, bb) = (t.0.join("m.gguf"), t.0.join("m-backbone.gguf"));
+    write_gguf(&src, 3, 64, 1);
+    let original = split_sole(&src, &bb);
+    write_gguf(&src, 3, 64, 2);
+    let g = GgufFile::open_as_stored(&src).unwrap();
+    let pairs: Vec<_> = (0..3)
+        .map(|il| {
+            let up = g.tensor(&format!("blk.{il}.ffn_up_exps.weight")).unwrap();
+            Some([up, g.tensor(&format!("blk.{il}.ffn_down_exps.weight")).unwrap()])
+        })
+        .collect();
+    let store = DiskExpertStore::from_gguf_pairs_with_policy(&g, &pairs, RamBudgetPolicy::fixed(1 << 20));
+    if store.is_ok() {
+        let r = restored_experts_equal(&bb, &t.0.join("cmp.gguf"), &original);
+        panic!(
+            "public loader replaced the sole-source sidecar; old restore = {:?}",
+            r.map_err(|e| e.to_string())
+        );
+    }
+}
