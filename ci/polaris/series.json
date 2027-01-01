@@ -1,6 +1,6 @@
 {
-  "base": "e383089b1adc7927dfcec98aaa03069f1ba5ffe4",
-  "base_tree": "bc58a6a21beb0fca80b230b67ac4a1b9cc4ea064",
+  "base": "43fed8564900efb6eb79726a1106fbaa7b341706",
+  "base_tree": "c90f99aeed55d5866359def0a44ea93319b75621",
   "patches": [
     {
       "id": "I1-01",
@@ -226,7 +226,7 @@
         "MEM-01",
         "REV-03"
       ],
-      "origin": "R1\u2013R3 E03/E04/E13/E14",
+      "origin": "R1–R3 E03/E04/E13/E14",
       "tests": "pe_stage_plan, placement"
     },
     {
@@ -256,6 +256,208 @@
       ],
       "origin": "Astra",
       "tests": "dual profiles, sparse, disk, replay"
+    },
+    {
+      "id": "I3-S3-R1",
+      "requires": [
+        "I3-S3-01",
+        "I1-01"
+      ],
+      "origin": "S3 e3175a73",
+      "tests": "dq8 parity, SPIR-V",
+      "subject_prefix": "fix(vk): keep dq8"
+    },
+    {
+      "id": "DISCO-01",
+      "requires": [
+        "MEM-01"
+      ],
+      "origin": "DISCO",
+      "tests": "synthetic sidecar probes (red)"
+    },
+    {
+      "id": "DISCO-02",
+      "requires": [
+        "DISCO-01"
+      ],
+      "origin": "DISCO",
+      "tests": "kill and loader (red)"
+    },
+    {
+      "id": "I4-S5-02",
+      "requires": [
+        "I1-05",
+        "REV-02"
+      ],
+      "origin": "S5",
+      "tests": "restore, retirement"
+    },
+    {
+      "id": "I4-S5-03",
+      "requires": [
+        "I4-S5-02"
+      ],
+      "origin": "S5",
+      "tests": "dflash ring"
+    },
+    {
+      "id": "I4-S5-04",
+      "requires": [
+        "I4-S5-02"
+      ],
+      "origin": "S5",
+      "tests": "Qwen verify"
+    },
+    {
+      "id": "I4-S5-05",
+      "requires": [
+        "I4-S5-03",
+        "I4-S5-04"
+      ],
+      "origin": "S5",
+      "tests": "verify_causality"
+    },
+    {
+      "id": "I6-S6-01",
+      "requires": [
+        "I1-04"
+      ],
+      "origin": "S6",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "I6-S6-02",
+      "requires": [
+        "I6-S6-01"
+      ],
+      "origin": "S6",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "I6-S6-03",
+      "requires": [
+        "I6-S6-02"
+      ],
+      "origin": "S6",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "I6-S6-04",
+      "requires": [
+        "I6-S6-03"
+      ],
+      "origin": "S6",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "I6-S6-05",
+      "requires": [
+        "I6-S6-04"
+      ],
+      "origin": "S6",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "I6-S6-06",
+      "requires": [
+        "I6-S6-05"
+      ],
+      "origin": "S6",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "DISCO-03",
+      "requires": [
+        "DISCO-02",
+        "MEM-01"
+      ],
+      "origin": "Astra",
+      "tests": "disco_review_tests, stress"
+    },
+    {
+      "id": "UI-01",
+      "requires": [
+        "I6-S6-06"
+      ],
+      "origin": "Astra",
+      "tests": "ui_s6"
+    },
+    {
+      "id": "VK-03",
+      "requires": [
+        "I1-02",
+        "REV-03",
+        "I3-S3-R1"
+      ],
+      "origin": "Astra PR173",
+      "tests": "SPIR-V, shader_limits"
+    },
+    {
+      "id": "KV-02",
+      "requires": [
+        "KV-01"
+      ],
+      "origin": "Astra R1",
+      "tests": "pe_kv, state"
+    },
+    {
+      "id": "HEALTH-01",
+      "requires": [
+        "I4-S5-04",
+        "I4-S5-05",
+        "REV-02"
+      ],
+      "origin": "Astra R1",
+      "tests": "retirement, server"
+    },
+    {
+      "id": "MEM-02",
+      "requires": [
+        "VK-03",
+        "MEM-01",
+        "I4-S5-03"
+      ],
+      "origin": "Astra",
+      "tests": "optional_storage, expert_disk"
+    },
+    {
+      "id": "I2-06",
+      "requires": [
+        "I2-05",
+        "HEALTH-01",
+        "MEM-02"
+      ],
+      "origin": "Astra",
+      "tests": "pe_stage_plan"
+    },
+    {
+      "id": "DISCO-04",
+      "requires": [
+        "DISCO-03"
+      ],
+      "origin": "Astra",
+      "tests": "pe_split"
+    },
+    {
+      "id": "HEALTH-02",
+      "requires": [
+        "HEALTH-01"
+      ],
+      "origin": "Astra",
+      "tests": "server"
+    },
+    {
+      "id": "CI-03",
+      "requires": [
+        "CI-02",
+        "I2-06",
+        "DISCO-04",
+        "HEALTH-02",
+        "KV-02",
+        "UI-01"
+      ],
+      "origin": "Astra",
+      "tests": "replay, normal, polaris-fp32"
     }
   ]
 }
