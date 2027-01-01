@@ -6549,3 +6549,108 @@ fn vk_elementwise_past_the_workgroup_limit() {
         (gate(i) / 2.0).tanh() * 2.0
     });
 }
+
+/// Another user of the attention scratch that makes the cursor start over must not overwrite partials that a held merge
+/// has yet to read.
+#[test]
+fn vk_scratch_wrap_by_another_user_keeps_held_merges() {
+    let c = ctx();
+    let mut rng = Lcg(78);
+    let (nh, nkv, hd, n_tok) = (16usize, 4usize, 128usize, 900usize);
+    let (kv_dim, n_pages) = (nkv * hd, n_tok.div_ceil(16));
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let mut rand = |n: usize| (0..n).map(|_| rng.f()).collect::<Vec<f32>>();
+    let (bk, bv) = (up(&rand(n_tok * kv_dim)), up(&rand(n_tok * kv_dim)));
+    let bpt = c.create_device_buffer((n_pages * 4) as u64).unwrap();
+    c.upload(&bpt, 0, bytemuck::cast_slice(&(0..n_pages as u32).collect::<Vec<_>>()))
+        .unwrap();
+    let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
+    let mut rec = c.begin();
+    rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+    rec.finish_and_wait().unwrap();
+    let (q, logits) = (rand(nh * hd), up(&rand(4096)));
+    let run = |hold: bool| {
+        let (bq, bo, best) = (up(&q), up(&vec![0.0; q.len()]), c.create_device_buffer(16).unwrap());
+        let mut rec = c.begin();
+        if hold {
+            rec.hold_attn_merges();
+        }
+        rec.attention(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, nh as u32, nkv as u32, hd as u32, 700);
+        assert!(rec.scratch_cursor > 0, "not a split pass: the test checks nothing");
+        // The scratch is full: the next user starts over at the beginning.
+        rec.scratch_cursor = c.attn_scratch_bytes;
+        rec.argmax(&logits, 0, &best, 4096);
+        rec.barrier();
+        if hold {
+            rec.finish_attn_merges();
+        }
+        rec.finish_and_wait().unwrap();
+        let mut o = vec![0f32; q.len()];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut o)).unwrap();
+        o
+    };
+    assert!(run(false) == run(true), "a held merge read a region that had been reused");
+}
+
+/// A scratch region that ends past its buffer is an error of the recording, counted or not.
+#[test]
+fn vk_scratch_region_past_the_buffer_fails_the_recording() {
+    let c = ctx();
+    for (at, bytes) in [(c.attn_scratch_bytes - 4, 8), (u64::MAX, 2)] {
+        let mut rec = c.begin();
+        rec.note_scratch(crate::host_stats::ScratchUser::Argmax, at, bytes, [0; 3]);
+        assert!(rec.finish_and_wait().is_err(), "attention scratch {at} + {bytes}");
+    }
+    let mut rec = c.begin();
+    rec.note_q8(crate::host_stats::ScratchUser::Q8Quant, c.q8_scratch_bytes, 1, [0; 3]);
+    assert!(rec.finish_and_wait().is_err(), "q8 scratch");
+    // Up to the end is fine, and the failure does not outlive its recording.
+    let mut rec = c.begin();
+    rec.note_scratch(crate::host_stats::ScratchUser::Argmax, c.attn_scratch_bytes - 8, 8, [0; 3]);
+    rec.finish_and_wait().unwrap();
+}
+
+/// Recordings from several threads take turns on the context, and each starts over at the beginning of the scratch the
+/// previous one used: every one gets the bits it gets alone.
+#[test]
+fn vk_scratch_reuse_across_threads_keeps_each_recording() {
+    let c = ctx();
+    let mut rng = Lcg(80);
+    let (nh, nkv, hd, n_tok) = (16usize, 4usize, 128usize, 900usize);
+    let (kv_dim, n_pages) = (nkv * hd, n_tok.div_ceil(16));
+    let up = |v: &[f32]| {
+        let b = c.create_device_buffer((v.len() * 4) as u64).unwrap();
+        c.upload(&b, 0, bytemuck::cast_slice(v)).unwrap();
+        b
+    };
+    let mut rand = |n: usize| (0..n).map(|_| rng.f()).collect::<Vec<f32>>();
+    let (bk, bv) = (up(&rand(n_tok * kv_dim)), up(&rand(n_tok * kv_dim)));
+    let bpt = c.create_device_buffer((n_pages * 4) as u64).unwrap();
+    c.upload(&bpt, 0, bytemuck::cast_slice(&(0..n_pages as u32).collect::<Vec<_>>()))
+        .unwrap();
+    let bkv = c.create_device_buffer((n_pages * kv_page_words(nkv, hd) * 4) as u64).unwrap();
+    let mut rec = c.begin();
+    rec.kv_write_batch(&bk, 0, &bv, 0, &bkv, 0, &bpt, 0, 0, kv_dim as u32, hd as u32, n_tok as u32);
+    rec.finish_and_wait().unwrap();
+    let queries: Vec<Vec<f32>> = (0..4).map(|_| rand(nh * hd)).collect();
+    let attend = |q: &[f32]| {
+        let (bq, bo) = (up(q), up(&vec![0.0; q.len()]));
+        let mut rec = c.begin();
+        rec.attention(&bq, 0, &bkv, 0, &bpt, 0, &bo, 0, nh as u32, nkv as u32, hd as u32, 700);
+        rec.finish_and_wait().unwrap();
+        let mut o = vec![0f32; q.len()];
+        c.download(&bo, 0, bytemuck::cast_slice_mut(&mut o)).unwrap();
+        o
+    };
+    let alone: Vec<_> = queries.iter().map(|q| attend(q)).collect();
+    std::thread::scope(|sc| {
+        for (q, want) in queries.iter().zip(&alone) {
+            let attend = &attend;
+            sc.spawn(move || (0..4).for_each(|_| assert!(attend(q) == *want)));
+        }
+    });
+}

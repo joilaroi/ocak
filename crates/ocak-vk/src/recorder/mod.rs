@@ -220,14 +220,25 @@ impl<'a> Recorder<'a> {
             .map(|&(_, _, _, _, q_off)| q_off)
     }
 
-    /// Accounting only, see `host_stats`: `at` and `bytes` are of a region in the attention scratch.
-    pub(crate) fn note_scratch(&self, user: crate::host_stats::ScratchUser, at: u64, bytes: u64, shape: [u32; 3]) {
-        crate::host_stats::scratch(user, at, bytes, self.ctx.attn_scratch_bytes, shape);
+    /// Every scratch reservation reports here: `at` and `bytes` are of a region in the attention scratch. One that ends
+    /// past the buffer fails the recording, so it is never submitted; `host_stats` also counts it.
+    pub(crate) fn note_scratch(&mut self, user: crate::host_stats::ScratchUser, at: u64, bytes: u64, shape: [u32; 3]) {
+        let capacity = self.ctx.attn_scratch_bytes;
+        self.transfer_guard(
+            at.checked_add(bytes).is_some_and(|end| end <= capacity),
+            "attention scratch region past its buffer",
+        );
+        crate::host_stats::scratch(user, at, bytes, capacity, shape);
     }
 
     /// The same for the q8 scratch.
-    pub(crate) fn note_q8(&self, user: crate::host_stats::ScratchUser, at: u64, bytes: u64, shape: [u32; 3]) {
-        crate::host_stats::scratch(user, at, bytes, self.ctx.q8_scratch_bytes, shape);
+    pub(crate) fn note_q8(&mut self, user: crate::host_stats::ScratchUser, at: u64, bytes: u64, shape: [u32; 3]) {
+        let capacity = self.ctx.q8_scratch_bytes;
+        self.transfer_guard(
+            at.checked_add(bytes).is_some_and(|end| end <= capacity),
+            "q8 scratch region past its buffer",
+        );
+        crate::host_stats::scratch(user, at, bytes, capacity, shape);
     }
 
     pub(crate) fn q8_restart(&mut self) {

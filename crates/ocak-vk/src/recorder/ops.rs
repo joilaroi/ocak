@@ -388,10 +388,7 @@ impl<'a> Recorder<'a> {
     pub fn token_prob(&mut self, x: &Buffer, ids: &Buffer, id_idx: u32, out_idx: u32, n: u32, cap: f32) {
         let parts = n.div_ceil(2048).clamp(1, 128);
         let bytes = parts as u64 * 4;
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         let at = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes.next_multiple_of(256);
         self.note_scratch(crate::host_stats::ScratchUser::TokenProb, at as u64 * 4, bytes, [n, parts, 1]);
@@ -412,10 +409,7 @@ impl<'a> Recorder<'a> {
         // workgroup reduces them (a single workgroup scanning a 200k+ vocabulary took ~250 us).
         let parts = n.div_ceil(2048).clamp(1, 128);
         let bytes = parts as u64 * 8;
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         let p_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes.next_multiple_of(256);
         self.note_scratch(crate::host_stats::ScratchUser::Argmax, p_off as u64 * 4, bytes, [n, parts, 1]);
@@ -1006,10 +1000,7 @@ impl<'a> Recorder<'a> {
             }
             return;
         }
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         let t_off = self.scratch_cursor;
         self.scratch_cursor += bytes;
         self.note_scratch(crate::host_stats::ScratchUser::EmbedIds, t_off, bytes, [tokens.len() as u32, k, 1]);

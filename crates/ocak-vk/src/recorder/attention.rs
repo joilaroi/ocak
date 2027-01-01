@@ -158,10 +158,7 @@ impl<'a> Recorder<'a> {
         }
         // Split-K over context chunks (each workgroup: 8 heads x one chunk), then merge per (token, head).
         let bytes = mla_split_bytes(nh * batch, latent) * n_splits as u64;
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         self.note_scratch(
@@ -243,9 +240,8 @@ impl<'a> Recorder<'a> {
                 let bytes = mla_split_bytes(nh, latent) * n_splits as u64;
                 if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
                     self.mla_merge_rows(&mut merges, out, nh);
-                    self.barrier();
-                    self.scratch_cursor = 0;
                 }
+                self.scratch_room(bytes);
                 scratch_off = off_u32(self.scratch_cursor / 4);
                 self.scratch_cursor += bytes;
                 self.note_scratch(
@@ -836,10 +832,7 @@ impl<'a> Recorder<'a> {
     fn inkling_attn_run(&mut self, a: &InklingAttn, bufs: [&Buffer; 6], gate: &Buffer, out: &Buffer, rows: &[InklingRow], first: u32) {
         const HD: u32 = 128;
         let bytes = rows.iter().map(|r| a.part_floats(r.pos)).sum::<u64>() * 4;
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         self.note_scratch(
             crate::host_stats::ScratchUser::InklingAttention,
             self.scratch_cursor,
@@ -1330,10 +1323,7 @@ impl<'a> Recorder<'a> {
         let mut scratch_off = 0u32;
         if n_splits > 1 {
             let bytes = batch as u64 * n_heads as u64 * n_splits as u64 * stride as u64 * 4;
-            if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-                self.barrier();
-                self.scratch_cursor = 0;
-            }
+            self.scratch_room(bytes);
             scratch_off = off_u32(self.scratch_cursor / 4);
             self.scratch_cursor += bytes;
             self.note_scratch(
@@ -1812,12 +1802,7 @@ impl<'a> Recorder<'a> {
             bytes <= self.ctx.attn_scratch_bytes,
             "attention scratch too small: need {bytes} bytes"
         );
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            // Reusing scratch: make sure every earlier split/merge in this recording has finished.
-            self.run_held_merges();
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         self.note_scratch(
@@ -1929,11 +1914,7 @@ impl<'a> Recorder<'a> {
         {
             return false;
         }
-        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-            self.run_held_merges();
-            self.barrier();
-            self.scratch_cursor = 0;
-        }
+        self.scratch_room(bytes);
         let scratch_off = off_u32(self.scratch_cursor / 4);
         self.scratch_cursor += bytes;
         self.note_scratch(
@@ -2165,12 +2146,7 @@ impl<'a> Recorder<'a> {
             }
             let (first, n_parts) = parts(at, n, chunk);
             let bytes = n as u64 * row_floats(n_parts) * 4;
-            if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-                // Reusing scratch: every earlier part and merge in this recording has to be done.
-                self.run_held_merges();
-                self.barrier();
-                self.scratch_cursor = 0;
-            }
+            self.scratch_room(bytes);
             let scratch_off = off_u32(self.scratch_cursor / 4);
             self.scratch_cursor += bytes;
             self.note_scratch(
@@ -2257,6 +2233,16 @@ impl<'a> Recorder<'a> {
     pub fn finish_attn_merges(&mut self) {
         self.run_held_merges();
         self.held_merges = None;
+    }
+
+    /// Makes room for `bytes` of attention scratch. Every reservation goes through here: when the cursor has to start
+    /// over, merges still held are recorded first (they read regions about to be reused), then a barrier.
+    pub(crate) fn scratch_room(&mut self, bytes: u64) {
+        if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
+            self.run_held_merges();
+            self.barrier();
+            self.scratch_cursor = 0;
+        }
     }
 
     fn run_held_merges(&mut self) {

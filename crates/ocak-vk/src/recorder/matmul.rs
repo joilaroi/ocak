@@ -522,10 +522,7 @@ impl<'a> Recorder<'a> {
         let part = batch as u64 * m as u64 * 4;
         if splits >= 2 && part * splits as u64 <= self.ctx.attn_scratch_bytes {
             let bytes = part * splits as u64;
-            if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-                self.barrier();
-                self.scratch_cursor = 0;
-            }
+            self.scratch_room(bytes);
             let s_off = self.scratch_cursor;
             self.scratch_cursor += bytes;
             self.note_scratch(crate::host_stats::ScratchUser::QmmInt8Splits, s_off, bytes, [k, m, batch]);
@@ -673,10 +670,7 @@ impl<'a> Recorder<'a> {
             let part = batch as u64 * m as u64 * 4;
             if splits >= 2 && self.scratch_cursor.is_multiple_of(4) && part * splits as u64 <= self.ctx.attn_scratch_bytes {
                 let bytes = part * splits as u64;
-                if self.scratch_cursor + bytes > self.ctx.attn_scratch_bytes {
-                    self.barrier();
-                    self.scratch_cursor = 0;
-                }
+                self.scratch_room(bytes);
                 let s_off = self.scratch_cursor;
                 self.scratch_cursor += bytes;
                 self.note_scratch(crate::host_stats::ScratchUser::QmmSplits, s_off, bytes, [k, m, batch]);
