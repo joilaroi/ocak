@@ -416,6 +416,12 @@ void dq8(uint rb, uint k0, out float v[8]) {
 #else
 #error "qmm_tiled: no weight type defined"
 #endif
+#ifdef DQ8_SIGN_AFTER_SCALE
+    for (uint j = 0u; j < 4u; j++) {
+        v[j] = dl * float((glo >> (8u * j)) & 0xFFu) * (((sg & (1u << j)) != 0u) ? -1.0 : 1.0);
+        v[j + 4u] = dl * float((ghi >> (8u * j)) & 0xFFu) * (((sg & (1u << (j + 4u))) != 0u) ? -1.0 : 1.0);
+    }
+#else
     // Signs are applied to the grid bytes before the float conversion. Every magnitude of these
     // five grids is in 1..127, so the per-byte negation never carries or produces zero, and
     // dl * float(-g) is exactly the negation of dl * float(g).
@@ -427,6 +433,7 @@ void dq8(uint rb, uint k0, out float v[8]) {
         v[j] = dl * float(bitfieldExtract(slo, 8 * j, 8));
         v[j + 4] = dl * float(bitfieldExtract(shi, 8 * j, 8));
     }
+#endif
 #endif
 }
 

@@ -62,3 +62,27 @@ fn polaris_selected_modules() {
         assert!(!seen.iter().any(|b| float16(b)), "FP16 selected");
     }
 }
+
+/// PE-I3-S3-C2-R1: on the RX 580 the Windows driver rewrote sum((dl*g)*x) as dl*sum(g*x) in
+/// `qmv_id_multi` once `dq8` no longer applied the sign after the scale. The sign select keeps
+/// the order; this checks the compiled modules still have it (no GPU needed).
+#[test]
+fn pe_qmvi_iq_keeps_sign_after_scale() {
+    fn sign_selects(spv: &[u8]) -> usize {
+        let w: Vec<u32> = spv.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        let (mut at, mut minus, mut plus, mut n) = (5, Vec::new(), Vec::new(), 0);
+        while at < w.len() {
+            let (len, op) = ((w[at] >> 16) as usize, w[at] & 0xffff);
+            let i = &w[at..at + len];
+            if op == 43 && len == 4 && i[3] == (-1.0f32).to_bits() { minus.push(i[2]); } // OpConstant
+            if op == 43 && len == 4 && i[3] == 1.0f32.to_bits() { plus.push(i[2]); }
+            if op == 169 && minus.contains(&i[4]) && plus.contains(&i[5]) { n += 1; } // OpSelect
+            at += len;
+        }
+        n
+    }
+    macro_rules! check {
+        ($($m:literal)*) => { $( assert_eq!(sign_selects(include_bytes!(concat!(env!("OUT_DIR"), "/", $m, ".spv"))), 2, "{}", $m); )* };
+    }
+    check!("qmvi_iq2_s" "qmvi_iq2_xs" "qmvi_iq2_xxs" "qmvi_iq3_s" "qmvi_iq3_xxs");
+}

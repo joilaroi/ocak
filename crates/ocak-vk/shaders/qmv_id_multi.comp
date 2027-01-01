@@ -15,6 +15,10 @@ layout(set = 0, binding = 3) readonly buffer T { uint tbl[]; };
 layout(set = 0, binding = 4) readonly buffer Ids { uint ids[]; };
 layout(push_constant) uniform PC { uint slot; uint x_off; uint y_off; uint k; uint m; uint row_bytes; uint slice_bytes; uint x_stride; } pc;
 
+// PE-I3-S3-C2-R1: keep the sign as a separate factor here. With the signed-byte form, `dl`
+// becomes a visible common factor of the 8 products and the RX 580 Windows driver rewrote
+// sum((dl*g)*x) as dl*sum(g*x) in this kernel, which changes FP32 rounding.
+#define DQ8_SIGN_AFTER_SCALE
 #include "dequant8.glsl"
 
 void main() {
