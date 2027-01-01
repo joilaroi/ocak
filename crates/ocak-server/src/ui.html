@@ -1561,7 +1561,17 @@ function renderList() {
     acts.append(ren, exp, del);
     item.append(acts);
     // The title is the keyboard's way in; its click reaches this handler too.
-    item.onclick = () => { if (busy) return; currentId = c.id; saveChats(); keepFocus($('chatList'), renderList); renderThread(); $('sidebar').classList.remove('open'); };
+    item.onclick = () => {
+      if (busy) return;
+      currentId = c.id; saveChats();
+      // Keep the title node alive between the two clicks of a double click.
+      for (const other of $('chatList').querySelectorAll('.chatItem.on')) {
+        other.classList.remove('on');
+        other.querySelector('.t')?.removeAttribute('aria-current');
+      }
+      item.classList.add('on'); titleEl.setAttribute('aria-current', 'true');
+      renderThread(); $('sidebar').classList.remove('open');
+    };
     out.push(item);
   }
   if (!out.length) out.push(el('div', 'side-empty', q ? 'No matching chats.' : 'No conversations yet. Saved on the server across devices.'));

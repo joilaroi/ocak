@@ -329,6 +329,7 @@ def lost_answer_is_resolved_from_status(page):
 def co_resident_counts_as_loaded(page):
     W.set('beta', residency='co_resident')
     dash(page)
+    btn(page, 'beta', 'Unload').wait_for()
     assert btn(page, 'beta', 'Unload').is_enabled()
     assert btn(page, 'beta', 'Delete').is_disabled()
     assert 'co_resident' not in text_of(page, '#models')
@@ -543,7 +544,8 @@ def a_conversation_is_renamed_with_f2_or_the_pencil(page):
     send(page)
     wait_text(page, '#thread', 'hello')
     for open_rename, title in ((lambda: (page.locator('#chatList button.t').focus(), page.keyboard.press('F2')), 'by key'),
-                               (lambda: page.locator('#chatList [aria-label="Rename chat"]').click(), 'by pencil')):
+                               (lambda: page.locator('#chatList [aria-label="Rename chat"]').click(), 'by pencil'),
+                               (lambda: page.locator('#chatList button.t').dblclick(), 'by double click')):
         open_rename()
         page.get_by_label('Conversation title').fill(title)
         page.keyboard.press('Enter')
@@ -619,7 +621,7 @@ def main():
     failed = 0
     chosen = [t for t in TESTS if len(sys.argv) < 2 or any(a in t.__name__ for a in sys.argv[1:])]
     with sync_playwright() as p:
-        browser = p.chromium.launch()
+        browser = p.chromium.launch(executable_path=os.environ.get('POLARIS_CHROMIUM'), args=['--disable-gpu'])
         print('Chromium', browser.version, 'UI', UI)
         for t in chosen:
             W.release.set() if hasattr(W, 'release') else None
@@ -637,6 +639,7 @@ def main():
                 print('ok  ', t.__name__, flush=True)
             except Exception as e:
                 failed += 1
+                traceback.print_exc()
                 print('FAIL', t.__name__, '-', (str(e) or traceback.format_exc()).split('\n')[0][:170], flush=True)
             context.close()
         browser.close()
