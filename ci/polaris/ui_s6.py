@@ -539,6 +539,19 @@ def a_conversation_opens_from_the_keyboard(page):
 
 
 @test
+def a_conversation_is_renamed_with_f2_or_the_pencil(page):
+    send(page)
+    wait_text(page, '#thread', 'hello')
+    for open_rename, title in ((lambda: (page.locator('#chatList button.t').focus(), page.keyboard.press('F2')), 'by key'),
+                               (lambda: page.locator('#chatList [aria-label="Rename chat"]').click(), 'by pencil')):
+        open_rename()
+        page.get_by_label('Conversation title').fill(title)
+        page.keyboard.press('Enter')
+        wait_until(lambda: next(iter(W.chats.values()))['title'] == title)
+        assert page.evaluate('document.activeElement.textContent') == title
+
+
+@test
 def closed_settings_are_out_of_reach_and_focus_returns(page):
     assert page.evaluate('(() => { const b = document.getElementById("drawerClose"); b.focus(); return document.activeElement === b })()') is False
     page.click('#settingsBtn')
