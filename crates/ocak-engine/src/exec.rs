@@ -29,8 +29,30 @@ pub const NO_TOKEN: u32 = u32::MAX;
 impl EngineError {
     /// True when the GPU device (or the driver context) is gone: after a driver reset every further
     /// call on the same device fails, so the engine must be dropped and reloaded.
+    /// A restore that did not happen leaves the sequence in an unknown state, so the instance is retired (see
+    /// `is_device_lost`). A lost device is returned as it is.
+    pub(crate) fn unproven_restore(cause: EngineError) -> EngineError {
+        if cause.is_device_lost() {
+            cause
+        } else {
+            EngineError::Backend(format!("instance retired: sequence restore unproven: {cause}"))
+        }
+    }
+
+    /// `self` stays the cause when cleaning up after it fails too. The cleanup error is logged, and added to the
+    /// message when only it shows that the device is gone.
+    pub(crate) fn after_cleanup(self, cleanup: Result<(), EngineError>) -> EngineError {
+        let Err(also) = cleanup else { return self };
+        eprintln!("ocak: cleanup after a failure also failed: {also}");
+        if also.is_device_lost() && !self.is_device_lost() {
+            EngineError::Backend(format!("{self}; cleanup also failed: {also}"))
+        } else {
+            self
+        }
+    }
+
     pub fn is_device_lost(&self) -> bool {
-        const MARKERS: [&str; 9] = [
+        const MARKERS: [&str; 10] = [
             "vulkan context retired:",
             "ERROR_DEVICE_LOST",
             "ERROR_INITIALIZATION_FAILED",
@@ -40,6 +62,8 @@ impl EngineError {
             "hipErrorIllegalAddress",
             "hipErrorNoDevice",
             "device lost",
+            // Not a lost device, but the engine must be dropped and reloaded all the same.
+            "instance retired:",
         ];
         matches!(self, EngineError::Backend(m) if MARKERS.iter().any(|k| m.contains(k)))
     }
@@ -665,4 +689,34 @@ mod tests {
 fn polaris_i1_retired_requires_reload() {
     assert!(EngineError::Backend("vulkan context retired: invalid numerical decision".into()).is_device_lost());
     assert!(!EngineError::Backend("ERROR_OUT_OF_DEVICE_MEMORY".into()).is_device_lost());
+}
+
+#[cfg(test)]
+mod polaris_i4_errors {
+    use super::EngineError;
+
+    fn backend(m: &str) -> EngineError {
+        EngineError::Backend(m.into())
+    }
+
+    #[test]
+    fn an_unproven_restore_retires_and_keeps_its_cause() {
+        let e = EngineError::unproven_restore(backend("out of memory"));
+        assert!(e.is_device_lost() && e.to_string().contains("out of memory"));
+        let lost = EngineError::unproven_restore(backend("device lost"));
+        assert_eq!(lost.to_string(), backend("device lost").to_string());
+    }
+
+    #[test]
+    fn a_cleanup_failure_does_not_replace_the_first_cause() {
+        let first = || backend("first failure");
+        assert_eq!(first().after_cleanup(Ok(())).to_string(), first().to_string());
+        let plain = first().after_cleanup(Err(backend("second failure")));
+        assert_eq!(plain.to_string(), first().to_string());
+        assert!(!plain.is_device_lost());
+        let lost = first().after_cleanup(Err(backend("device lost")));
+        assert!(lost.is_device_lost() && lost.to_string().contains("first failure"));
+        let both = backend("device lost: a").after_cleanup(Err(backend("device lost: b")));
+        assert!(both.to_string().contains(": a") && !both.to_string().contains(": b"));
+    }
 }

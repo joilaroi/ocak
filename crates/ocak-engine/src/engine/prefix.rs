@@ -324,19 +324,12 @@ impl NativeEngine {
     }
 
     /// After a generation stops right after a verify, rolls the recurrent state back to the last kept row `k` (the
-    /// tokens after it were verified but are not part of the sequence). Returns false when the rollback failed; the
-    /// reply is already out, so the caller only stops offering the end state for reuse.
-    pub(super) fn rollback_verify(&mut self, k: usize) -> bool {
-        match self.exec.restore_recurrent_to(k) {
-            Ok(()) => {
-                self.verify_stop_rollbacks += 1;
-                true
-            }
-            Err(e) => {
-                eprintln!("ocak: rollback after a verified stop failed: {e}");
-                false
-            }
-        }
+    /// tokens after it were verified but are not part of the sequence). A failed rollback is the request's error: it
+    /// retires the instance instead of ending the reply as if the state were good.
+    pub(super) fn rollback_verify(&mut self, k: usize) -> Result<(), EngineError> {
+        restore_rows(self.exec.as_mut(), k)?;
+        self.verify_stop_rollbacks += 1;
+        Ok(())
     }
 
     /// Ends a sequence's SWA lease: kept for adoption when `retain` holds the tokens its ring covers, else freed.
@@ -735,6 +728,49 @@ impl NativeEngine {
             Ok(Some(state)) => self.rec.insert(keys[len / PAGE_TOKENS - 1], state),
             Ok(None) => self.rec_ok = false,
             Err(e) => eprintln!("ocak: recurrent snapshot failed: {e}"),
+        }
+    }
+}
+
+/// `restore_recurrent_to`, where a failure retires the instance.
+pub(super) fn restore_rows(exec: &mut dyn Executor, k: usize) -> Result<(), EngineError> {
+    exec.restore_recurrent_to(k).map_err(EngineError::unproven_restore)
+}
+
+#[cfg(test)]
+mod polaris_i4_restore {
+    use super::*;
+    use crate::exec::Out;
+
+    struct Restores(Option<&'static str>, Vec<usize>);
+    impl Executor for Restores {
+        fn name(&self) -> String {
+            "test".into()
+        }
+        fn forward(&mut self, _: u32, _: usize, _: &[u32], _: Out) -> Result<(), EngineError> {
+            unreachable!()
+        }
+        fn logits(&self) -> &[f32] {
+            &[]
+        }
+        fn hidden(&self) -> &[f32] {
+            &[]
+        }
+        fn restore_recurrent_to(&mut self, k: usize) -> Result<(), EngineError> {
+            self.1.push(k);
+            self.0.map_or(Ok(()), |m| Err(EngineError::Backend(m.into())))
+        }
+    }
+
+    #[test]
+    fn a_failed_rollback_is_the_error_of_the_request() {
+        let mut ok = Restores(None, vec![]);
+        assert!(restore_rows(&mut ok, 2).is_ok());
+        for cause in ["ERROR_OUT_OF_DEVICE_MEMORY", "ERROR_DEVICE_LOST"] {
+            let mut bad = Restores(Some(cause), vec![]);
+            let e = restore_rows(&mut bad, 1).unwrap_err();
+            assert!(e.is_device_lost() && e.to_string().contains(cause), "{e}");
+            assert_eq!(bad.1, [1]);
         }
     }
 }

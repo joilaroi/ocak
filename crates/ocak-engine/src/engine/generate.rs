@@ -758,7 +758,6 @@ impl NativeEngine {
         let mut finish = FinishReason::Length;
         // Set when the recurrent state ran past the kept tokens and could not be rolled back (an early exit right
         // after a verify): the end state then must not be offered for in-place reuse.
-        let mut linear_dirty = false;
         // Layer rows that a verify left past the kept tokens when the reply ended at one of its drafts.
         #[cfg(feature = "vulkan")]
         let mut unkept_rows = 0usize;
@@ -1195,7 +1194,10 @@ impl NativeEngine {
                                     {
                                         unkept_rows = nd - acc;
                                     }
-                                    linear_dirty |= !self.rollback_verify(acc);
+                                    if let Err(e) = self.rollback_verify(acc) {
+                                        self.pager.release(&pages);
+                                        return Err(e);
+                                    }
                                     finish = FinishReason::Stop;
                                     break 'gen;
                                 }
@@ -1257,7 +1259,10 @@ impl NativeEngine {
                                         unkept_rows = nd - acc - 1;
                                     }
                                     if acc + 1 < nd {
-                                        linear_dirty |= !self.rollback_verify(acc + 1);
+                                        if let Err(e) = self.rollback_verify(acc + 1) {
+                                            self.pager.release(&pages);
+                                            return Err(e);
+                                        }
                                     }
                                     finish = f;
                                     break 'gen;
@@ -1355,7 +1360,7 @@ impl NativeEngine {
                                 let t3 = Instant::now();
                                 if let Err(e) = self.exec.restore_recurrent_to(acc) {
                                     self.pager.release(&pages);
-                                    return Err(e);
+                                    return Err(EngineError::unproven_restore(e));
                                 }
                                 ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
                             }
@@ -1419,7 +1424,10 @@ impl NativeEngine {
                                     eval_len = pos + 2;
                                     if self.tokenizer.is_eog(dt) {
                                         // The verify ran the EOG but it is not kept: back to the state after next_tok.
-                                        linear_dirty |= !self.rollback_verify(0);
+                                        if let Err(e) = self.rollback_verify(0) {
+                                            self.pager.release(&pages);
+                                            return Err(e);
+                                        }
                                         finish = FinishReason::Stop;
                                         break;
                                     }
@@ -1487,7 +1495,7 @@ impl NativeEngine {
                                     let t3 = Instant::now();
                                     if let Err(e) = self.exec.restore_recurrent() {
                                         self.pager.release(&pages);
-                                        return Err(e);
+                                        return Err(EngineError::unproven_restore(e));
                                     }
                                     ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
                                     forced_tok = Some(v1);
@@ -1520,7 +1528,10 @@ impl NativeEngine {
                                     lp_out.push(token_logprob(&self.tokenizer, &logits_buf, dt, k));
                                 }
                                 if self.tokenizer.is_eog(dt) {
-                                    linear_dirty |= !self.rollback_verify(0);
+                                    if let Err(e) = self.rollback_verify(0) {
+                                        self.pager.release(&pages);
+                                        return Err(e);
+                                    }
                                     finish = FinishReason::Stop;
                                     break;
                                 }
@@ -1589,7 +1600,7 @@ impl NativeEngine {
                                 let t3 = Instant::now();
                                 if let Err(e) = self.exec.restore_recurrent() {
                                     self.pager.release(&pages);
-                                    return Err(e);
+                                    return Err(EngineError::unproven_restore(e));
                                 }
                                 ms_rej += t3.elapsed().as_secs_f64() * 1000.0;
                                 forced_tok = Some(v1);
@@ -1771,7 +1782,7 @@ impl NativeEngine {
                     .linear_snap
                     .take()
                     .filter(|(st, _)| turn_snap_arch(&self.cfg.arch) && keys.starts_with(st));
-                if upto >= prompt_len && !linear_dirty {
+                if upto >= prompt_len {
                     self.linear_cached = keys;
                 }
                 if end_snap_holds(&self.cfg.arch, eval_len.saturating_sub(prompt_len)) {
@@ -1781,10 +1792,7 @@ impl NativeEngine {
         } else if !self.cfg.is_hybrid {
             self.pager.insert_prefix(&tokens[..eval_len.min(tokens.len())], &pages);
         } else if !self.rec_ok && self.linear_reuse() {
-            // A failed rollback leaves the live state past the kept tokens: offer only the prompt snapshot.
-            if !linear_dirty {
-                self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
-            }
+            self.linear_cached = tokens[..eval_len.min(tokens.len())].to_vec();
             // A request that resumed at (or rewrote) the previous turn-start snapshot's prefix, but took no snapshot
             // of its own, keeps that one: the position-indexed KV below it holds the same tokens again. Regenerating
             // a reply sends the same prompt, which resumes at the snapshot and so has no later point to take.

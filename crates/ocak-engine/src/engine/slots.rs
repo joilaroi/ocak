@@ -1013,7 +1013,7 @@ impl NativeEngine {
                 if ok {
                     verified = true;
                     if let Some(k) = self.take_drafts(s, i, &drafts, vrows, lsrows, &hs, on_token) {
-                        self.exec.restore_recurrent_to(k)?;
+                        self.exec.restore_recurrent_to(k).map_err(EngineError::unproven_restore)?;
                     }
                 }
             }
@@ -1025,7 +1025,8 @@ impl NativeEngine {
             }
             Ok(())
         })();
-        let r = outcome.and(self.exec.slot_state_save(id));
+        let save = self.exec.slot_state_save(id);
+        let r = match outcome { Ok(()) => save, Err(e) => Err(e.after_cleanup(save)) };
         if r.is_err() {
             s.eval_len = 0; // the state may be past the kept tokens: `close_slot` must not park it
         }
