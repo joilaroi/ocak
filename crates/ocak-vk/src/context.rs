@@ -1370,7 +1370,7 @@ impl VkContext {
                     allocation,
                 };
                 unsafe {
-                    if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()) {
+                    if let Ok(ptr) = self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()).map_err(|e| self.submit_error(e)) {
                         par_copy(data.as_ptr(), ptr as *mut u8, data.len());
                         self.device.unmap_memory(mem);
                         return Ok(buffer);
@@ -1442,7 +1442,7 @@ impl VkContext {
     pub fn fill_gtt_weights(&self, buffer: &Buffer, data: &[u8]) -> Result<(), VkError> {
         self.check_span(buffer, 0, data.len())?;
         unsafe {
-            let ptr = self.device.map_memory(buffer.mem, 0, buffer.size, vk::MemoryMapFlags::empty())? as *mut u8;
+            let ptr = self.device.map_memory(buffer.mem, 0, buffer.size, vk::MemoryMapFlags::empty()).map_err(|e| self.submit_error(e))? as *mut u8;
             par_copy(data.as_ptr(), ptr, data.len());
             self.device.unmap_memory(buffer.mem);
         }
@@ -1474,7 +1474,7 @@ impl VkContext {
             size,
             allocation,
         };
-        let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty())? } as *mut u8;
+        let ptr = unsafe { self.device.map_memory(mem, 0, size, vk::MemoryMapFlags::empty()).map_err(|e| self.submit_error(e))? } as *mut u8;
         Ok(SharedBuffer {
             buf: Arc::new(buffer),
             ptr,

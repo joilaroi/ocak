@@ -47,7 +47,10 @@ pub(crate) unsafe fn alloc_tracked(
     } else {
         ci.sharing_mode(vk::SharingMode::EXCLUSIVE)
     };
-    let buf = dev.create_buffer(&ci, None)?;
+    // Even an optional allocation whose caller only needs an Option must latch
+    // device loss at the point of failure. No queue lock or wait in this path.
+    let record = |e| owner.map_or_else(|| VkError::Vk(e), |ctx| ctx.submit_error(e));
+    let buf = dev.create_buffer(&ci, None).map_err(record)?;
     let req = dev.get_buffer_memory_requirements(buf);
     let Some(mem_type) = find_mem_type(mp, req.memory_type_bits, flags) else {
         dev.destroy_buffer(buf, None);
@@ -75,14 +78,14 @@ pub(crate) unsafe fn alloc_tracked(
         Err(e) => {
             dev.destroy_buffer(buf, None);
             eprintln!("polaris op=alloc heap={heap} logical={size} req.size={} error={e:?}", req.size);
-            return Err(e.into());
+            return Err(record(e));
         }
     };
     if let Err(e) = dev.bind_buffer_memory(buf, mem, 0) {
         dev.destroy_buffer(buf, None);
         dev.free_memory(mem, None);
         eprintln!("polaris op=bind heap={heap} logical={size} req.size={} error={e:?}", req.size);
-        return Err(e.into());
+        return Err(record(e));
     }
     Ok((buf, mem, Some((heap, req.size))))
 }

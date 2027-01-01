@@ -53,7 +53,7 @@ fn polaris_selected_modules() {
         SEEN.lock().unwrap().clear();
         let p = unsafe { Pipelines::create(&dev, false, false, 32768, qreg,
             Sg32Policy::None, false, false, false, false, false, AttnSg16::Off, false,
-            false, false, false, false, false, vk::PipelineCache::null()) }.unwrap();
+            false, None, false, false, false, vk::PipelineCache::null()) }.unwrap();
         let seen = SEEN.lock().unwrap();
         assert!(seen.len() > 300);
         assert!(p.attn_sparse.is_some() == cfg!(feature = "polaris-fp32"));

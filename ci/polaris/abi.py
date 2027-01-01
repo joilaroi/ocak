@@ -32,13 +32,19 @@ def reflect(path):
 
 def check(out):
     src = pathlib.Path('crates/ocak-vk/src/pipelines.rs').read_text()
-    for name in ('moe_topk','moe_topk_groups','moe_topk_softmax','idx_topk','idx_score','idx_score4'):
+    for name in ('moe_topk','moe_topk_groups','moe_topk_softmax','idx_topk','idx_score','idx_score4','idx_topk_signed','idx_score_signed','idx_score4_signed'):
         pattern = r'"/'+name+r'\.spv"\)\),\s*"'+name+r'",\s*(\d+),\s*(\d+)'
         m = re.search(pattern,src)
         assert m, name
         n,size = map(int,m.groups())
         bindings,pc = reflect(out/(name+'.spv'))
-        required = {"idx_topk": (2,3,4), "idx_score": (0,1,2,5), "idx_score4": (0,1,2,5)}.get(name,range(n))
+        required = range(n)
+        if name.startswith('idx_topk'):
+            assert n == 5 and size == 32
+            required = (2,3,4)
+        if name.startswith('idx_score'):
+            assert n == 6 and size == 32
+            required = (0,1,2,3,5) if name.endswith('_signed') else (0,1,2,5)
         assert all((0,i) in bindings for i in required) and all(k == 0 and b < n for k,b in bindings) and size == pc, (name,n,size,bindings,pc)
         print('ABI',name,n,pc)
     moe = pathlib.Path('crates/ocak-vk/src/recorder/moe.rs').read_text()
