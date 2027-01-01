@@ -792,7 +792,7 @@ impl BatchCoordinator {
                                 };
                                 let mut jobs = Vec::with_capacity(failed.len());
                                 for pj in failed {
-                                    active.engine.abort_pending(pj.slot);
+                                    if !lost { active.engine.abort_pending(pj.slot); }
                                     jobs.push(BatchJob {
                                         model_id: target_model.clone(),
                                         greq: pj.greq,
@@ -900,7 +900,7 @@ impl BatchCoordinator {
                             add(tx.is_none(), greq, tx, lp_tx, done_tx);
                         }
                         for pj in pending.drain(..) {
-                            active.engine.abort_pending(pj.slot);
+                            if !e.needs_reload() { active.engine.abort_pending(pj.slot); }
                             add(true, pj.greq, pj.token_tx, pj.lp_tx, pj.done_tx);
                         }
                         if e.needs_reload() {
