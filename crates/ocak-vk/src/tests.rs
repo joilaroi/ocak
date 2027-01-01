@@ -6614,6 +6614,22 @@ fn vk_scratch_region_past_the_buffer_fails_the_recording() {
     rec.finish_and_wait().unwrap();
 }
 
+/// A step recorded ahead is submitted by a later recorder, which knows nothing of what failed while it was recorded.
+#[test]
+fn vk_step_recorded_ahead_with_a_failure_is_not_handed_out() {
+    let c = ctx();
+    let b = c.create_device_buffer(64).unwrap();
+    let mut rec = c.begin();
+    assert!(rec.can_split());
+    rec.update(&b, 0, &[0; 4]);
+    rec.submit(None).unwrap();
+    rec.begin_ahead().unwrap();
+    rec.update(&b, 1, &[0; 3]); // refused: not a whole number of words
+    assert!(rec.end_ahead().is_err());
+    rec.wait_and_read(&mut []).unwrap();
+    c.begin().finish_and_wait().unwrap();
+}
+
 /// Recordings from several threads take turns on the context, and each starts over at the beginning of the scratch the
 /// previous one used: every one gets the bits it gets alone.
 #[test]

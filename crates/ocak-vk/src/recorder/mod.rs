@@ -797,6 +797,10 @@ impl<'a> Recorder<'a> {
         assert!(self.in_ahead);
         unsafe { self.ctx.device.end_command_buffer(self.exec.cmd_buf)? };
         self.swap_ahead();
+        // A later recorder submits this step and knows nothing of what was refused while it was recorded.
+        if let Some(cause) = self.failed {
+            return Err(VkError::InvalidCopy(cause));
+        }
         self.exec.ahead_ticket += 1;
         Ok(Ahead(self.exec.ahead_ticket))
     }
