@@ -1159,6 +1159,27 @@ fn layered_placement(value: Option<&std::ffi::OsStr>) -> Result<bool, EngineErro
     }
 }
 
+/// The placement a layer really has once built. `built`: `None` without GPU experts, else whether it got its cache.
+fn effective_place(planned: Place, built: Option<bool>) -> Place {
+    match (built, planned) {
+        (None, _) => Place::Cpu,
+        (Some(false), Place::Host(_)) => Place::Host(0),
+        _ => planned,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn pe_effective_place_after_refusal() {
+    use Place::*;
+    assert_eq!(effective_place(Host(8), Some(false)), Host(0));
+    assert_eq!(effective_place(Host(8), Some(true)), Host(8));
+    assert_eq!(effective_place(DiskCached(8), None), Cpu);
+    assert_eq!(effective_place(DiskCached(8), Some(true)), DiskCached(8));
+    assert_eq!(effective_place(Resident, Some(false)), Resident);
+    assert_eq!(effective_place(Cpu, None), Cpu);
+}
+
 fn residency(p: Place) -> crate::placement_cost::Residency {
     use crate::placement_cost::Residency as R;
     match p {
@@ -1865,6 +1886,8 @@ impl Qwen4VkExec {
             let bytes = f.gate_exps.info.n_bytes + f.up_exps.info.n_bytes + f.down_exps.info.n_bytes;
             let w = [&f.gate_exps, &f.up_exps, &f.down_exps];
             let exp = build_exp(&ctx, &g, w, place[il], n_exp_total, ahead.as_ref())?;
+            // Recorded as built, as `replan` does: a refused cache holds no VRAM.
+            place[il] = effective_place(place[il], exp.as_ref().map(|e| e.cache.is_some()));
             match &exp {
                 None => n_cpu += 1,
                 Some(e) if e.is_disk() => {
