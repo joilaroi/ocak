@@ -1065,12 +1065,14 @@ impl NativeEngine {
                                 use_dflash = false;
                             }
                             let dtemp = if verify_greedy { 0.0 } else { req.sampler.temperature };
-                            match df.draft_sampled(next_tok, pos, k, dtemp) {
-                                Ok((d, dists)) => {
+                            // No draft from a ring that just failed to take its tokens.
+                            match use_dflash.then(|| df.draft_sampled(next_tok, pos, k, dtemp)) {
+                                None => {}
+                                Some(Ok((d, dists))) => {
                                     drafts = d;
                                     draft_dists = dists;
                                 }
-                                Err(e) => {
+                                Some(Err(e)) => {
                                     eprintln!("ocak: dflash draft failed ({e}); disabling for this turn");
                                     use_dflash = false;
                                 }

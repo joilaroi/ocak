@@ -625,7 +625,16 @@ impl DFlashDrafter {
 
     /// Project and inject the target layer features of `toks` (`[toks.len(), n_taps * n_embd]`) into the DFlash KV ring
     /// cache. `before`: all tokens of the sequence before them, of which the ring may lack some.
+    /// A failure can leave part of the rows written over older ones, so the whole ring is then forgotten.
     pub fn inject(&mut self, features: &[f32], before: &[u32], toks: &[u32]) -> Result<(), EngineError> {
+        let done = self.inject_rows(features, before, toks);
+        if done.is_err() {
+            self.reset();
+        }
+        done
+    }
+
+    fn inject_rows(&mut self, features: &[f32], before: &[u32], toks: &[u32]) -> Result<(), EngineError> {
         let (pos0, n_tokens) = (before.len(), toks.len());
         if n_tokens == 0 {
             return Ok(());
