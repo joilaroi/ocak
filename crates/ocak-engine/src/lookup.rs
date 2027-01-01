@@ -420,3 +420,16 @@ mod tests {
         assert!(run(&mut g, 400, 1.15, mixed) < 0.75 * 400.0);
     }
 }
+
+/// A missing measurement is not a zero cost: without a timed plain step nothing is drafted.
+#[cfg(test)]
+#[test]
+fn polaris_i4_no_draft_without_a_measured_plain_step() {
+    let mut g = LookupGate::default();
+    g.new_turn();
+    assert!(!g.worth(usize::MAX));
+    g.drafted_step(1e-3, 4);
+    assert!(!g.worth(usize::MAX));
+    g.plain_step(1e-3);
+    assert!(g.worth(usize::MAX));
+}

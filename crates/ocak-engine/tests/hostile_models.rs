@@ -1723,3 +1723,135 @@ fn both_ways_models_only_decide() {
     assert!(decide(&m, body).is_ok());
     assert!(run(&m.bytes(), "abc", BackendKind::CpuAvx2).unwrap_err().contains("/v1/systemone"));
 }
+
+/// Replies, stops, cancellations and the follow-up turn are the same with speculation as without it, on the CPU, so
+/// that the test needs no GPU. Only accepted tokens may reach the sampler, the stop filter and the reused state.
+#[cfg(not(feature = "polaris-fp32"))] // lookup is off in that profile
+mod verify_causality {
+    use super::*;
+
+    /// Block outputs are zeroed, so the next token depends on the current one only: a b c d e repeats (tokens 4..9),
+    /// which gives prompt lookup something to copy. With `ends`, `e` is followed by the end of sequence instead, and
+    /// otherwise a sampled reply leaves the cycle now and then.
+    fn periodic(mut m: Model, ends: bool) -> Model {
+        let d = N_EMBD as usize;
+        for t in &mut m.tensors {
+            let name = t.name.as_str();
+            if name.ends_with("attn_output.weight") || name.ends_with("ffn_down.weight") || name.ends_with("out_proj.weight") {
+                t.data.fill(0.0);
+            } else if name == "output_norm.weight" {
+                t.data.fill(1.0);
+            } else if name == "token_embd.weight" {
+                t.data.fill(0.0);
+                for (tok, row) in t.data.chunks_mut(d).enumerate() {
+                    row[if (4..9).contains(&tok) { tok - 4 } else { 0 }] = 1.0;
+                }
+            } else if name == "output.weight" {
+                t.data.fill(0.0);
+                for from in 0..5 {
+                    let next = if from < 4 { 5 + from } else if ends { 2 } else { 4 };
+                    t.data[next * d + from] = 1.0;
+                    // The second choice.
+                    t.data[if from == 2 { 2 } else { 4 + (from + 3) % 5 } * d + from] = 0.6;
+                }
+            }
+        }
+        m
+    }
+
+    fn load(m: &Model, tag: &str) -> NativeEngine {
+        let p = std::env::temp_dir().join(format!("ocak-causal-{tag}-{}.gguf", std::process::id()));
+        std::fs::write(&p, m.bytes()).unwrap();
+        let opts = EngineOptions { backend: BackendKind::CpuAvx2, max_ctx: 256, kv_pages: 64 };
+        let e = NativeEngine::load(&p, opts).unwrap();
+        std::fs::remove_file(&p).ok();
+        e
+    }
+
+    fn request(prompt: String, max_tokens: usize, temperature: f32, seed: u64) -> GenRequest {
+        GenRequest {
+            prompt: prompt.into(),
+            max_tokens,
+            parse_special: true,
+            sampler: ocak_engine::SamplerParams { temperature, seed, top_k: 3, ..Default::default() },
+            stop: Vec::new(),
+            json_mode: false,
+            json_schema: None,
+            forced_call: None,
+            logprobs: None,
+            thinking: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// One turn cut by the length, a cancellation or a stop string, then a second turn on the state it left.
+    fn turns(e: &mut NativeEngine, req: &GenRequest, cancel_at: usize) -> (Vec<u32>, String, FinishReason, Vec<u32>, (usize, usize)) {
+        let mut n = 0;
+        let first = e
+            .generate(req, |_, _| {
+                n += 1;
+                n != cancel_at
+            })
+            .unwrap();
+        let mut next = req.clone();
+        next.prompt = format!("{}{}ab", req.prompt, first.text).into();
+        (next.max_tokens, next.stop) = (12, Vec::new());
+        let second = e.generate(&next, |_, _| true).unwrap();
+        let t = &first.timings;
+        (first.tokens, first.text, first.finish_reason, second.tokens, (t.mtp_drafted, t.mtp_accepted))
+    }
+
+    fn compare(spec: &mut NativeEngine, plain: &mut NativeEngine, what: &str) -> (usize, usize) {
+        let (mut drafted, mut bad) = ((0, 0), Vec::new());
+        for (seed, temperature) in (1..5u64).flat_map(|s| [(s, 0.0), (s, 0.9)]) {
+            let prompt = format!("abcdeabdabcde{}abc", "abcde".repeat(seed as usize));
+            let full = request(prompt, 40, temperature, seed);
+            let mut run = |req: &GenRequest, cancel_at: usize, at: String| {
+                spec.clear_kv();
+                plain.clear_kv();
+                let a = turns(spec, req, cancel_at);
+                let b = turns(plain, req, cancel_at);
+                drafted = (drafted.0 + a.4 .0, drafted.1 + a.4 .1);
+                if (&a.0, &a.1, a.2, &a.3) != (&b.0, &b.1, b.2, &b.3) {
+                    bad.push(format!("{what} seed {seed} t {temperature} {at}: {:?} != {:?}", (a.0, a.2, a.3), (b.0, b.2, b.3)));
+                }
+                b.1
+            };
+            let text = run(&full, 0, "full".into());
+            for cut in 1..=24 {
+                run(&GenRequest { max_tokens: cut, ..full.clone() }, 0, format!("cut {cut}"));
+                run(&full, cut, format!("cancel {cut}"));
+            }
+            let chars: Vec<char> = text.chars().collect();
+            for at in (1..chars.len().saturating_sub(3)).step_by(3) {
+                let stop = chars[at..at + 3].iter().collect::<String>();
+                run(&GenRequest { stop: vec![stop.clone()], ..full.clone() }, 0, format!("stop {stop:?}"));
+            }
+        }
+        assert!(bad.is_empty(), "{} mismatches, first: {}", bad.len(), bad[0]);
+        drafted
+    }
+
+    fn lookup_matches_plain(model: fn() -> Model, tag: &str) {
+        for ends in [false, true] {
+            let mut spec = load(&periodic(model(), ends), &format!("{tag}-s{ends}"));
+            let mut plain = load(&periodic(model(), ends), &format!("{tag}-p{ends}"));
+            plain.set_prompt_lookup(false);
+            let drafted = compare(&mut spec, &mut plain, &format!("{tag} ends={ends}"));
+            println!("{tag} ends={ends}: drafted, accepted = {drafted:?}");
+            // The end of sequence is never in the history, so with `ends` every draft made there is rejected.
+            assert!(drafted.0 > drafted.1, "no draft was rejected");
+            assert!(ends || drafted.1 > 0, "no draft was accepted");
+        }
+    }
+
+    #[test]
+    fn prompt_lookup_is_causal_cpu() {
+        lookup_matches_plain(Model::tiny, "dense");
+    }
+
+    #[test]
+    fn prompt_lookup_is_causal_on_a_recurrent_model_cpu() {
+        lookup_matches_plain(|| without_head(Model::tiny_mtp(2)), "recurrent");
+    }
+}
