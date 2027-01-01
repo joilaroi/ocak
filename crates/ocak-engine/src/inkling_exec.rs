@@ -941,21 +941,19 @@ impl InklingExec {
             let t_gu = g.tensor(&ex.gu_name).unwrap();
             let t_dn = g.tensor(&ex.dn_name).unwrap();
             let put_vram = vram_moe_placed < resident_layers;
-            let mut to_gtt = |c: &Arc<VkContext>| {
+            let mut to_gtt = |c: &Arc<VkContext>| -> Result<_, EngineError> {
                 let need = t_gu.n_bytes + t_dn.n_bytes;
-                if need > gtt_left {
-                    return None;
-                }
-                let b_gu = c.create_gtt_buffer_from_slice(g.tensor_data(t_gu)).ok()?;
-                let b_dn = c.create_gtt_buffer_from_slice(g.tensor_data(t_dn)).ok()?;
+                if need > gtt_left { return Ok(None); }
+                let Some(b_gu) = crate::expert_cache::optional_storage(c.create_gtt_buffer_from_slice(g.tensor_data(t_gu)))? else { return Ok(None) };
+                let Some(b_dn) = crate::expert_cache::optional_storage(c.create_gtt_buffer_from_slice(g.tensor_data(t_dn)))? else { return Ok(None) };
                 gtt_left -= need;
-                Some((b_gu, b_dn))
+                Ok(Some((b_gu, b_dn)))
             };
             let (gpu_gu, gpu_dn) =
                 if let (Some(c), Ok(wt_gu), Ok(wt_dn)) = (vk.as_ref(), WType::from_ggml(t_gu.ty), WType::from_ggml(t_dn.ty)) {
                     if put_vram {
-                        let b_gu = c.create_device_buffer(t_gu.n_bytes).ok();
-                        let b_dn = c.create_device_buffer(t_dn.n_bytes).ok();
+                        let b_gu = crate::expert_cache::optional_storage(c.create_device_buffer(t_gu.n_bytes))?;
+                        let b_dn = crate::expert_cache::optional_storage(c.create_device_buffer(t_dn.n_bytes))?;
                         if let (Some(b_gu), Some(b_dn)) = (b_gu, b_dn) {
                             c.upload(&b_gu, 0, g.tensor_data(t_gu))
                                 .map_err(|e| EngineError::Backend(e.to_string()))?;
@@ -964,7 +962,7 @@ impl InklingExec {
                             vram_moe_placed += 1;
                             gpu_moe_count += 1;
                             (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
-                        } else if let Some((b_gu, b_dn)) = to_gtt(c) {
+                        } else if let Some((b_gu, b_dn)) = to_gtt(c)? {
                             gpu_moe_count += 1;
                             ex.gtt = true;
                             (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))
@@ -977,7 +975,7 @@ impl InklingExec {
                         gpu_moe_count += 1;
                         (ex.gtt, ex.on_disk) = (true, true);
                         (Some((stand_in()?, wt_gu)), Some((stand_in()?, wt_dn)))
-                    } else if let Some((b_gu, b_dn)) = to_gtt(c) {
+                    } else if let Some((b_gu, b_dn)) = to_gtt(c)? {
                         gpu_moe_count += 1;
                         ex.gtt = true;
                         (Some((b_gu, wt_gu)), Some((b_dn, wt_dn)))

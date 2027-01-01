@@ -615,9 +615,8 @@ impl XingExec {
         let (cache_slot_ids, cache_misses) = match (&vk, cache_slots > 0) {
             (Some(c), true) => (
                 // A verify looks its tokens up in groups, but numbers the slots of all of them.
-                c.create_device_buffer((crate::expert_cache::MAX_IDS.max((XING_MAX_DRAFTS + 1) * cfg.n_used) * 4) as u64)
-                    .ok(),
-                c.create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64).ok(),
+                crate::expert_cache::optional_storage(c.create_device_buffer((crate::expert_cache::MAX_IDS.max((XING_MAX_DRAFTS + 1) * cfg.n_used) * 4) as u64))?,
+                crate::expert_cache::optional_storage(c.create_device_buffer(((1 + 2 * crate::expert_cache::MAX_IDS) * 4) as u64))?,
             ),
             _ => (None, None),
         };
@@ -632,8 +631,8 @@ impl XingExec {
                         .max()
                         .unwrap_or(0)
                 };
-                let mk = |name: &str| c.create_device_buffer(max_bytes(name).max(4)).ok();
-                match (mk("ffn_gate_exps.weight"), mk("ffn_up_exps.weight"), mk("ffn_down_exps.weight")) {
+                let mk = |name: &str| crate::expert_cache::optional_storage(c.create_device_buffer(max_bytes(name).max(4)));
+                match (mk("ffn_gate_exps.weight")?, mk("ffn_up_exps.weight")?, mk("ffn_down_exps.weight")?) {
                     (Some(a), Some(b), Some(d)) => Some([a, b, d]),
                     _ => None,
                 }
@@ -646,7 +645,7 @@ impl XingExec {
             Some(c) => {
                 let sizes = (cfg.n_layer, cfg.n_used, cfg.n_expert);
                 let name = |i: usize, s: &str| format!("blk.{i}.{s}");
-                let can = moe_stage.is_some() && cache_slots >= cfg.n_used && cfg.n_expert <= 256;
+                let can = moe_stage.is_some() && cache_slot_ids.is_some() && cache_misses.is_some() && cache_slots >= cfg.n_used && cfg.n_expert <= 256;
                 DiskIo::open(c, &g, sizes, &name, &EXPERT_TENSORS, &moe_indices[gpu_moe_target..], can)?
             }
             None => None,

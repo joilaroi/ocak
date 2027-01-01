@@ -595,6 +595,24 @@ mod tests {
     }
 }
 
+/// Only allocation pressure allows the loader to choose a lower tier.
+#[cfg(feature = "vulkan")]
+pub(crate) fn optional_storage<T>(r: Result<T, ocak_vk::VkError>) -> Result<Option<T>, crate::exec::EngineError> {
+    match r {
+        Ok(v) => Ok(Some(v)),
+        Err(e) if e.optional_allocation_failure() => Ok(None),
+        Err(e) => Err(crate::exec::EngineError::Backend(e.to_string())),
+    }
+}
+
+#[cfg(all(test, feature = "vulkan"))]
+#[test]
+fn pe_storage_fault_is_not_a_cache_miss() {
+    assert_eq!(optional_storage(Ok(7)).unwrap(), Some(7));
+    let err = optional_storage::<()>(Err(ocak_vk::VkError::InvalidCopy("extent"))).unwrap_err();
+    assert!(err.to_string().contains("extent"));
+}
+
 #[cfg(feature = "vulkan")]
 pub(crate) fn disk_group(slots: u32, used: u32) -> Result<u32, crate::exec::EngineError> {
     let count = slots.min(MAX_IDS as u32);

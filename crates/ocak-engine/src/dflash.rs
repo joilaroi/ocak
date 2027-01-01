@@ -196,7 +196,7 @@ fn free_vram_now(ctx: &VkContext) -> u64 {
 
 /// A copy of `src` for `ctx`, in its VRAM if `in_vram` (and there is room), else in host memory.
 pub(crate) fn copy_table(from: &VkContext, src: &Buffer, ctx: &Arc<VkContext>, in_vram: bool) -> Result<Arc<Buffer>, EngineError> {
-    let dst = in_vram.then(|| ctx.create_device_buffer(src.size()).ok()).flatten();
+    let dst = if in_vram { crate::expert_cache::optional_storage(ctx.create_device_buffer(src.size()))? } else { None };
     let dst = match dst {
         Some(b) => b,
         None => ctx.create_gtt_buffer(src.size()).map_err(be)?,

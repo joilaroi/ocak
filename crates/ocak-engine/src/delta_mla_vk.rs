@@ -529,7 +529,7 @@ impl DeltaMlaVkExec {
                 .min(MAX_SLOTS),
         );
         let stage = if p.stage > 0 {
-            ctx.create_device_buffer(p.stage).ok()
+            crate::expert_cache::optional_storage(ctx.create_device_buffer(p.stage))?
         } else {
             None
         };

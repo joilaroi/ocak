@@ -594,8 +594,8 @@ impl VkExec {
                     .unwrap_or(0)
                     .max(4)
             };
-            let mkb = |n: u64| ctx.create_device_buffer(n).ok();
-            match (mkb(mx(stage_names[0])), mkb(mx(stage_names[1])), mkb(mx(stage_names[2]))) {
+            let mkb = |n: u64| crate::expert_cache::optional_storage(ctx.create_device_buffer(n));
+            match (mkb(mx(stage_names[0]))?, mkb(mx(stage_names[1]))?, mkb(mx(stage_names[2]))?) {
                 (Some(a), Some(b), Some(d)) => Some([a, b, d]),
                 _ => None,
             }
