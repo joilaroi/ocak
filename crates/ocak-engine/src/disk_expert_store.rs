@@ -507,13 +507,15 @@ fn try_open_sidecar_at(
     if !sc_path.exists() {
         return Ok(None);
     }
-    let meta_file = File::open(sc_path).map_err(|e| format!("open {}: {e}", sc_path.display()))?;
-    let file_len = meta_file.metadata().map_err(|e| format!("stat {}: {e}", sc_path.display()))?.len();
+    // Metadata and payload must refer to the same generation across atomic replacement.
+    let shard = open_shard(sc_path, want_direct).map_err(|e| e.to_string())?;
+    let file_len = shard.file.metadata().map_err(|e| format!("stat {}: {e}", sc_path.display()))?.len();
+    let mut bounce = AlignedBuf::new(2 * ALIGN);
     if file_len < ALIGN as u64 {
         return Err(format!("truncated header ({file_len} bytes)"));
     }
     let mut prefix = [0u8; SIDECAR_HDR_PREFIX];
-    read_exact_at(&meta_file, 0, &mut prefix).map_err(|e| format!("read header prefix: {e}"))?;
+    read_shard_slice(&shard, 0, &mut prefix, &mut bounce).map_err(|e| format!("read header prefix: {e}"))?;
     if &prefix[0..8] != SIDECAR_MAGIC {
         return Err("bad magic".into());
     }
@@ -526,10 +528,10 @@ fn try_open_sidecar_at(
     let sc_src_hash = u64::from_le_bytes(prefix[24..32].try_into().unwrap());
     let hdr_bytes = u64::from_le_bytes(prefix[32..40].try_into().unwrap()) as usize;
     let total_bytes = u64::from_le_bytes(prefix[40..48].try_into().unwrap());
-    if total_bytes != file_len
+    if sc_n_layers > MAX_MANIFEST_LAYERS || total_bytes != file_len
         || hdr_bytes as u64 > file_len
         || hdr_bytes < SIDECAR_HDR_PREFIX + sc_n_layers * SIDECAR_ENTRY_BYTES
-        || !hdr_bytes.is_multiple_of(ALIGN)
+        || hdr_bytes != (SIDECAR_HDR_PREFIX + sc_n_layers * SIDECAR_ENTRY_BYTES).next_multiple_of(ALIGN)
     {
         return Err(format!(
             "size/header mismatch (file={file_len}, expected={total_bytes}, hdr={hdr_bytes})"
@@ -544,8 +546,20 @@ fn try_open_sidecar_at(
         return Err(format!("layer count {sc_n_layers} < {need_layers}"));
     }
     let mut entries = vec![0u8; sc_n_layers * SIDECAR_ENTRY_BYTES];
-    read_exact_at(&meta_file, SIDECAR_HDR_PREFIX as u64, &mut entries).map_err(|e| format!("read layer table: {e}"))?;
-    drop(meta_file);
+    read_shard_slice(&shard, SIDECAR_HDR_PREFIX as u64, &mut entries, &mut bounce).map_err(|e| format!("read layer table: {e}"))?;
+    // Validate even entries omitted by this loader (partially resident models).
+    let mut next = hdr_bytes as u64;
+    for eb in entries.chunks_exact(SIDECAR_ENTRY_BYTES) {
+        if eb.iter().all(|&b| b == 0) { continue; }
+        let field = |i| u32::from_le_bytes(eb[i..i+4].try_into().unwrap()) as u64;
+        let base = u64::from_le_bytes(eb[16..24].try_into().unwrap());
+        if field(0) != 1 || field(4) == 0 || field(8) == 0 || base != next
+            || field(12) != field(8).next_multiple_of(ALIGN as u64) {
+            return Err("noncanonical sidecar record".into());
+        }
+        next = next.checked_add(field(4) * field(12)).ok_or("sidecar extent overflow")?;
+    }
+    if next != file_len { return Err("sidecar extent mismatch".into()); }
 
     let mut sc_layers: Vec<Option<PackedLayerDesc>> = vec![None; layers.len()];
     for (il, desc_opt) in layers.iter().enumerate() {
@@ -578,7 +592,6 @@ fn try_open_sidecar_at(
         });
     }
 
-    let shard = open_shard(sc_path, want_direct).map_err(|e| e.to_string())?;
     Ok(Some(PackedSidecar {
         shard,
         layers: sc_layers,
@@ -598,7 +611,52 @@ fn build_sidecar(
     build_sidecar_at(&sc_path, shards, prefill_shards, layers, want_direct)
 }
 
+// A persistent sibling inode avoids the unlink/relock race. The OS releases the lock on exit.
+fn sidecar_writer(path: &Path) -> Result<File, EngineError> {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".lock");
+    let f = OpenOptions::new().write(true).create(true).truncate(false).open(name)
+        .map_err(|e| EngineError::Backend(format!("sidecar lock open: {e}")))?;
+    f.lock().map_err(|e| EngineError::Backend(format!("sidecar lock: {e}")))?;
+    Ok(f)
+}
+
+fn refuse_backbone_dependency(path: &Path) -> Result<(), EngineError> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let io = |e| EngineError::Backend(format!("check sidecar dependents: {e}"));
+    for entry in std::fs::read_dir(dir).map_err(io)? {
+        let p = entry.map_err(io)?.path();
+        if !p.is_file() || p == path { continue; }
+        // A backbone may have a nonstandard extension. Never follow unrelated data past its magic.
+        let mut magic = [0; 4];
+        let f = File::open(&p).map_err(io)?;
+        if f.metadata().map_err(io)?.len() < 4 { continue; }
+        read_exact_at(&f, 0, &mut magic).map_err(io)?;
+        if &magic != b"GGUF" { continue; }
+        let g = GgufFile::open_as_stored(&p)
+            .map_err(|e| EngineError::Backend(format!("cannot exclude a dependency in {}: {e}", p.display())))?;
+        if let Some(name) = g.get_str(KV_EXPERTS_SIDECAR) {
+            let other = dir.join(name);
+            if other == path || (other.exists() && other.canonicalize().map_err(io)? == path.canonicalize().map_err(io)?) {
+                return Err(EngineError::Backend(format!("{} is referenced by {}; choose another sidecar", path.display(), p.display())));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn build_sidecar_at(
+    sc_path: &Path,
+    shards: &[ShardFile],
+    prefill_shards: &[ShardFile],
+    layers: &[Option<LayerDiskDesc>],
+    want_direct: bool,
+) -> Result<PackedSidecar, EngineError> {
+    let _writer = sidecar_writer(sc_path)?;
+    build_locked(sc_path, shards, prefill_shards, layers, want_direct)
+}
+
+fn build_locked(
     sc_path: &Path,
     shards: &[ShardFile],
     prefill_shards: &[ShardFile],
@@ -615,8 +673,10 @@ fn build_sidecar_at(
             )));
         }
     }
+    if sc_path.exists() { refuse_backbone_dependency(sc_path)?; }
     let mut tmp_os = sc_path.as_os_str().to_os_string();
-    tmp_os.push(".tmp");
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    tmp_os.push(format!(".{}-{}.tmp", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
     let tmp_path = PathBuf::from(tmp_os);
 
     let (src_size, src_hash) = compute_source_fingerprint(shards)?;
@@ -636,8 +696,8 @@ fn build_sidecar_at(
         est_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
     );
 
+    let mut f = File::create_new(&tmp_path).map_err(|e| EngineError::Backend(format!("create sidecar tmp {}: {e}", tmp_path.display())))?;
     let build_res = (|| -> Result<(Vec<Option<PackedLayerDesc>>, u64), EngineError> {
-        let mut f = File::create(&tmp_path).map_err(|e| EngineError::Backend(format!("create sidecar tmp {}: {e}", tmp_path.display())))?;
         let mut hdr = vec![0u8; hdr_bytes];
         f.write_all(&hdr)
             .map_err(|e| EngineError::Backend(format!("write sidecar header placeholder: {e}")))?;
@@ -748,9 +808,6 @@ fn build_sidecar_at(
             .map_err(|e| EngineError::Backend(format!("sync sidecar {}: {e}", tmp_path.display())))?;
         drop(f);
 
-        if sc_path.exists() {
-            let _ = std::fs::remove_file(sc_path);
-        }
         std::fs::rename(&tmp_path, sc_path)
             .map_err(|e| EngineError::Backend(format!("rename {} -> {}: {e}", tmp_path.display(), sc_path.display())))?;
         let dt = t0.elapsed().as_secs_f64().max(1e-6);
@@ -1278,6 +1335,10 @@ pub fn split_gguf_experts(
             _ => default_sc,
         },
     };
+    let _writer = sidecar_writer(&sc_path)?;
+    if backbone_dst.exists() || sc_path == backbone_dst {
+        return Err(EngineError::Backend("conflicting split destination".into()));
+    }
     let (sc, reused_sidecar) = match try_open_sidecar_at(&sc_path, src_size, src_hash, &layers, false) {
         Ok(Some(existing)) => {
             eprintln!(
@@ -1287,7 +1348,7 @@ pub fn split_gguf_experts(
             );
             (existing, true)
         }
-        _ => (build_sidecar_at(&sc_path, &shards, &prefill_shards, &layers, false)?, false),
+        _ => (build_locked(&sc_path, &shards, &prefill_shards, &layers, false)?, false),
     };
     let sidecar_bytes = sc.total_bytes;
     drop(sc);
@@ -1391,6 +1452,10 @@ pub fn split_gguf_experts(
             return Err(EngineError::Backend("verified backbone is missing ocak.experts_manifest".into()));
         }
         drop(check);
+        // A sampled fingerprint is not proof of byte identity, even when keeping the original.
+        if reused_sidecar || delete_source {
+            compare_split_with_source(&g, &partial_path)?;
+        }
         std::fs::rename(&partial_path, backbone_dst)
             .map_err(|e| EngineError::Backend(format!("rename {} -> {}: {e}", partial_path.display(), backbone_dst.display())))?;
         Ok(len)
@@ -1403,19 +1468,6 @@ pub fn split_gguf_experts(
             return Err(e);
         }
     };
-
-    if delete_source {
-        if let Err(e) = compare_split_with_source(&g, backbone_dst) {
-            // Out of the way for another try; a sidecar that was there before is the user's to remove.
-            let _ = std::fs::remove_file(backbone_dst);
-            return Err(match e {
-                EngineError::Backend(why) => {
-                    EngineError::Backend(format!("{why}. Delete {} and try again to have it built anew", sc_path.display()))
-                }
-                e => e,
-            });
-        }
-    }
 
     // Release all file handles on `src` before post-check & optional deletion (required on Windows).
     let src_files = ocak_gguf::model_files(src);

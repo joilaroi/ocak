@@ -168,7 +168,6 @@ fn r1_source_change_between_samples_must_refuse_sidecar() {
 }
 
 #[test]
-#[ignore = "DISCO: reproduced gap, run with --ignored"]
 fn r2_shifted_layer_offset_must_refuse_sidecar() {
     let t = Tmp::new("r2a");
     let (src, sc) = (t.0.join("m.gguf"), t.0.join("m.gguf.ocak-exp"));
@@ -236,7 +235,6 @@ fn r2_corrupt_payload_of_sole_source_must_not_restore_silently() {
 }
 
 #[test]
-#[ignore = "DISCO: reproduced gap, run with --ignored"]
 fn r4_build_must_not_replace_sole_source_sidecar() {
     let t = Tmp::new("r4a");
     let (src, bb) = (t.0.join("m.gguf"), t.0.join("m-backbone.gguf"));
@@ -255,7 +253,6 @@ fn r4_build_must_not_replace_sole_source_sidecar() {
 }
 
 #[test]
-#[ignore = "DISCO: reproduced gap, run with --ignored"]
 fn r4_second_split_must_not_replace_sole_source_sidecar() {
     let t = Tmp::new("r4b");
     let (src, bb) = (t.0.join("m.gguf"), t.0.join("m-backbone.gguf"));
@@ -309,6 +306,7 @@ fn r3_concurrent_builders_never_publish_incomplete_state() {
         }
     }
     println!("rounds={rounds} ok={ok} err={err} ok_with_wrong_bytes={bad_ok} published_bad={bad_file}");
+    assert!(ok >= rounds);
     assert_eq!((bad_ok, bad_file), (0, 0));
 }
 
@@ -405,6 +403,7 @@ fn r3_killed_second_process_must_not_leave_incomplete_sidecar() {
         }
     }
     println!("rounds={rounds} first_ok={first_ok} persistent_bad={persistent_bad} accepted_on_reopen={accepted_bad}");
+    assert!(first_ok > 0);
     assert_eq!(persistent_bad, 0);
 }
 
@@ -432,4 +431,18 @@ fn r4_runtime_build_mode_must_not_replace_sole_source_sidecar() {
             r.map_err(|e| e.to_string())
         );
     }
+}
+
+#[test]
+fn pe_split_reuse_compares_unsampled_bytes_even_when_source_is_kept() {
+    let t = Tmp::new("reuse");
+    let (src, bb) = (t.0.join("m.gguf"), t.0.join("new.gguf"));
+    write_gguf(&src, 3, 64, 1);
+    let sc = sidecar_path_for(&src);
+    build(&src, &sc).unwrap();
+    let at = load(&src).layers[1].unwrap().base_off[0] + 5;
+    flip(&src, at);
+    assert!(reopen(&src, &sc).unwrap().is_some()); // header alone is insufficient
+    assert!(split_gguf_experts(&src, &bb, None, false).is_err());
+    assert!(src.exists() && sc.exists() && !bb.exists());
 }
