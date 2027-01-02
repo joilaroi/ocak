@@ -1002,16 +1002,30 @@ impl Talk {
         let mut live = self.live.take().ok_or_else(|| Refusal::failed("the conversation is over"))?;
         let done = on_engine(&self.st, &self.model.entry.id, move |e| {
             let r = f(e, &mut live);
-            let lost = r.as_ref().is_err_and(EngineError::is_device_lost);
-            match (r, lost) {
-                (Err(e), true) => Err(e),
-                (r, _) => Ok((live, r)),
-            }
+            finish_live_job(live, r)
         });
         let (live, r) = done.await?;
         self.live = Some(live);
         r.map_err(Refusal::failed)
     }
+}
+
+// A retired instance must reach run_steps before the next pending chunk.
+fn finish_live_job<L, T>(live: L, r: Result<T, EngineError>) -> Result<(L, Result<T, EngineError>), EngineError> {
+    use crate::state::Reload;
+    match r {
+        Err(e) if e.needs_reload() => Err(e),
+        r => Ok((live, r)),
+    }
+}
+
+#[test]
+fn pe_live_retirement_reaches_batcher() {
+    for msg in ["instance retired: first", "vulkan context retired: first", "ERROR_DEVICE_LOST"] {
+        let err = finish_live_job((), Err::<(), _>(EngineError::Backend(msg.into()))).unwrap_err();
+        assert!(err.to_string().contains(msg));
+    }
+    assert!(matches!(finish_live_job(1, Err::<(), _>(EngineError::KvExhausted)), Ok((1, Err(EngineError::KvExhausted)))));
 }
 
 /// The name and the arguments of a call.

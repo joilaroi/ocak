@@ -1268,7 +1268,7 @@ impl NativeEngine {
     }
 
     /// One decode step for a single slot through the working state (hybrid: slot state in/out).
-    fn forward_one_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
+    pub(super) fn forward_one_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {
         // A chunked hybrid prompt in progress owns the working recurrent state: park it while this slot uses it.
         let parked = if self.hybrid_pending { self.exec.export_recurrent()? } else { None };
         if self.hybrid_pending && parked.is_none() {
@@ -1280,10 +1280,13 @@ impl NativeEngine {
             }
             let forward = self.forward_loaded_slot(s);
             let save = s.rec_slot.map(|id| self.exec.slot_state_save(id)).transpose();
-            forward.and(save.map(|_| ()))
+            let saved = save.map(|_| ()).map_err(EngineError::unproven_restore);
+            match forward {
+                Ok(()) => saved,
+                Err(e) => Err(e.after_cleanup(saved)),
+            }
         })();
-        let restored = parked.map(|state| self.exec.import_recurrent(&state)).transpose();
-        result.and(restored.map(|_| ()))
+        self.restore_parked(parked, result)
     }
 
     fn forward_loaded_slot(&mut self, s: &mut ActiveSlot) -> Result<(), EngineError> {

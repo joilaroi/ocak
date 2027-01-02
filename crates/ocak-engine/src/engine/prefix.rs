@@ -270,6 +270,25 @@ impl RecSnapCache {
 }
 
 impl NativeEngine {
+    /// A parked prompt owns the working state. Even a declined import cannot
+    /// be treated as a successful restore of that prompt.
+    fn require_recurrent(&mut self, state: &[u8]) -> Result<(), EngineError> {
+        match self.exec.import_recurrent(state) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(EngineError::unproven_restore(EngineError::Backend("recurrent import declined".into()))),
+            Err(e) => Err(EngineError::unproven_restore(e)),
+        }
+    }
+
+    pub(super) fn restore_parked<T>(&mut self, parked: Option<Vec<u8>>, result: Result<T, EngineError>) -> Result<T, EngineError> {
+        let Some(state) = parked else { return result };
+        let restored = self.require_recurrent(&state);
+        match result {
+            Ok(v) => restored.map(|()| v),
+            Err(e) => Err(e.after_cleanup(restored)),
+        }
+    }
+
     /// Keeps the prompt's pages for later requests, unless its logits are NaN: such pages would break those too.
     pub(super) fn cache_prompt(&mut self, keys: &[u32], pages: &[u32]) {
         if !crate::sampler::all_nan(self.exec.logits()) {
@@ -681,12 +700,14 @@ impl NativeEngine {
         if !pages.is_empty() {
             let keys = prefix_page_keys(&tokens[..pm.matched_tokens]);
             if let Some((len, state)) = self.rec.lookup(&keys, pm.matched_tokens / PAGE_TOKENS) {
-                if self.exec.import_recurrent(&state)? {
-                    let keep = len / PAGE_TOKENS;
-                    self.pager.release(&pages[keep..]);
-                    pages.truncate(keep);
-                    return Ok((len, pages));
+                if let Err(e) = self.require_recurrent(&state) {
+                    self.pager.release(&pages);
+                    return Err(e);
                 }
+                let keep = len / PAGE_TOKENS;
+                self.pager.release(&pages[keep..]);
+                pages.truncate(keep);
+                return Ok((len, pages));
             }
         }
         self.pager.release(&pages);

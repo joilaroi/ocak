@@ -344,14 +344,13 @@ impl NativeEngine {
         }
         let r = self.exec.slot_state_load(id).and_then(|()| {
             let r = f(self, live);
-            let saved = self.exec.slot_state_save(id);
-            r.and_then(|v| saved.map(|()| v))
+            let saved = self.exec.slot_state_save(id).map_err(EngineError::unproven_restore);
+            match r {
+                Ok(v) => saved.map(|()| v),
+                Err(e) => Err(e.after_cleanup(saved)),
+            }
         });
-        let restored = parked.map(|state| self.exec.import_recurrent(&state)).transpose();
-        match (r, restored) {
-            (Ok(_), Err(e)) => Err(e),
-            (r, _) => r,
-        }
+        self.restore_parked(parked, r)
     }
 
     /// Starts a live conversation. `tools`: the system prompt describes tools, and every step has a silent part, see
@@ -902,6 +901,8 @@ mod tests {
         /// Rotary positions of everything fed.
         ropes: Vec<[i32; 3]>,
         delta: i64,
+        fail_import: bool,
+        decline_import: bool,
     }
 
     impl Stage {
@@ -996,6 +997,10 @@ mod tests {
             Ok(Some(self.stage.lock().unwrap().state.to_le_bytes().to_vec()))
         }
         fn import_recurrent(&mut self, data: &[u8]) -> Result<bool, EngineError> {
+            if self.stage.lock().unwrap().decline_import { return Ok(false); }
+            if self.stage.lock().unwrap().fail_import {
+                return Err(EngineError::Backend("injected: out of memory restoring recurrent state".into()));
+            }
             self.stage.lock().unwrap().state = usize::from_le_bytes(data.try_into().unwrap());
             Ok(true)
         }
@@ -1048,6 +1053,81 @@ mod tests {
         let all: Vec<u32> = std::iter::from_fn(|| e.pager.alloc_page()).collect();
         e.pager.release(&all);
         all.len()
+    }
+
+    /// REV-INTEGRACAO: failed restore of the parked (pending request) state on the live path.
+    #[test]
+    fn rev_int_live_unproven_restore() {
+        let words = protocol();
+        let (mut e, stage, _file) = engine("revint", &words.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut live = e.live_open("a", false, 1).unwrap();
+        let sound = vec![vec![1.0; 8]; ROWS_PER_SECOND];
+        {
+            let mut s = stage.lock().unwrap();
+            (s.script, s.state, s.fail_import) = ([LISTEN].into_iter().collect(), 555, true);
+        }
+        e.hybrid_pending = true; // another request's prompt is half read, its state is 555
+        let err = e.live_step(&mut live, None, &sound, &[], true).err().expect("restore must fail");
+        let after = stage.lock().unwrap().state;
+        println!("REVINT err={err} needs_reload={} is_device_lost={} hybrid_pending={} state=555->{after}",
+            err.needs_reload(), err.is_device_lost(), e.hybrid_pending);
+        assert!(err.needs_reload(), "contract: an unproven restore must retire the instance; got: {err}");
+    }
+
+    /// REV-INTEGRACAO: same restore failure on the multi-slot single-step path (`forward_one_slot`).
+    #[test]
+    fn rev_int_slot_unproven_restore() {
+        let words = protocol();
+        let (mut e, stage, _file) = engine("revslot", &words.iter().map(String::as_str).collect::<Vec<_>>());
+        let req = crate::GenRequest {
+            prompt: "a".into(), parse_special: false, max_tokens: 4, sampler: Default::default(), stop: Vec::new(),
+            json_mode: false, json_schema: None, forced_call: None, logprobs: None, thinking: None, images: Vec::new(), hiddens: None,
+        };
+        let mut slot = e.open_slot(req).expect("slot");
+        // The fake executor has one state and checks it against the position, so the parked value is this position.
+        let next = slot.tokens[0];
+        slot.tokens.push(next); // the token a step would have just sampled
+        let parked = slot.tokens.len() - 1;
+        {
+            let mut s = stage.lock().unwrap();
+            (s.state, s.fail_import) = (parked, true);
+        }
+        e.hybrid_pending = true; // another request's prompt is half read, its state is `parked`
+        let err = e.forward_one_slot(&mut slot).expect_err("restore must fail");
+        let after = stage.lock().unwrap().state;
+        println!("REVSLOT err={err} needs_reload={} state={parked}->{after} hybrid_pending={}", err.needs_reload(), e.hybrid_pending);
+        assert!(err.needs_reload(), "contract: an unproven restore must retire the instance; got: {err}");
+    }
+
+    #[test]
+    fn rev_int_decline_double_failure_and_prefix_lease() {
+        let words = protocol();
+        let (mut e, stage, _file) = engine("revdouble", &words.iter().map(String::as_str).collect::<Vec<_>>());
+        let mut live = e.live_open("a", false, 1).unwrap();
+        e.hybrid_pending = true;
+        for decline in [true, false] {
+            {
+                let mut s = stage.lock().unwrap();
+                s.decline_import = decline;
+                s.fail_import = !decline;
+            }
+            let err = e.live_with(&mut live, |_, _| Err::<(), _>(EngineError::Input("first failure".into()))).unwrap_err();
+            let msg = err.to_string();
+            assert!(err.needs_reload() && !err.is_device_lost());
+            assert!(msg.find("first failure").unwrap() < msg.find("restore unproven").unwrap());
+            assert!(msg.contains(if decline { "declined" } else { "injected" }));
+        }
+        e.hybrid_pending = false;
+        e.rec = super::super::prefix::RecSnapCache::new(4096);
+        let tokens = vec![1; ocak_kv::PAGE_TOKENS + 1];
+        let available = free_pages(&mut e);
+        let page = e.pager.alloc_page().unwrap();
+        e.pager.insert_prefix(&tokens[..ocak_kv::PAGE_TOKENS], &[page]);
+        e.pager.release(&[page]);
+        e.store_snapshot(&tokens, ocak_kv::PAGE_TOKENS);
+        let err = e.match_prefix_for_prompt(&tokens).unwrap_err();
+        assert!(err.needs_reload());
+        assert_eq!(free_pages(&mut e), available);
     }
 
     #[test]
