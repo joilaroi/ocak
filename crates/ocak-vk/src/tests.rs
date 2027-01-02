@@ -1727,7 +1727,7 @@ fn vk_idx_topk_matches_cpu() {
 #[test]
 fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
     let c = ctx();
-    if !c.has_fp16() {
+    if !c.sparse_ready() {
         return;
     }
     let mut rng = Lcg(77);
@@ -1816,7 +1816,7 @@ fn vk_qwen4_attn_sparse_all_blocks_equals_dense() {
 #[test]
 fn vk_rba_bank_matches_direct_attn_sparse_bit_exact() {
     let c = ctx();
-    if !c.has_fp16() {
+    if !c.sparse_ready() {
         return;
     }
     let mut rng = Lcg(91);

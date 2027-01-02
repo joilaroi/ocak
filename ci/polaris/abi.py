@@ -47,6 +47,12 @@ def check(out):
             required = (0,1,2,3,5) if name.endswith('_signed') else (0,1,2,5)
         assert all((0,i) in bindings for i in required) and all(k == 0 and b < n for k,b in bindings) and size == pc, (name,n,size,bindings,pc)
         print('ABI',name,n,pc)
+    # v0.23 added cnt_off and the optional cold buffer. Check both independently.
+    for name, count, size in [('attn_sparse',7,44), ('attn_sparse_rba',8,44), ('rba_resolve',5,36), ('rba_admit',3,4)]:
+        bindings, pc = reflect(out/(name+'.spv'))
+        assert bindings == [(0,i) for i in range(count)] and pc == size, (name,bindings,pc)
+        assert f'"{name}", {count}, {size}' in src
+        print('ABI',name,count,size)
     moe = pathlib.Path('crates/ocak-vk/src/recorder/moe.rs').read_text()
     assert re.search(r'dispatch_checked\(\s*&self.ctx.pipelines.moe_topk_groups,',moe)
 
