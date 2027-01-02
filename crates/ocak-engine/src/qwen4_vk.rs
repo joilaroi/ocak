@@ -43,7 +43,13 @@ fn build_disk_store(
         .unwrap_or(1)
         .next_multiple_of(16);
     let stage_cap = crate::expert_cache::MAX_IDS; // 32 experts (~39 MiB for IQ3_S)
-    let ms = ctx.create_shared_buffer((stage_cap * max_exp) as u64).map_err(be)?;
+    let stage_bytes = stage_cap.checked_mul(max_exp).ok_or_else(|| EngineError::Backend("miss stage overflow".into()))? as u64;
+    let host_free = crate::gpu_mem::free_gtt(ctx);
+    let known = store.l2_capacity_bytes().checked_add(stage_bytes)
+        .ok_or_else(|| EngineError::Backend("disk host accounting overflow".into()))?;
+    // L2 is already built. The expert GTT setting is not a global process quota.
+    eprintln!("ocak: disk host l2_plus_miss_bytes={known} miss_bytes={stage_bytes} current_host_headroom={host_free}");
+    let ms = ctx.create_shared_buffer(stage_bytes).map_err(be)?;
     if policy.dynamic {
         eprintln!(
             "ocak: qwen4exp disk expert store: L2 RAM auto {}..{} MiB (initial {} MiB / {} slots, reserve {} MiB), direct_io={}, miss_stage {} MiB",
@@ -901,7 +907,7 @@ fn pure_disk_credit(pi: &PlanInputs, charged: u64, overlap: u64, margin: u64) ->
 }
 
 fn disk_stage_budget(planned: u64, live: u64, stage: u64, prepaid: bool) -> u64 {
-    // Admission has charged the first bank in FP32, not in the live free reading.
+    // An automatic budget can already include the first bank. Live headroom never does.
     live.saturating_sub(stage).min(if prepaid { planned } else { planned.saturating_sub(stage) })
 }
 
@@ -920,6 +926,11 @@ fn pe_stage_plan_disk_credit_is_conditional() {
     assert_eq!(disk_stage_budget(80, 90, 20, true), 70);
     assert_eq!(disk_stage_budget(80, 110, 20, false), 60);
     assert_eq!(disk_stage_budget(80, 10, 20, true), 0);
+    // RD05: 108 MiB prepaid, so a 100 MiB free reading misses only 8 MiB
+    // of the bank before any additional reserve, not another full 108.
+    assert_eq!(disk_stage_budget(456, 432 + 100, 108, true), 424);
+    assert_eq!(disk_stage_budget(456, 432 + 100, 108, false), 348);
+    assert_eq!(disk_stage_budget(456, 432 + 130, 108, true), 454);
 }
 
 #[test]
@@ -1304,6 +1315,8 @@ fn build_exp(
 /// State `grow` needs: the VRAM expert budget for a capacity, what the placement depends on, and the placement now.
 struct GrowState {
     budget: Box<dyn Fn(usize) -> u64 + Send + Sync>,
+    /// First bank included in the automatic admission plan, in bytes.
+    prepaid_stage: u64,
     /// Whether the budget for a capacity leaves room for the second staging set (prefill copy overlap).
     stage2_room: Box<dyn Fn(usize) -> bool + Send + Sync>,
     /// `stage2_room` for the capacity planned last.
@@ -1786,14 +1799,17 @@ impl Qwen4VkExec {
         let (mut place, _) = pi.plan(vram_budget);
         let uses_disk = place.iter().any(|p| matches!(p, Place::DiskCached(_)));
         let disk_margin = if uses_disk && ceiling.is_none() { 384 << 20 } else { 0 };
-        let credit = if polaris && uses_disk && room2 {
+        let credit = if uses_disk && room2 {
             pure_disk_credit(&pi, vram_budget, stage2_bytes, disk_margin)
         } else { None };
         let (budget_for, stage2_room): (Box<dyn Fn(usize) -> u64 + Send + Sync>, Room) = if let Some((budget, trial)) = credit {
             room2 = false;
             place = trial;
             vram_budget = budget;
-            (Box::new(move |c| if c == cap { budget } else { 0 }), Box::new(|_| false))
+            // The credit belongs only to this proven pure-disk plan. Other capacities
+            // keep their original, possibly nonzero, automatic budget and second bank.
+            (Box::new(move |c| if c == cap { budget } else { budget_for(c).saturating_sub(disk_margin) }),
+             Box::new(move |c| c != cap && stage2_room(c)))
         } else {
             (Box::new(move |c| budget_for(c).saturating_sub(disk_margin)), stage2_room)
         };
@@ -2125,6 +2141,7 @@ impl Qwen4VkExec {
             gguf: Arc::clone(&g),
             gs: GrowState {
                 budget: budget_for,
+                prepaid_stage: if polaris || (ceiling.is_none() && plan.is_some() && !is_apu && (tel.is_some() || vk_vram > 0)) { bank } else { 0 },
                 stage2_room,
                 room2,
                 pi,
@@ -2368,7 +2385,7 @@ impl Qwen4VkExec {
             let live_budget = held.saturating_add(free)
                 .saturating_sub(reserve.saturating_add(VRAM_ADAPT_SHRINK_EXTRA));
             let planned = self.plan_budget(self.cap);
-            let budget = disk_stage_budget(planned, live_budget, total, cfg!(feature = "polaris-fp32"));
+            let budget = disk_stage_budget(planned, live_budget, total, self.gs.prepaid_stage >= total);
             if budget == planned && held > budget { return Ok(()); }
             let (target, slots) = self.gs.pi.plan(budget);
             let only_caches = slots.is_some()
@@ -2379,7 +2396,7 @@ impl Qwen4VkExec {
             if !only_caches {
                 return Ok(());
             }
-            self.stage_lent = if cfg!(feature = "polaris-fp32") { planned - budget } else { total };
+            self.stage_lent = planned - budget;
             if let Err(e) = self.replan(budget) {
                 self.stage_lent = 0;
                 // Without the staging buffers the prompt takes the path of the cached experts.
