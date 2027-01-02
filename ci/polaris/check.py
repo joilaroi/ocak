@@ -55,7 +55,7 @@ run('cargo','test','--locked','-p','ocak-engine','--lib',*features('ocak-engine'
     'slot_parking_', 'slot_history_never', 'slot_mtp_', 'lookup::tests::', 'linear_snaps::',
     'engine::image_tests::', 'linear_snaps_follow_', 'expert_disk::tests::','disco_review_tests::','polaris_i4_','dflash::ring_tests::',
     'engine::live::', 'qwen4_turn_that_began_in_a_slot_is_resumed','lending_drops_the_fewest_whole_caches',
-    'expert_prune_allowed_matches_allowlist','vram_adapt_', 'exec::tests::device_loss_is_recognised', 'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','qwen4_vk::pe_','polaris_i1_')
+    'expert_prune_allowed_matches_allowlist','vram_adapt_', 'exec::tests::device_loss_is_recognised', 'router::','placement_cost::','sampler::tests::','alloc_ahead::','plan_picks_disk_cached','qwen4_vk::pe_', 'pe_partial_linear_restore','polaris_i1_')
 run('cargo','test','--locked','-p','ocak-cpu','-p','ocak-gguf','-p','ocak-kv','-p','ocak-tok','-p','ocak-sysfs','--lib')
 run('cargo','test','--locked','-p','ocak-cpu','--test','fp32_public')
 run('node','--test','ci/polaris/metrics.cjs')

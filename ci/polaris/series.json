@@ -637,6 +637,15 @@
       ],
       "origin": "Astra / PEW-199",
       "tests": "pe_rba_cold_precedes_expert_ceiling"
+    },
+    {
+      "id": "HEALTH-04",
+      "requires": [
+        "HEALTH-03",
+        "UP23-04"
+      ],
+      "origin": "Astra / PEW-200",
+      "tests": "pe_partial_linear_restore, linear_snaps"
     }
   ]
 }

@@ -1219,8 +1219,8 @@ impl<P: Part> Executor for SplitExec<P> {
         let Some(states) = cut_states(data, self.parts.len()) else {
             return Ok(false);
         };
-        for (p, s) in self.parts.iter_mut().zip(states) {
-            if !p.import_linear_state(s)? {
+        for (i, (p, s)) in self.parts.iter_mut().zip(states).enumerate() {
+            if !linear_part_result(i, p.import_linear_state(s))? {
                 return Ok(false);
             }
         }
@@ -1459,6 +1459,25 @@ fn join_states<P>(parts: &mut [P], f: impl Fn(&mut P) -> Result<Option<Vec<u8>>,
         all.extend_from_slice(&state);
     }
     Ok(Some(all))
+}
+
+// A clean miss is possible only before any earlier part has changed.
+fn linear_part_result(i: usize, result: Result<bool, EngineError>) -> Result<bool, EngineError> {
+    match result {
+        Ok(false) if i != 0 => Err(EngineError::unproven_restore(EngineError::Backend(
+            format!("linear state declined by part {i} after a partial import"),
+        ))),
+        r => r.map_err(EngineError::unproven_restore),
+    }
+}
+
+#[test]
+fn pe_partial_linear_restore_retires() {
+    assert!(!linear_part_result(0, Ok(false)).unwrap());
+    assert!(linear_part_result(1, Ok(true)).unwrap());
+    assert!(linear_part_result(1, Ok(false)).unwrap_err().needs_reload());
+    let e = linear_part_result(0, Err(EngineError::Backend("first upload".into()))).unwrap_err();
+    assert!(e.needs_reload() && !e.is_device_lost() && e.to_string().contains("first upload"));
 }
 
 /// Cuts what `join_states` made into its `n` states.

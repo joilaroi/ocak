@@ -6576,28 +6576,28 @@ impl Executor for Qwen4VkExec {
     }
 
     fn import_linear_state(&mut self, data: &[u8]) -> Result<bool, EngineError> {
-        self.pending_mtp_warm.clear();
         // Check the sizes before touching anything.
         let (hist, device) = self.linear_state_sizes();
         let Some((toks, hist, states)) = split_linear_state(data, hist, device) else {
             return Ok(false);
         };
+        self.pending_mtp_warm.clear();
         let mut at = 0;
         for l in &self.layers {
             if let GMixer::Linear { conv_state, ssm_state, .. } = &l.mixer {
                 for st in [conv_state, ssm_state] {
                     let sz = st.size() as usize;
-                    self.ctx.upload(st, 0, &states[at..at + sz]).map_err(be)?;
+                    self.ctx.upload(st, 0, &states[at..at + sz]).map_err(be).map_err(EngineError::unproven_restore)?;
                     at += sz;
                 }
             }
         }
         for (raw, from, n) in self.raw_blocks(toks.len()) {
-            self.ctx.upload(raw, from, &states[at..at + n]).map_err(be)?;
+            self.ctx.upload(raw, from, &states[at..at + n]).map_err(be).map_err(EngineError::unproven_restore)?;
             at += n;
         }
         if !hist.is_empty() {
-            self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be)?;
+            self.ctx.upload(&self.b.ple_hist, 0, bytemuck::cast_slice(&hist)).map_err(be).map_err(EngineError::unproven_restore)?;
         }
         self.cpu.cpu_restore(toks, &[]);
         Ok(true)
