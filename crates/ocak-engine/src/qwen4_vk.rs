@@ -906,6 +906,19 @@ fn pure_disk_credit(pi: &PlanInputs, charged: u64, overlap: u64, margin: u64) ->
         .then_some((budget, trial))
 }
 
+fn rba_host_room(free: u64, reserve: u64, draft: u64, cold: u64) -> Option<u64> {
+    free.checked_sub(reserve)?.checked_sub(draft)?.checked_sub(cold)
+}
+
+#[test]
+fn pe_rba_cold_precedes_expert_ceiling() {
+    // All values in MiB. A large manual expert ceiling must not bypass cold KV.
+    assert_eq!(rba_host_room(16384, 1536, 128, 3000).map(|v| v.min(14500)), Some(11720));
+    assert_eq!(rba_host_room(512, 512, 0, 0), Some(0));
+    assert_eq!(rba_host_room(512, 512, 0, 1), None);
+    assert_eq!(rba_host_room(u64::MAX, 1, u64::MAX, 1), None);
+}
+
 fn disk_stage_budget(planned: u64, live: u64, stage: u64, prepaid: bool) -> u64 {
     // An automatic budget can already include the first bank. Live headroom never does.
     live.saturating_sub(stage).min(if prepaid { planned } else { planned.saturating_sub(stage) })
@@ -1762,6 +1775,16 @@ impl Qwen4VkExec {
             _ => crate::gpu_mem::clamp_to_host(14500 << 20),
         };
         let gtt_budget = if polaris { automatic.min(gtt_ceiling.unwrap_or(u64::MAX)) } else { gtt_ceiling.unwrap_or(automatic) };
+        // The legacy 14500 MiB fallback and explicit ceilings are not evidence
+        // of free space for cold KV. Bound the expert-only plan by the same
+        // independent total. Taking a minimum avoids charging cold KV twice.
+        let gtt_budget = if rba_active && !is_apu {
+            let cold = plan.as_ref().ok_or_else(refusal)?.cold_kv_bytes(cap);
+            let room = rba_host_room(free_host, host_reserve, mtp_gtt, cold)
+                .ok_or_else(|| EngineError::Backend(format!("insufficient host headroom for RBA: free={free_host} reserve={host_reserve} draft={mtp_gtt} cold={cold}")))?;
+            eprintln!("ocak: RBA cold_kv_bytes={cold} host_room_after_fixed={room} expert_limit={}", gtt_budget.min(room));
+            gtt_budget.min(room)
+        } else { gtt_budget };
         let (n_exp_total, fanout) = cpu.n_expert_used();
         if fanout == 0 || fanout > n_exp_total || n_exp_total > 256 {
             return Err(EngineError::Unsupported("invalid expert geometry".into()));

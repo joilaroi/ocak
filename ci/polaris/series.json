@@ -628,6 +628,15 @@
       ],
       "origin": "Astra",
       "tests": "replay.py"
+    },
+    {
+      "id": "I2-09",
+      "requires": [
+        "I2-08",
+        "UP23-04"
+      ],
+      "origin": "Astra / PEW-199",
+      "tests": "pe_rba_cold_precedes_expert_ceiling"
     }
   ]
 }
