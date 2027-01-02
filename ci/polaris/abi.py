@@ -32,7 +32,7 @@ def reflect(path):
 
 def check(out):
     src = pathlib.Path('crates/ocak-vk/src/pipelines.rs').read_text()
-    for name in ('moe_topk','moe_topk_groups','moe_topk_softmax','idx_topk','idx_score','idx_score4','idx_topk_signed','idx_score_signed','idx_score4_signed'):
+    for name in ('moe_topk','moe_topk_groups','moe_topk_softmax','idx_topk','idx_score','idx_score4','idx_score_f16','idx_score4_f16','idx_topk_signed','idx_score_signed','idx_score4_signed'):
         pattern = r'"/'+name+r'\.spv"\)\),\s*"'+name+r'",\s*(\d+),\s*(\d+)'
         m = re.search(pattern,src)
         assert m, name

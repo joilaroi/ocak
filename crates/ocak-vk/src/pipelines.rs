@@ -999,7 +999,7 @@ impl Pipelines {
                 16,
             )?,
             attn_sparse: if cfg!(feature = "polaris-fp32") {
-                Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 40)?)
+                Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 44)?)
             } else if !has_fp16 {
                 None
             } else if has_mixed_dot {
@@ -1007,7 +1007,9 @@ impl Pipelines {
             } else {
                 Some(bp(kv_spv!("attn_sparse"), "attn_sparse", 7, 44)?)
             },
-            attn_sparse_rba: if !has_fp16 {
+            attn_sparse_rba: if cfg!(feature = "polaris-fp32") {
+                Some(bp(kv_spv!("attn_sparse_rba"), "attn_sparse_rba", 8, 44)?)
+            } else if !has_fp16 {
                 None
             } else if has_mixed_dot {
                 Some(bp(kv_spv!("attn_sparse_rba_f2"), "attn_sparse_rba", 8, 44)?)

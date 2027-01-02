@@ -1081,7 +1081,7 @@ mod tests {
         let (mut e, stage, _file) = engine("revslot", &words.iter().map(String::as_str).collect::<Vec<_>>());
         let req = crate::GenRequest {
             prompt: "a".into(), parse_special: false, max_tokens: 4, sampler: Default::default(), stop: Vec::new(),
-            json_mode: false, json_schema: None, forced_call: None, logprobs: None, thinking: None, images: Vec::new(), hiddens: None,
+            json_mode: false, json_schema: None, forced_call: None, call_tokens: None, logprobs: None, thinking: None, images: Vec::new(), hiddens: None,
         };
         let mut slot = e.open_slot(req).expect("slot");
         // The fake executor has one state and checks it against the position, so the parked value is this position.

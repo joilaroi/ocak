@@ -1580,7 +1580,7 @@ impl Qwen4VkExec {
                     uuid: ctx.physical_uuid(), heap: heap.map(|h|h.0), total: heap.map_or(vk_vram,|h|h.1),
                     budget: heap.map(|h|h.2), usage: heap.map(|h|h.3), physical_free: vk_free,
                     margin, reserve, weights:p.dense, scratch:p.scratch, staging:bank,
-                    kv:(n_pages as u64).checked_mul(p.page_bytes).ok_or_else(refusal)?,
+                    kv:p.vram_for_cap(cap, rba_active.then_some(rba_cfg.pages), pb),
                     other:vision.checked_add(mtp_vram).ok_or_else(refusal)?, transient:0, expert_limit:0,
                     planned_experts:0, planned_host:0,
                 };
