@@ -316,7 +316,7 @@ fn control_reads_unaligned_overlapping_and_eof() {
     let p = t.0.join("blob");
     let data: Vec<u8> = (0..3 * (1 << 20) + 123).map(|i| (i * 31 + (i >> 9)) as u8).collect();
     std::fs::write(&p, &data).unwrap();
-    std::fs::File::open(&p).unwrap().sync_all().unwrap();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().sync_all().unwrap();
     for want_direct in [false, true] {
         let s = open_shard(&p, want_direct).unwrap();
         println!("want_direct={want_direct} direct={}", s.direct);
@@ -458,4 +458,34 @@ fn pe_split_does_not_truncate_an_existing_partial() {
     assert!(split_gguf_experts(&src, &bb, None, false).is_err());
     assert_eq!(std::fs::read(partial).unwrap(), b"other writer");
     assert!(src.exists() && !bb.exists());
+}
+
+#[test]
+fn rev_int_unrelated_broken_gguf_blocks_rebuild() {
+    let t = Tmp::new("revint-dep");
+    let (src, sc) = (t.0.join("m.gguf"), t.0.join("m.experts.ocak"));
+    write_gguf(&src, 2, 4, 1);
+    drop(build(&src, &sc).unwrap());
+    // an unrelated, half downloaded model beside it
+    std::fs::write(t.0.join("other-download.gguf"), b"GGUF\x03\x00\x00\x00truncated").unwrap();
+    write_gguf(&src, 2, 4, 2); // source changed: the sidecar must be rebuilt
+    let r = build(&src, &sc);
+    println!("REVINT dep: rebuild -> {}", match &r { Ok(_) => "ok".to_string(), Err(e) => e.to_string() });
+    assert!(r.err().unwrap().to_string().contains("other-download.gguf"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rev_int_second_builder_reuses_valid_sidecar() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Tmp::new("revint-twice");
+    let (src, sc) = (t.0.join("m.gguf"), t.0.join("m.experts.ocak"));
+    write_gguf(&src, 2, 4, 1);
+    let first = build(&src, &sc).unwrap();
+    let a = std::fs::metadata(&sc).unwrap().ino();
+    drop(build(&src, &sc).unwrap()); // a builder that was waiting on the lock
+    let b = std::fs::metadata(&sc).unwrap().ino();
+    assert_eq!(a, b);
+    assert_eq!(mismatches(&src, &first), 0);
+    println!("REVINT twice: inode {a} -> {b}; old reader mismatches={}", mismatches(&src, &first));
 }

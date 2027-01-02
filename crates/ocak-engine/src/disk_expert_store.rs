@@ -634,7 +634,7 @@ fn refuse_backbone_dependency(path: &Path) -> Result<(), EngineError> {
         read_exact_at(&f, 0, &mut magic).map_err(io)?;
         if &magic != b"GGUF" { continue; }
         let g = GgufFile::open_as_stored(&p)
-            .map_err(|e| EngineError::Backend(format!("cannot exclude a dependency in {}: {e}", p.display())))?;
+            .map_err(|e| EngineError::Backend(format!("cannot exclude a dependency in {}: {e}. Complete or repair this GGUF before retrying", p.display())))?;
         if let Some(name) = g.get_str(KV_EXPERTS_SIDECAR) {
             let other = dir.join(name);
             if other == path || (other.exists() && other.canonicalize().map_err(io)? == path.canonicalize().map_err(io)?) {
@@ -673,13 +673,19 @@ fn build_locked(
             )));
         }
     }
-    if sc_path.exists() { refuse_backbone_dependency(sc_path)?; }
+    let (src_size, src_hash) = compute_source_fingerprint(shards)?;
+    if sc_path.exists() {
+        // A writer may have published while we waited. Reuse only a matching layout.
+        if let Ok(Some(existing)) = try_open_sidecar_at(sc_path, src_size, src_hash, layers, want_direct) {
+            return Ok(existing);
+        }
+        refuse_backbone_dependency(sc_path)?;
+    }
     let mut tmp_os = sc_path.as_os_str().to_os_string();
     static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     tmp_os.push(format!(".{}-{}.tmp", std::process::id(), SERIAL.fetch_add(1, Ordering::Relaxed)));
     let tmp_path = PathBuf::from(tmp_os);
 
-    let (src_size, src_hash) = compute_source_fingerprint(shards)?;
     let n_layers = layers.len();
     let hdr_bytes = (SIDECAR_HDR_PREFIX + n_layers * SIDECAR_ENTRY_BYTES).next_multiple_of(ALIGN);
     let n_packed_layers = layers.iter().filter(|d| d.is_some()).count();
