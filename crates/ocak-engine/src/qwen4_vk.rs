@@ -1159,6 +1159,48 @@ fn layered_placement(value: Option<&std::ffi::OsStr>) -> Result<bool, EngineErro
     }
 }
 
+/// `layers`: (bytes held now, bytes held afterwards) of each layer.
+fn net_gain(layers: impl Iterator<Item = (u64, u64)>) -> i64 {
+    let (now, then) = layers.fold((0i128, 0i128), |(a, b), (x, y)| (a + i128::from(x), b + i128::from(y)));
+    (now - then).clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+#[cfg(test)]
+#[test]
+fn pe_replan_gain_is_net() {
+    const M: u64 = 1 << 20;
+    let lbytes = vec![512 * M; 12];
+    let pi = PlanInputs::new_with_mode(lbytes.clone(), 128, 64 << 30, DiskCacheMode::Off, false);
+    let held = |budget: u64| -> Vec<u64> {
+        pi.plan(budget).0.iter().zip(&lbytes).map(|(&p, &b)| match p {
+            Place::Resident => b,
+            Place::Host(s) | Place::DiskCached(s) => s as u64 * b / 128,
+            Place::Cpu => 0,
+        }).collect()
+    };
+    // 592 -> 512 MiB (either profile; the Polaris one also charges the tables): one resident layer is given up while the other layers gain caches.
+    let (a, b) = (held(592 * M), held(512 * M));
+    let gross: u64 = a.iter().zip(&b).map(|(x, y)| x.saturating_sub(*y)).sum();
+    let net = net_gain(a.iter().copied().zip(b.iter().copied()));
+    assert_eq!(net, a.iter().sum::<u64>() as i64 - b.iter().sum::<u64>() as i64);
+    assert!(gross > net as u64 + 400 * M, "gross {gross} net {net}");
+    assert_eq!(net_gain([(0, M)].into_iter()), -(M as i64));
+}
+
+// A debit exists even if the second or third staging allocation failed.
+fn settle_stage<T>(stage: &mut Option<T>, lent: &mut u64) -> Option<T> {
+    *lent = 0;
+    stage.take()
+}
+
+#[test]
+fn pe_failed_stage_returns_debit() {
+    let mut debit = 108u64 << 20;
+    let mut stage = (0..3).map(|i| (i != 1).then_some(i)).collect::<Option<Vec<_>>>();
+    assert!(settle_stage(&mut stage, &mut debit).is_none());
+    assert_eq!(debit, 0);
+}
+
 /// The placement a layer really has once built. `built`: `None` without GPU experts, else whether it got its cache.
 fn effective_place(planned: Place, built: Option<bool>) -> Place {
     match (built, planned) {
@@ -2341,7 +2383,7 @@ impl Qwen4VkExec {
             if let Err(e) = self.replan(budget) {
                 self.stage_lent = 0;
                 // Without the staging buffers the prompt takes the path of the cached experts.
-                return if e.is_device_lost() { Err(e) } else { Ok(()) };
+                return if e.needs_reload() { Err(e) } else { Ok(()) };
             }
         }
         match crate::placement_cost::all_or_none(3, |i| self.ctx.create_device_buffer(need[i].max(16)),
@@ -2515,16 +2557,15 @@ impl Qwen4VkExec {
     /// Gives the lent VRAM back: the normal chunk scratch (and on-demand `DiskCached` stage when `!keep_stage`),
     /// then the expert caches as planned for the capacity. A no-op when nothing is lent.
     fn unlend(&mut self, keep_stage: bool) -> Result<(), EngineError> {
-        if self.lent == 0 && self.pb == self.pb_base {
+        if self.lent == 0 && self.pb == self.pb_base && (keep_stage || self.stage_lent == 0) {
             return Ok(());
         }
         let t0 = std::time::Instant::now();
         let free0 = dgpu_free(&self.ctx);
         let mut freed = self.scratch_bytes(self.pb).saturating_sub(self.scratch_bytes(self.pb_base));
-        if !keep_stage && self.is_pure_disk() && self.stage.is_some() {
-            freed += self.stage.as_ref().map_or(0, |s| s.iter().map(|b| b.size()).sum::<u64>());
-            self.stage = None;
-            self.stage_lent = 0;
+        if !keep_stage && (self.is_pure_disk() || self.stage_lent != 0) {
+            let stage = settle_stage(&mut self.stage, &mut self.stage_lent);
+            freed += stage.as_ref().map_or(0, |s| s.iter().map(|b| b.size()).sum::<u64>());
         }
         self.rebuild_chunk_bufs(self.pb_base)?;
         self.lent = 0;
@@ -3242,10 +3283,7 @@ impl Qwen4VkExec {
     /// against it, so it can be negative.
     fn replan_gain(&self, budget: u64) -> i64 {
         let target = self.gs.pi.plan(budget).0;
-        let least = if self.lent > 0 { i64::MIN } else { 0 };
-        (0..target.len())
-            .map(|il| (self.held_vram(self.gs.place[il], il) as i64 - self.held_vram(target[il], il) as i64).max(least))
-            .sum()
+        net_gain((0..target.len()).map(|il| (self.held_vram(self.gs.place[il], il), self.held_vram(target[il], il))))
     }
 
     /// Moves the expert placement exactly onto the plan for `budget` bytes of VRAM, the one a fresh load with that context
@@ -3355,11 +3393,7 @@ impl Qwen4VkExec {
             if self.layers[il].exp.as_ref().is_some_and(|e| e.is_disk() && e.cache.is_none()) {
                 self.layers[il].exp = None;
             }
-            self.gs.place[il] = match &self.layers[il].exp {
-                None => Place::Cpu,
-                Some(e) if matches!(eff, Place::Host(_)) && e.cache.is_none() => Place::Host(0),
-                _ => eff,
-            };
+            self.gs.place[il] = effective_place(eff, self.layers[il].exp.as_ref().map(|e| e.cache.is_some()));
         }
         let left = (0..target.len())
             .filter(|&il| matches!(target[il], Place::DiskCached(_)) && self.layers[il].exp.is_none())
