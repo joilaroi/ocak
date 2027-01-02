@@ -2,6 +2,7 @@
 #[cfg(target_arch = "x86_64")]
 mod fp32;
 pub mod gemv;
+pub mod indexer;
 pub mod ops;
 pub mod packed;
 pub mod pool;
