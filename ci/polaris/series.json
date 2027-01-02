@@ -1,6 +1,6 @@
 {
   "base": "dfe2d993997192142fceb488825ab4be999a3645",
-  "base_tree": "c90f99aeed55d5866359def0a44ea93319b75621",
+  "base_tree": "21779fd18d66d467195dcb749631bf3e8fbb81ff",
   "patches": [
     {
       "id": "I1-01",
@@ -458,6 +458,176 @@
       ],
       "origin": "Astra",
       "tests": "replay, normal, polaris-fp32"
+    },
+    {
+      "id": "HEALTH-03",
+      "subject_prefix": "HEALTH-03",
+      "requires": [
+        "HEALTH-02"
+      ],
+      "origin": "Astra",
+      "tests": "rev_int, pe_live, RI02"
+    },
+    {
+      "id": "DISCO-05",
+      "subject_prefix": "DISCO-05",
+      "requires": [
+        "DISCO-04"
+      ],
+      "origin": "Astra",
+      "tests": "rev_int, control_reads"
+    },
+    {
+      "id": "UP23-04",
+      "subject_prefix": "UP-04",
+      "requires": [
+        "I1-01",
+        "I1-02"
+      ],
+      "origin": "Astra",
+      "tests": "ABI, SPIR-V, vk_rba"
+    },
+    {
+      "id": "I2-S2-R1-01",
+      "subject_prefix": "I2-S2-R1-01",
+      "requires": [
+        "I2-S2-02"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "alloc_ahead"
+    },
+    {
+      "id": "I2-S2-R1-02",
+      "subject_prefix": "I2-S2-R1-02",
+      "requires": [
+        "I2-S2-01"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "coldread"
+    },
+    {
+      "id": "I2-S2-R1-03",
+      "subject_prefix": "I2-S2-R1-03",
+      "requires": [
+        "I2-S2-03"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "vk_scratch"
+    },
+    {
+      "id": "I2-S2-R1-04",
+      "subject_prefix": "I2-S2-R1-04",
+      "requires": [
+        "I2-S2-R1-03"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "vk_step"
+    },
+    {
+      "id": "PE-I3-S4-R1-01",
+      "subject_prefix": "PE-I3-S4-R1-01:",
+      "requires": [
+        "I3-S4-01"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "indexer"
+    },
+    {
+      "id": "PE-I3-S4-R1-02",
+      "subject_prefix": "PE-I3-S4-R1-02:",
+      "requires": [
+        "I3-S4-01"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "fp32_public"
+    },
+    {
+      "id": "PE-I3-S4-R1-03",
+      "subject_prefix": "PE-I3-S4-R1-03:",
+      "requires": [
+        "I3-S4-01"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "ops"
+    },
+    {
+      "id": "I2-S1-R1-01",
+      "subject_prefix": "I2-S1-R1-01",
+      "requires": [
+        "I2-S1-02"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "pe_window"
+    },
+    {
+      "id": "I2-S1-R1-02",
+      "subject_prefix": "I2-S1-R1-02",
+      "requires": [
+        "I2-S1-R1-01"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "pe_effective"
+    },
+    {
+      "id": "I2-S1-R1-03",
+      "subject_prefix": "I2-S1-R1-03",
+      "requires": [
+        "I2-S1-R1-02"
+      ],
+      "origin": "Sonnet + Astra",
+      "tests": "pe_plans"
+    },
+    {
+      "id": "I2-07",
+      "subject_prefix": "I2-07",
+      "requires": [
+        "I2-S1-R1-03",
+        "I2-06"
+      ],
+      "origin": "Astra",
+      "tests": "pe_replan, pe_failed_stage"
+    },
+    {
+      "id": "UP-05",
+      "subject_prefix": "UP-05",
+      "requires": [
+        "UP23-04"
+      ],
+      "origin": "Astra",
+      "tests": "verify_causality"
+    },
+    {
+      "id": "I2-08",
+      "subject_prefix": "I2-08",
+      "requires": [
+        "I2-07"
+      ],
+      "origin": "Astra",
+      "tests": "pe_stage_plan"
+    },
+    {
+      "id": "VK-04",
+      "subject_prefix": "VK-04",
+      "requires": [
+        "UP23-04",
+        "I2-08",
+        "PE-I3-S4-R1-02",
+        "I2-S2-R1-04"
+      ],
+      "origin": "Astra",
+      "tests": "check.py"
+    },
+    {
+      "id": "CI-04",
+      "subject_prefix": "CI-04",
+      "requires": [
+        "VK-04",
+        "HEALTH-03",
+        "DISCO-05",
+        "UP-05"
+      ],
+      "origin": "Astra",
+      "tests": "replay.py"
     }
   ]
 }
