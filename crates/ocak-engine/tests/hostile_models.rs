@@ -1777,6 +1777,7 @@ mod verify_causality {
             stop: Vec::new(),
             json_mode: false,
             json_schema: None,
+            call_tokens: None,
             forced_call: None,
             logprobs: None,
             thinking: None,

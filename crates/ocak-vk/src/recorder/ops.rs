@@ -22,6 +22,7 @@ fn pieces(n: u32) -> impl Iterator<Item = (u64, u32)> {
 }
 
 /// Panics when `token` has no row in the embedding table (the engine refuses such prompts before this).
+#[allow(dead_code)] // Retained upstream assertion. Polaris rejects bad token IDs before recording.
 fn check_token(ty: WType, table: &Buffer, token: u32, k: u32) {
     let rows = table.size / ty.row_bytes(k).max(1) as u64;
     assert!((token as u64) < rows, "token {token} is outside the {rows}-row embedding table");
