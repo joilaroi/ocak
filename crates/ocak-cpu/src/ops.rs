@@ -2458,7 +2458,9 @@ mod tests {
         let mut row: Vec<f32> = (0..517).map(|i| ((i * 73 % 211) as f32 - 105.0) * 0.1).collect();
         let mut row_ref = row.clone();
         let mx = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-        softmax_row_inplace(&mut row, mx, Some(0.5), true);
+        // Forcing the AVX2 path on a CPU without it is an illegal instruction.
+        let avx2 = kv_f16_fast_available();
+        softmax_row_inplace(&mut row, mx, Some(0.5), avx2);
         softmax_row_inplace(&mut row_ref, mx, Some(0.5), false);
         for i in 0..row.len() {
             assert!(
